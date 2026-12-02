@@ -69,11 +69,12 @@ enum Exchange {
     Flood,
 }
 
-/// Holds a stalled server until the test drops it, or for a minute at
-/// most, after which it goes on honestly: a client that waited that long
-/// gets its answer.
+/// Holds a stalled server until the test drops it, or for 15 s at most,
+/// three times the key exchange's deadline, after which it goes on
+/// honestly: a client that ignores its deadline gets its answer, and the
+/// test fails well within the timeout cargo-mutants sets.
 fn stall(until: &mpsc::Receiver<()>) {
-    let _ = until.recv_timeout(Duration::from_secs(60));
+    let _ = until.recv_timeout(Duration::from_secs(15));
 }
 
 /// A socket that, given a stall, writes one byte and holds every write
