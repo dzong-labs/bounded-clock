@@ -1,7 +1,3 @@
-//! The kernel's own bound. NTP daemons such as chrony keep the kernel's
-//! `maxerror` current through `adjtimex`, and the kernel grows it by
-//! 500 ppm between their updates.
-
 use std::{future::Future, time::Duration};
 
 use parking_lot::Mutex;
@@ -15,14 +11,8 @@ use crate::{
     wall::{self, Carry, MAX_BOUND},
 };
 
-/// The kernel caps `maxerror` at 16 s, NTP's phase limit. A clock that
-/// can't be read is taken to be that far off.
 const PHASE_LIMIT_MICROS: u64 = 16_000_000;
 
-/// The system clock, give or take the kernel's `maxerror`. Each reading
-/// also compares the system clock with the monotonic clock since the last
-/// one, to catch a step the kernel's bound doesn't cover, and carries it in
-/// every later reading's bound until chrony can have corrected it.
 #[derive(Debug)]
 pub struct LinuxClock<T = OsTime> {
     time: T,
@@ -30,8 +20,13 @@ pub struct LinuxClock<T = OsTime> {
     faults: Faults,
 }
 
-/// What the last reading saw: its moment, the kernel's bound, and the
-/// steps the kernel's bound doesn't yet cover.
+const SLEWED_TOGETHER: u64 = 0;
+
+struct Advanced {
+    slack: Result<u64, ClockFault>,
+    carried: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Last {
     moment: Moment,
@@ -40,16 +35,11 @@ struct Last {
 }
 
 impl Last {
-    /// What a reading at moment `now`, with the kernel's bound at `kernel`
-    /// nanoseconds, leaves as the last reading; the slack its step widens
-    /// the bound by, or the jump it saw; and the steps it carries.
-    fn next(self, kernel: u64, now: Moment) -> (Self, Result<u64, ClockFault>, u64) {
+    fn next(self, kernel: u64, now: Moment) -> (Self, Advanced) {
         let moved = i128::from(now.wall) - i128::from(self.moment.wall);
         let elapsed = Duration::from_nanos(now.monotonic.saturating_sub(self.moment.monotonic));
         let slack = self.moment.uncertainty.saturating_add(now.uncertainty);
-        // On Linux the monotonic clock is slewed with the system clock, so
-        // only a step parts them.
-        let step = wall::step(moved - wall::nanos(elapsed), slack, 0);
+        let step = wall::step(moved - wall::nanos(elapsed), slack, SLEWED_TOGETHER);
         let dropped = kernel < self.kernel;
         let carry = self
             .carry
@@ -59,20 +49,29 @@ impl Last {
             kernel,
             carry,
         };
-        (next, step.map(|_| slack), carry.at(now.monotonic))
+        let advanced = Advanced {
+            slack: step.map(|_| slack),
+            carried: carry.at(now.monotonic),
+        };
+        (next, advanced)
+    }
+
+    fn advance(&mut self, time: &impl TimeSource) -> (c_int, c_int, c_long, Moment, Advanced) {
+        let (state, status, maxerror) = read();
+        let now = time.moment();
+        let (next, advanced) = self.next(bound(state, maxerror), now);
+        *self = next;
+        (state, status, maxerror, now, advanced)
     }
 }
 
 impl LinuxClock {
-    /// `None` when the kernel's clock isn't synchronized, or its bound is
-    /// wider than a wait should take.
     pub fn detect() -> Option<Self> {
         Self::detect_with(OsTime)
     }
 }
 
 impl<T: TimeSource> LinuxClock<T> {
-    /// [`LinuxClock::detect`], comparing the clocks `time` reads.
     pub fn detect_with(time: T) -> Option<Self> {
         let (state, status, maxerror) = read();
         assess(state, status, maxerror, 0).ok()?;
@@ -88,8 +87,6 @@ impl<T: TimeSource> LinuxClock<T> {
         })
     }
 
-    /// The clock's state, read from the kernel without counting a fault or
-    /// disturbing jump detection.
     pub fn status(&self) -> ClockStatus {
         let (state, status, maxerror) = read();
         let last = *self.last.lock();
@@ -100,24 +97,12 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     fn reading(&self) -> Result<Reading, ClockFault> {
-        // The kernel and both clocks are read under the lock, so readings
-        // are stored in the order they were taken. Out of order, a reading
-        // from before the kernel's once-a-second growth of its bound would
-        // follow one from after it, and read as chrony updating the bound.
-        let mut last = self.last.lock();
-        let (state, status, maxerror) = read();
-        let kernel = bound(state, maxerror);
-        let now = self.time.moment();
-        let (next, step, carried) = last.next(kernel, now);
-        *last = next;
-        drop(last);
-        let slack = step?;
-        let widen = carried.saturating_add(slack);
+        let (state, status, maxerror, now, advanced) = self.last.lock().advance(&self.time);
+        let widen = advanced.carried.saturating_add(advanced.slack?);
         wall::reading(now.wall, assess(state, status, maxerror, widen)?)
     }
 }
 
-/// The kernel clock's state, status and `maxerror` in microseconds.
 fn read() -> (c_int, c_int, c_long) {
     // SAFETY: `timex` holds only integers, so all zeros is a valid value.
     let mut timex: libc::timex = unsafe { std::mem::zeroed() };
@@ -131,7 +116,6 @@ fn synchronized(state: c_int, status: c_int) -> bool {
     state != -1 && state != libc::TIME_ERROR && status & libc::STA_UNSYNC == 0
 }
 
-/// `maxerror` in nanoseconds, or the phase limit when it can't be read.
 fn bound(state: c_int, maxerror: c_long) -> u64 {
     let micros = match state {
         -1 => PHASE_LIMIT_MICROS,
@@ -140,8 +124,6 @@ fn bound(state: c_int, maxerror: c_long) -> u64 {
     micros.saturating_mul(1_000)
 }
 
-/// The bound, widened by `step` nanoseconds the system clock moved against
-/// the monotonic clock, or why the clock can't be trusted.
 fn assess(state: c_int, status: c_int, maxerror: c_long, step: u64) -> Result<u64, ClockFault> {
     let bound = bound(state, maxerror).saturating_add(step);
     if !synchronized(state, status) || bound > MAX_BOUND {
@@ -208,16 +190,14 @@ mod tests {
             carry: Carry::default(),
         };
         let mut read = |kernel: u64, now: Moment| {
-            let (next, step, carried) = last.next(kernel, now);
+            let (next, advanced) = last.next(kernel, now);
             last = next;
-            assert_eq!(step, Ok(0));
-            carried
+            assert_eq!(advanced.slack, Ok(0));
+            advanced.carried
         };
-        // A 5 ms step, then a bound that holds or grows: still carried.
         assert_eq!(read(2 * ms, at(1, 5)), 5 * ms);
         assert_eq!(read(2 * ms, at(101, 5)), 5 * ms);
         assert_eq!(read(3 * ms, at(201, 5)), 5 * ms);
-        // Two drops, and the carry decays from the second.
         assert_eq!(read(2 * ms, at(301, 5)), 5 * ms);
         assert_eq!(read(ms, at(401, 5)), 5 * ms);
         assert_eq!(read(ms, at(501, 5)), 0);
@@ -228,7 +208,6 @@ mod tests {
         let start = wall::wall_nanos();
         let time = std::sync::Arc::new(crate::ManualTime::new(start));
         if let Some(clock) = LinuxClock::detect_with(time.clone()) {
-            // The system clock jumps 8 ms ahead; true time doesn't.
             time.step(8_000_000);
             for _ in 0..3 {
                 time.advance(Duration::from_millis(1));
@@ -236,7 +215,6 @@ mod tests {
                 let now = clock.now().unwrap();
                 assert!(now.earliest.0 <= truth && truth <= now.latest.0, "{now:?}");
             }
-            // A jump past 10 ms faults once, and stays in the bound after.
             time.step(20_000_000);
             assert_eq!(clock.now(), Err(ClockFault::Jumped { by: 20_000_000 }));
             let truth = time.wall() - 28_000_000;
@@ -275,7 +253,6 @@ mod tests {
             let status = clock.status();
             assert!(status.width.is_some_and(|width| width > 0));
             assert_eq!((status.fault, status.faults.jumped), (None, 0));
-            // The status didn't take the moment, so the step still shows.
             assert_eq!(clock.now(), Err(ClockFault::Jumped { by: 20_000_000 }));
             assert_eq!(clock.status().faults.jumped, 1);
         }

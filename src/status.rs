@@ -1,6 +1,3 @@
-//! What a clock reports about itself, for metrics and alerts. Exporting
-//! them is left to the service that runs the clock.
-
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -10,7 +7,6 @@ use crate::{ClockFault, Reading};
 
 use crate::{Drift, SyncReport};
 
-/// How often a clock has reported each fault since it started.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FaultCounts {
     pub jumped: u64,
@@ -18,28 +14,18 @@ pub struct FaultCounts {
     pub unsynchronized: u64,
 }
 
-/// A clock's state, read without disturbing it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ClockStatus {
-    /// The reading's width, `latest` − `earliest`, when the clock gives
-    /// one. A wait on `latest` takes about this long.
     pub width: Option<u64>,
-    /// The fault the clock would report now.
     pub fault: Option<ClockFault>,
-    /// The faults reported since the clock started.
     pub faults: FaultCounts,
-    /// Monotonic time since the newest sample, for a clock that samples.
     pub since_sample: Option<Duration>,
-    /// Syncs that failed since the clock started.
     pub failed_syncs: u64,
-    /// What the last sync found, for an NTP clock.
     pub last_sync: Option<SyncReport>,
-    /// The drift the window measures, for a clock that samples.
     pub drift: Option<Drift>,
 }
 
 impl ClockStatus {
-    /// The status of a clock that reads `reading`, with nothing else to say.
     pub(crate) fn of(reading: Result<Reading, ClockFault>, faults: FaultCounts) -> Self {
         Self {
             width: reading.ok().map(Reading::width),
@@ -53,7 +39,6 @@ impl ClockStatus {
     }
 }
 
-/// Counts the faults a clock reports.
 #[derive(Debug, Default)]
 pub(crate) struct Faults {
     jumped: AtomicU64,
@@ -62,7 +47,6 @@ pub(crate) struct Faults {
 }
 
 impl Faults {
-    /// Counts `result`'s fault, if it has one, and hands it back.
     pub(crate) fn record<T>(&self, result: Result<T, ClockFault>) -> Result<T, ClockFault> {
         if let Err(fault) = &result {
             let counter = match fault {

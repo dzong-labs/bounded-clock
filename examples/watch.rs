@@ -1,20 +1,8 @@
-//! Reads the clock every 5 seconds and logs each reading, and the
-//! clock's status, to stdout.
-//!
-//! `cargo run --example watch [-- host ...]`
-//!
-//! The clock is chosen as production chooses it: the Linux kernel's own
-//! when chrony has synced it, else NTS against the hosts given, or the
-//! public NTS servers when none are. It refreshes every 64 seconds in the
-//! background.
-
 use std::{env, error::Error, sync::Arc, time::Duration};
 
 use bounded_clock::{Clock, Reading};
 use bounded_clock::{ClockStatus, Servers, SystemClock, refresher};
 
-/// Public NTS servers from independent operators, none of which smears
-/// leap seconds.
 const SERVERS: [&str; 4] = [
     "time.cloudflare.com",
     "nts.netnod.se",
@@ -52,8 +40,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// `sample 12.3 s ago · faults 0 · failed syncs 0`, then whatever the
-/// last sync found that wasn't routine.
 fn status(status: &ClockStatus) -> String {
     let faults = &status.faults;
     let mut parts = Vec::new();
@@ -104,7 +90,6 @@ fn status(status: &ClockStatus) -> String {
     parts.join(" · ")
 }
 
-/// `2026-10-08T14:03:27.512345678Z ±11.204 ms  earliest … latest …`
 fn line(reading: Reading) -> String {
     let (earliest, latest) = (reading.earliest.0, reading.latest.0);
     let middle = earliest + reading.width() / 2;
@@ -115,11 +100,10 @@ fn line(reading: Reading) -> String {
     )
 }
 
-/// Nanoseconds since the Unix epoch as an ISO 8601 UTC time.
 fn utc(nanos: u64) -> String {
     let seconds = nanos / 1_000_000_000;
     let (days, of_day) = (seconds / 86_400, seconds % 86_400);
-    let (year, month, day) = civil(i64::try_from(days).unwrap_or(i64::MAX));
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
         of_day / 3_600,
@@ -129,9 +113,8 @@ fn utc(nanos: u64) -> String {
     )
 }
 
-/// The proleptic Gregorian date `days` after 1970-01-01, by Howard
-/// Hinnant's `civil_from_days`.
-fn civil(days: i64) -> (i64, u32, u32) {
+// Howard Hinnant's civil_from_days.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
     let of_era = shifted.rem_euclid(146_097);

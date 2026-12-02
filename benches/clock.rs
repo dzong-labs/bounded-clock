@@ -1,6 +1,3 @@
-//! The cost of reading each clock, alone and contended, and of a wait that
-//! has nothing to wait for. Run with `cargo bench`.
-
 use std::{
     net::{SocketAddr, UdpSocket},
     sync::OnceLock,
@@ -11,12 +8,10 @@ use bounded_clock::{Clock, ClockFault, Nanos, Reading};
 use bounded_clock::{ClockStatus, DevClock, ManualClock, NtpClock, Servers};
 
 fn main() {
-    // Sync before timing starts, so no bench measures the network.
     ntp();
     divan::main();
 }
 
-/// A server in step with the system clock that answers every request.
 fn server() -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
