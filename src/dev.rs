@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Clock, ClockFault, Nanos, Reading};
+use crate::{Clock, ClockFault, Nanos, Reading, wall};
 
 /// A clock with no uncertainty: each reading is one nanosecond past the
 /// last, with `earliest` equal to `latest`, so a wait never sleeps. It
@@ -29,20 +29,17 @@ impl DevClock {
 
 impl Clock for DevClock {
     fn now(&self) -> Result<Reading, ClockFault> {
+        // One atomic is all the order a counter needs.
         let last = self
             .last
-            .update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+            .update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 last.saturating_add(1)
             });
-        let next = Nanos(last.saturating_add(1));
-        Ok(Reading {
-            earliest: next,
-            latest: next,
-        })
+        wall::reading(last.saturating_add(1), 0)
     }
 
     fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
-        self.last.fetch_max(until.0, Ordering::SeqCst);
+        self.last.fetch_max(until.0, Ordering::Relaxed);
         future::ready(Ok(()))
     }
 }

@@ -137,7 +137,7 @@ impl Drift {
     }
 }
 
-fn clamp_i64(value: i128) -> i64 {
+pub(crate) fn clamp_i64(value: i128) -> i64 {
     value.clamp(i64::MIN.into(), i64::MAX.into()) as i64
 }
 
@@ -173,7 +173,6 @@ fn measure<'a>(samples: impl Iterator<Item = &'a Taken> + Clone) -> Option<(i128
 
 /// The reading `bound` nanoseconds either side of `at`, or
 /// [`ClockFault::Unsynchronized`] when the bound is past [`MAX_BOUND`].
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn reading(at: u64, bound: u64) -> Result<Reading, ClockFault> {
     if bound > MAX_BOUND {
         return Err(ClockFault::Unsynchronized);
@@ -193,8 +192,9 @@ pub(crate) fn reading(at: u64, bound: u64) -> Result<Reading, ClockFault> {
 pub(crate) fn step(step: i128, slack: u64, excused: u64) -> Result<u64, ClockFault> {
     let size = step.unsigned_abs();
     if size > u128::from(MAX_STEP) + u128::from(slack) + u128::from(excused) {
-        let by = step.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-        return Err(ClockFault::Jumped { by });
+        return Err(ClockFault::Jumped {
+            by: clamp_i64(step),
+        });
     }
     Ok(saturate(size).saturating_add(slack))
 }
@@ -298,11 +298,11 @@ pub(crate) struct Sample {
     pub(crate) bound: u64,
 }
 
-/// A sample, with both clocks read when it was taken.
+/// A sample, with the moment it is measured against.
 #[derive(Clone, Copy, Debug)]
-struct Taken {
-    sample: Sample,
-    at: Moment,
+pub(crate) struct Taken {
+    pub(crate) sample: Sample,
+    pub(crate) at: Moment,
 }
 
 impl Taken {
@@ -354,23 +354,25 @@ pub(crate) struct Sampled<T> {
     window: Mutex<Window>,
 }
 
-/// The samples, and the drift they measure. The newest is kept apart, so a
-/// window always holds one.
+/// The samples, the drift they measure, and when a leap second the newest
+/// announces falls. The newest is kept apart, so a window always holds one.
 #[derive(Debug)]
 struct Window {
     /// Oldest first.
     older: VecDeque<Taken>,
     newest: Taken,
     drift: Drift,
+    leap: Option<Nanos>,
 }
 
 impl Window {
-    fn of(older: VecDeque<Taken>, newest: Taken) -> Self {
+    fn of(older: VecDeque<Taken>, newest: Taken, leap: Option<Nanos>) -> Self {
         let drift = Drift::of(older.iter().chain([&newest]));
         Self {
             older,
             newest,
             drift,
+            leap,
         }
     }
 
@@ -384,14 +386,14 @@ impl<T: TimeSource> Sampled<T> {
     #[cfg(test)]
     pub(crate) fn new(sample: Sample, time: T) -> Self {
         let at = time.moment();
-        Self::new_at(sample, at, time)
+        Self::taking(Taken { sample, at }, None, time)
     }
 
-    /// A window of one sample, measured against moment `at`.
-    pub(crate) fn new_at(sample: Sample, at: Moment, time: T) -> Self {
+    /// A window of one sample, which announces a leap second at `leap`.
+    pub(crate) fn taking(first: Taken, leap: Option<Nanos>, time: T) -> Self {
         Self {
             time,
-            window: Mutex::new(Window::of(VecDeque::new(), Taken { sample, at })),
+            window: Mutex::new(Window::of(VecDeque::new(), first, leap)),
         }
     }
 
@@ -412,15 +414,15 @@ impl<T: TimeSource> Sampled<T> {
 
     #[cfg(test)]
     pub(crate) fn add(&self, sample: Sample) -> Result<(), ClockFault> {
-        self.add_at(sample, self.time.moment())
+        let at = self.time.moment();
+        self.take(Taken { sample, at }, None)
     }
 
-    /// Adds a fresh sample, measured against moment `at`. Samples from
-    /// before a jump leave the window. [`ClockFault::Drifted`] when the
-    /// sample doesn't overlap the rest, which then leave the window too, so
-    /// the clock reads from the fresh sample alone.
-    pub(crate) fn add_at(&self, sample: Sample, at: Moment) -> Result<(), ClockFault> {
-        let fresh = Taken { sample, at };
+    /// Adds a fresh sample, which announces a leap second at `leap`.
+    /// Samples from before a jump leave the window. [`ClockFault::Drifted`]
+    /// when the sample doesn't overlap the rest, which then leave the
+    /// window too, so the clock reads from the fresh sample alone.
+    pub(crate) fn take(&self, fresh: Taken, leap: Option<Nanos>) -> Result<(), ClockFault> {
         let mut window = self.window.lock();
         let drift = window.drift;
         let ranges: Vec<_> = window
@@ -442,7 +444,7 @@ impl<T: TimeSource> Sampled<T> {
         if samples.len() == WINDOW {
             samples.pop_front();
         }
-        *window = Window::of(samples, fresh);
+        *window = Window::of(samples, fresh, leap);
         if agrees {
             Ok(())
         } else {
@@ -451,7 +453,12 @@ impl<T: TimeSource> Sampled<T> {
     }
 
     /// Where the window's samples meet. [`ClockFault::Jumped`] when the
-    /// system clock jumped since the newest sample.
+    /// system clock jumped since the newest sample, and
+    /// [`ClockFault::Unsynchronized`] once true time may be past a leap
+    /// second the newest announces: the window reads true time off the
+    /// monotonic clock, which a leap second doesn't repeat or skip as Unix
+    /// time does, so a reading past one may be a second out until a sample
+    /// taken after it.
     pub(crate) fn now(&self) -> Result<Reading, ClockFault> {
         let now = self.time.moment();
         let window = self.window.lock();
@@ -461,7 +468,11 @@ impl<T: TimeSource> Sampled<T> {
             .samples()
             .filter_map(|taken| taken.range(now, drift).ok());
         let (low, high) = meet(ranges).ok_or(ClockFault::Drifted)?;
-        spanning(low, high)
+        let reading = spanning(low, high)?;
+        if window.leap.is_some_and(|leap| reading.latest >= leap) {
+            return Err(ClockFault::Unsynchronized);
+        }
+        Ok(reading)
     }
 }
 
@@ -471,10 +482,6 @@ mod tests {
     use crate::OsTime;
 
     const MS: u64 = 1_000_000;
-
-    fn width(reading: Reading) -> u64 {
-        reading.width()
-    }
 
     fn sample(offset: i64, bound: u64) -> Sample {
         Sample { offset, bound }
@@ -902,12 +909,34 @@ mod tests {
     #[test]
     fn a_window_reads_where_its_samples_meet() {
         let sampled = Sampled::new(sample(0, 10 * MS), OsTime);
-        assert!((20 * MS..21 * MS).contains(&width(sampled.now().unwrap())));
+        assert!((20 * MS..21 * MS).contains(&sampled.now().unwrap().width()));
         sampled.add(sample(5 * MS as i64, 10 * MS)).unwrap();
         // [-10, 10] and [-5, 15] meet in [-5, 10].
         let now = sampled.now().unwrap();
-        assert!((15 * MS..16 * MS).contains(&width(now)));
+        assert!((15 * MS..16 * MS).contains(&now.width()));
         assert!(now.earliest.0.abs_diff(wall_nanos()) < 10 * MS);
+    }
+
+    #[test]
+    fn a_window_wont_read_once_true_time_may_be_past_a_leap_second() {
+        let time = std::sync::Arc::new(crate::ManualTime::new(5_000 * MS));
+        let taken = |at| Taken {
+            sample: sample(0, MS),
+            at,
+        };
+        // A reading's latest is 5,001 ms: the leap is a nanosecond on, then
+        // at it.
+        let sampled = Sampled::taking(
+            taken(time.moment()),
+            Some(Nanos(5_001 * MS + 1)),
+            time.clone(),
+        );
+        assert!(sampled.now().is_ok());
+        let sampled = Sampled::taking(taken(time.moment()), Some(Nanos(5_001 * MS)), time.clone());
+        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
+        // A sample that announces none reads again.
+        sampled.take(taken(time.moment()), None).unwrap();
+        assert!(sampled.now().is_ok());
     }
 
     #[test]
@@ -920,7 +949,7 @@ mod tests {
         let now = sampled.now().unwrap();
         let ahead = wall_nanos() + 1_000 * MS;
         assert!(now.earliest.0.abs_diff(ahead) < 10 * MS, "{now:?}");
-        assert!(width(now) < 3 * MS);
+        assert!(now.width() < 3 * MS);
     }
 
     #[test]
@@ -929,9 +958,9 @@ mod tests {
         for _ in 0..7 {
             sampled.add(sample(0, 100 * MS)).unwrap();
         }
-        assert!(width(sampled.now().unwrap()) < 3 * MS);
+        assert!(sampled.now().unwrap().width() < 3 * MS);
         sampled.add(sample(0, 100 * MS)).unwrap();
-        assert!(width(sampled.now().unwrap()) >= 200 * MS);
+        assert!(sampled.now().unwrap().width() >= 200 * MS);
     }
 
     #[test]

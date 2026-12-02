@@ -424,9 +424,8 @@ fn a_suspend_the_monotonic_clock_counts_widens_the_bound() {
     let before = clock.now().unwrap();
     time.advance(Duration::from_secs(60));
     let after = clock.now().unwrap();
-    let width = |reading: Reading| reading.width();
     // A minute of drift at 500 ppm is 30 ms each side.
-    assert_eq!(width(after) - width(before), 60_000_000);
+    assert_eq!(after.width() - before.width(), 60_000_000);
     // The server is in step with the system clock, which is true time.
     assert!(after.earliest.0 <= time.wall() && time.wall() <= after.latest.0);
 }
@@ -434,12 +433,11 @@ fn a_suspend_the_monotonic_clock_counts_widens_the_bound() {
 #[test]
 fn a_failed_resync_leaves_the_bound_growing_from_each_sample() {
     let (time, clock) = driven(1);
-    let width = |reading: Reading| reading.width();
-    let before = width(clock.now().unwrap());
+    let before = clock.now().unwrap().width();
     time.advance(Duration::from_secs(10));
     assert!(matches!(clock.resync(), Err(ClockError::Io(_))));
     // Ten seconds of drift since the sample: 5 ms each side.
-    assert_eq!(width(clock.now().unwrap()) - before, 10_000_000);
+    assert_eq!(clock.now().unwrap().width() - before, 10_000_000);
 }
 
 #[tokio::test]
@@ -856,17 +854,20 @@ fn stray_datagrams_before_a_reply_are_skipped() {
     reads_ahead(&clock, 0);
 }
 
-/// A server in step with true time that steps the client's system clock
-/// `by` nanoseconds while it holds the request, as a time service might.
-fn stepping(time: Arc<ManualTime>, by: i64) -> SocketAddr {
+/// A server in step with true time that holds its request until the
+/// servers counting into `others` have each been asked, then steps the
+/// client's system clock `by` nanoseconds, as a time service might, and
+/// answers.
+fn stepping(time: Arc<ManualTime>, by: i64, others: Vec<Arc<AtomicUsize>>) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     thread::spawn(move || {
         let mut request = [0; 48];
         let (_, client) = socket.recv_from(&mut request).unwrap();
-        thread::sleep(Duration::from_millis(200));
+        while others.iter().any(|count| asked(count) == 0) {
+            thread::yield_now();
+        }
         time.step(by);
-        thread::sleep(Duration::from_millis(200));
         let _ = socket.send_to(&reply(&request, Answer::Ahead(0)), client);
     });
     address
@@ -877,14 +878,13 @@ fn a_step_during_a_sync_moves_true_time_with_the_monotonic_clock() {
     for by in [50_000_000, -50_000_000] {
         let truth = wall();
         let time = Arc::new(ManualTime::new(truth));
-        // Two servers answer before the step, and the third after it: the
-        // step falls between their replies and the sample, and between the
-        // third's request and its reply.
-        let mut servers = vec![
-            counting(vec![Answer::Ahead(0)]).0,
-            counting(vec![Answer::Ahead(0)]).0,
-        ];
-        servers.push(stepping(time.clone(), by));
+        // Two servers are asked before the step, and the third answers
+        // after it: the step falls between their requests and the sample,
+        // and between the third's request and its reply.
+        let (first, first_asked) = counting(vec![Answer::Ahead(0)]);
+        let (second, second_asked) = counting(vec![Answer::Ahead(0)]);
+        let third = stepping(time.clone(), by, vec![first_asked, second_asked]);
+        let servers = vec![first, second, third];
         let clock = NtpClock::sync_with(Servers::new(servers), time.clone()).unwrap();
         assert_eq!(time.wall(), truth.wrapping_add_signed(by));
         let now = clock.now().unwrap();

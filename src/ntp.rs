@@ -32,7 +32,7 @@ use crate::{
     refresher,
     servers::Lookups,
     status::Faults,
-    wall::{self, Sample, Sampled},
+    wall::{self, Sample, Sampled, Taken},
 };
 
 /// Seconds from 1900, NTP's epoch, to 1970, the Unix epoch.
@@ -95,18 +95,6 @@ fn end_of_month(nanos: u64) -> u64 {
     let first = era * 146_097 + 365 * year_of_era + year_of_era / 4 - year_of_era / 100
         + (153 * month + 2) / 5;
     (first - 719_468) * DAY
-}
-
-/// `reading`, unless an announced leap second, at `leap`, may have passed.
-/// The window reads true time off the monotonic clock, which a leap second
-/// doesn't repeat or skip as Unix time does, so a reading past one may be a
-/// second out until a sample taken after it. `leap` is 0 when none is
-/// announced.
-fn before_leap(reading: Reading, leap: u64) -> Result<Reading, ClockFault> {
-    if leap != 0 && reading.latest.0 >= leap {
-        return Err(ClockFault::Unsynchronized);
-    }
-    Ok(reading)
 }
 
 /// What the last sync found, whether it succeeded or not.
@@ -209,8 +197,6 @@ pub struct NtpClock<T = OsTime> {
     peers: Mutex<Vec<Peer>>,
     last: Mutex<SyncReport>,
     sampled: Sampled<T>,
-    /// When a leap second the servers announce falls, or 0.
-    leap: AtomicU64,
     faults: Faults,
     failed_syncs: AtomicU64,
 }
@@ -227,14 +213,14 @@ impl<T: TimeSource> NtpClock<T> {
     /// [`NtpClock::sync`], on the clocks `time` reads.
     pub fn sync_with(servers: Servers, time: T) -> Result<Self, ClockError> {
         let mut peers: Vec<Peer> = servers.names.iter().map(|_| Peer::default()).collect();
-        let (sample, report) = sync(&servers, &mut peers, &time);
-        let (sample, at) = sample?;
+        let (taken, report) = sync(&servers, &mut peers, &time);
+        let taken = taken?;
+        let leap = leap_at(report.leap, taken);
         Ok(Self {
             servers,
             peers: Mutex::new(peers),
-            leap: AtomicU64::new(leap_at(&report, sample, at)),
             last: Mutex::new(report),
-            sampled: Sampled::new_at(sample, at, time),
+            sampled: Sampled::taking(taken, leap, time),
             faults: Faults::default(),
             failed_syncs: AtomicU64::new(0),
         })
@@ -246,25 +232,15 @@ impl<T: TimeSource> NtpClock<T> {
     /// which the clock then replaces with the sample alone.
     pub fn resync(&self) -> Result<(), ClockError> {
         let mut peers = self.peers.lock();
-        let (sample, report) = sync(&self.servers, &mut peers, self.sampled.time());
-        let (sample, at) = match sample {
-            Ok(taken) => taken,
-            Err(failed) => {
-                *self.last.lock() = report;
-                self.failed_syncs.fetch_add(1, Ordering::Relaxed);
-                return Err(failed);
-            }
-        };
-        self.leap
-            .store(leap_at(&report, sample, at), Ordering::Relaxed);
+        let (taken, report) = sync(&self.servers, &mut peers, self.sampled.time());
+        let announced = report.leap;
         *self.last.lock() = report;
-        Ok(self.faults.record(self.sampled.add_at(sample, at))?)
-    }
-
-    /// The window's reading, unless a leap second may have passed since
-    /// its newest sample.
-    fn reading(&self) -> Result<Reading, ClockFault> {
-        before_leap(self.sampled.now()?, self.leap.load(Ordering::Relaxed))
+        let Ok(taken) = taken else {
+            self.failed_syncs.fetch_add(1, Ordering::Relaxed);
+            return taken.map(|_| ());
+        };
+        let leap = leap_at(announced, taken);
+        Ok(self.faults.record(self.sampled.take(taken, leap))?)
     }
 
     /// The clock's state, read without counting a fault or touching the
@@ -275,7 +251,7 @@ impl<T: TimeSource> NtpClock<T> {
             failed_syncs: self.failed_syncs.load(Ordering::Relaxed),
             last_sync: Some(self.last_sync()),
             drift: Some(self.sampled.drift()),
-            ..ClockStatus::of(self.reading(), self.faults.counts())
+            ..ClockStatus::of(self.sampled.now(), self.faults.counts())
         }
     }
 
@@ -287,7 +263,7 @@ impl<T: TimeSource> NtpClock<T> {
 
 impl<T: TimeSource> Clock for NtpClock<T> {
     fn now(&self) -> Result<Reading, ClockFault> {
-        self.faults.record(self.reading())
+        self.faults.record(self.sampled.now())
     }
 
     fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
@@ -295,12 +271,12 @@ impl<T: TimeSource> Clock for NtpClock<T> {
     }
 }
 
-/// When the leap second a sync's servers announce falls: the end of the
-/// month true time is in at `at`, as `sample` measures it. 0 when they
-/// announce none.
-fn leap_at(report: &SyncReport, sample: Sample, at: Moment) -> u64 {
-    report.leap.map_or(0, |_| {
-        end_of_month(at.wall.saturating_add_signed(sample.offset))
+/// When a leap second the servers `announced` falls: the end of the
+/// month true time is in, as `taken` measures it.
+fn leap_at(announced: Option<Leap>, taken: Taken) -> Option<Nanos> {
+    announced.map(|_| {
+        let now = taken.at.wall.saturating_add_signed(taken.sample.offset);
+        Nanos(end_of_month(now))
     })
 }
 
@@ -328,13 +304,12 @@ impl Reply {
 }
 
 /// Asks every server that may be asked, at once, and keeps the majority's
-/// range, as a sample and the moment it is measured against. The report
-/// says what the sync found, even when it fails.
+/// range. The report says what the sync found, even when it fails.
 fn sync(
     servers: &Servers,
     peers: &mut [Peer],
     time: &impl TimeSource,
-) -> (Result<(Sample, Moment), ClockError>, SyncReport) {
+) -> (Result<Taken, ClockError>, SyncReport) {
     let now = time.monotonic();
     let mut report = SyncReport::default();
     let mut asked: Vec<usize> = (0..servers.names.len())
@@ -370,9 +345,9 @@ fn sync(
     }
     // Each answer was measured against the moment its request went out,
     // the slowest up to a key exchange's deadline ago: each moves to now.
-    let stamped = time.moment();
-    let sample = agree(servers, peers, &asked, replies, now, stamped, &mut report)
-        .map(|sample| (sample, stamped));
+    let at = time.moment();
+    let sample = agree(servers, peers, &asked, replies, now, at, &mut report)
+        .map(|sample| Taken { sample, at });
     for (name, peer) in servers.names.iter().zip(peers.iter()) {
         if peer.schedule.denied {
             report.denied.push(name.clone());
@@ -422,7 +397,8 @@ fn query_all(
     })
 }
 
-/// Sorts the replies into the report, and keeps the majority's range.
+/// Sorts the replies into the report, moves each answer to moment
+/// `stamped`, and keeps the majority's range there.
 fn agree(
     servers: &Servers,
     peers: &mut [Peer],
@@ -439,7 +415,7 @@ fn agree(
         match reply.result {
             Ok(answer) => {
                 peers[at].schedule.answered(reply.authenticated);
-                answers.push((name, answer));
+                answers.push((name, answer.aged(stamped), answer.leap));
             }
             Err(ClockError::Kiss(code)) => {
                 peers[at].schedule.kissed(code, now, reply.authenticated);
@@ -460,16 +436,13 @@ fn agree(
             answered: answers.len(),
         });
     }
-    let ranges: Vec<_> = answers
-        .iter()
-        .map(|(_, answer)| range(&answer.sample))
-        .collect();
+    let ranges: Vec<_> = answers.iter().map(|(_, sample, _)| range(sample)).collect();
     let agreeing = majority(&ranges).ok_or(ClockError::Disagree)?;
     let mut samples = Vec::new();
-    for (at, (name, answer)) in answers.into_iter().enumerate() {
+    for (at, (name, sample, leap)) in answers.into_iter().enumerate() {
         if agreeing.contains(&at) {
-            samples.push(answer.aged(stamped));
-            report.leap = report.leap.or(answer.leap);
+            samples.push(sample);
+            report.leap = report.leap.or(leap);
         } else {
             report.falsetickers.push(name);
         }
@@ -511,11 +484,6 @@ struct Answer {
 }
 
 impl Answer {
-    /// The answer, as measured against moment `at`.
-    fn at(self, at: Moment) -> Self {
-        Self { at, ..self }
-    }
-
     /// The sample, measured against moment `stamped` instead. True time
     /// follows the monotonic clock from the moment the sample was measured
     /// against, so a step of the system clock since moves the offset, not
@@ -526,7 +494,7 @@ impl Answer {
         let moved = i128::from(stamped.wall) - i128::from(self.at.wall);
         let offset = i128::from(self.sample.offset) + i128::from(elapsed) - moved;
         Sample {
-            offset: offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+            offset: wall::clamp_i64(offset),
             bound: self
                 .sample
                 .bound
@@ -669,16 +637,7 @@ fn query(server: &str, lookups: &Lookups, time: &impl TimeSource) -> Result<Answ
         Instant::now,
         connected,
         packet,
-        |reply| {
-            let sent = sent.get();
-            // A datagram that isn't a server's reply to this request is
-            // passed over, so a stray or forged one can't end the query.
-            if !answers_request(reply, sent.wall) {
-                return None;
-            }
-            let measured = answer(reply, sent.wall, received(sent, time));
-            Some(measured.map(|answer| answer.at(sent)))
-        },
+        |reply| answer(reply, sent.get(), received(sent.get(), time)),
     )
 }
 
@@ -727,8 +686,7 @@ fn ask_nts(
         sent.set((moment, unique));
         Ok(packet)
     };
-    let mut nak_seen = false;
-    let result = ask(
+    ask(
         &addresses,
         deadline,
         Instant::now,
@@ -736,24 +694,22 @@ fn ask_nts(
         packet,
         |reply| {
             let (sent, unique) = sent.get();
-            if let Some(header) = association.borrow_mut().verify(reply, &unique) {
+            let verified = association.borrow_mut().verify(reply, &unique);
+            if let Some(result) =
+                verified.and_then(|header| answer(header, sent, received(sent, time)))
+            {
                 return Some(Ok(Reply {
-                    result: answer(header, sent.wall, received(sent, time))
-                        .map(|answer| answer.at(sent)),
+                    result,
                     authenticated: true,
                 }));
             }
             if nak(reply, sent.wall, &unique) {
-                nak_seen = true;
+                association.borrow_mut().cookies.clear();
                 return Some(Err(NtsError::Nak.into()));
             }
             None
         },
-    );
-    if nak_seen {
-        association.borrow_mut().cookies.clear();
-    }
-    result
+    )
 }
 
 /// Whether `reply` is an NTS NAK to the request sent at `sent` with
@@ -768,11 +724,7 @@ fn nak(reply: &[u8], sent: u64, unique: &[u8; 32]) -> bool {
             .iter()
             .any(|&(_, kind, body)| kind == nts::UNIQUE_ID && body == unique)
     });
-    echoed
-        && header[0] & 0b111 == 4
-        && header[1] == 0
-        && &header[12..16] == b"NTSN"
-        && header[24..32] == to_ntp(sent).to_be_bytes()
+    echoed && answers_request(header, sent) && header[1] == 0 && &header[12..16] == b"NTSN"
 }
 
 /// Whether `reply` is a server's reply to the request sent at `sent`: 48
@@ -790,22 +742,24 @@ fn request(sent: u64) -> [u8; PACKET] {
     packet
 }
 
-/// What a server's reply gives, from the system clock's readings when the
-/// request was sent and the reply received. A reply with stratum 0 is a
-/// Kiss-o'-Death, whose code is in the reference id.
-fn answer(reply: &[u8], sent: u64, received: u64) -> Result<Answer, ClockError> {
-    let reply: &[u8; PACKET] = reply
-        .try_into()
-        .map_err(|_| ClockError::Reply("not 48 bytes"))?;
+/// What a server's reply to the request sent at moment `sent` gives, with
+/// `received` when it came on the system clock as `sent` read it. `None`
+/// when it isn't a server's reply to that request, as a stray or forged
+/// datagram, which the query then passes over. A reply with stratum 0 is
+/// a Kiss-o'-Death, whose code is in the reference id.
+fn answer(reply: &[u8], sent: Moment, received: u64) -> Option<Result<Answer, ClockError>> {
+    if !answers_request(reply, sent.wall) {
+        return None;
+    }
+    Some(measure(reply, sent, received))
+}
+
+/// [`answer`], for a reply already known to answer the request.
+fn measure(reply: &[u8], sent: Moment, received: u64) -> Result<Answer, ClockError> {
     let word =
         |at: usize| u32::from_be_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]]);
     let stamp = |at: usize| (u64::from(word(at)) << 32) + u64::from(word(at + 4));
-    if reply[0] & 0b111 != 4 {
-        return Err(ClockError::Reply("not a server's reply"));
-    }
-    if stamp(24) != to_ntp(sent) {
-        return Err(ClockError::Reply("it answers another request"));
-    }
+    let (sent, at) = (sent.wall, sent);
     if reply[1] == 0 {
         return Err(ClockError::Kiss(word(12).to_be_bytes()));
     }
@@ -828,11 +782,7 @@ fn answer(reply: &[u8], sent: u64, received: u64) -> Result<Answer, ClockError> 
         offset: i64::try_from(offset).map_err(|_| ClockError::Reply("offset out of range"))?,
         bound: u64::try_from(bound).unwrap_or(u64::MAX),
     };
-    Ok(Answer {
-        sample,
-        leap,
-        at: UNSENT,
-    })
+    Ok(Answer { sample, leap, at })
 }
 
 /// Runs the reply parser on arbitrary bytes, for the fuzzer. The first 16
@@ -847,13 +797,14 @@ pub fn fuzz_answer(data: &[u8]) {
     let Some((received, reply)) = rest.split_first_chunk::<8>() else {
         return;
     };
-    let sent = u64::from_le_bytes(*sent);
+    let mut sent_at = UNSENT;
+    sent_at.wall = u64::from_le_bytes(*sent);
     let received = u64::from_le_bytes(*received);
     let mut reply = reply.to_vec();
-    if sent % 2 == 1 && reply.len() >= 32 {
-        reply[24..32].copy_from_slice(&to_ntp(sent).to_be_bytes());
+    if sent_at.wall % 2 == 1 && reply.len() >= 32 {
+        reply[24..32].copy_from_slice(&to_ntp(sent_at.wall).to_be_bytes());
     }
-    let _ = answer(&reply, sent, received);
+    let _ = answer(&reply, sent_at, received);
 }
 
 /// NTP's short format, 16.16 fixed-point seconds, in nanoseconds.
@@ -1008,7 +959,7 @@ mod tests {
             if origin_matches && bytes.len() >= 32 {
                 bytes[24..32].copy_from_slice(&to_ntp(sent).to_be_bytes());
             }
-            let _ = answer(&bytes, sent, received);
+            let _ = measured(&bytes, sent, received);
         }
     }
 
@@ -1074,7 +1025,10 @@ mod tests {
         let ms = 1_000_000;
         let server = 5_000 * ms;
         let packet = reply(NOW, NOW + server + 10 * ms, NOW + server + 12 * ms);
-        let sample = answer(&packet, NOW, NOW + 42 * ms).unwrap().sample;
+        let sample = measured(&packet, NOW, NOW + 42 * ms)
+            .unwrap()
+            .unwrap()
+            .sample;
         // ((10 + 5000) + (5012 - 42)) / 2 = 4990 ms, the round trip is
         // 42 - 2 = 40 ms, and the root delay and dispersion are 0.5 s and 1 s.
         assert!((sample.offset - 4_990 * ms as i64).abs() <= 1);
@@ -1084,7 +1038,7 @@ mod tests {
     #[test]
     fn a_reply_whose_clock_ran_backwards_has_no_negative_round_trip() {
         let packet = reply(NOW, NOW + 50, NOW + 100);
-        let sample = answer(&packet, NOW, NOW + 10).unwrap().sample;
+        let sample = measured(&packet, NOW, NOW + 10).unwrap().unwrap().sample;
         assert_eq!(sample.bound, 250_000_000 + 1_000_000_000);
     }
 
@@ -1094,7 +1048,9 @@ mod tests {
         kiss[0] = 0xe4;
         kiss[1] = 0;
         kiss[12..16].copy_from_slice(b"RATE");
-        assert!(matches!(answer(&kiss, NOW, NOW), Err(ClockError::Kiss(code)) if &code == b"RATE"));
+        assert!(
+            matches!(measured(&kiss, NOW, NOW), Some(Err(ClockError::Kiss(code))) if &code == b"RATE")
+        );
         assert_eq!(
             ClockError::Kiss(*b"DENY").to_string(),
             "the NTP server sent Kiss-o'-Death DENY"
@@ -1106,7 +1062,7 @@ mod tests {
         let leap = |indicator: u8| {
             let mut packet = reply(NOW, NOW, NOW);
             packet[0] = indicator << 6 | 0x24;
-            answer(&packet, NOW, NOW).unwrap().leap
+            measured(&packet, NOW, NOW).unwrap().unwrap().leap
         };
         assert_eq!(leap(0), None);
         assert_eq!(leap(1), Some(Leap::Insert));
@@ -1337,6 +1293,11 @@ mod tests {
         }
     }
 
+    /// [`answer`] to a request sent when the system clock read `sent`.
+    fn measured(packet: &[u8], sent: u64, received: u64) -> Option<Result<Answer, ClockError>> {
+        answer(packet, moment(sent, 0, 0), received)
+    }
+
     #[test]
     fn an_answer_ages_by_the_drift_since_it_was_measured() {
         let answer = Answer {
@@ -1345,9 +1306,8 @@ mod tests {
                 bound: 7,
             },
             leap: None,
-            at: UNSENT,
-        }
-        .at(moment(50_000_000_000, 1_000_000_000, 2));
+            at: moment(50_000_000_000, 1_000_000_000, 2),
+        };
         // Two seconds at 500 ppm: 1 ms, and both moments' uncertainty.
         assert_eq!(
             answer.aged(moment(52_000_000_000, 3_000_000_000, 3)),
@@ -1400,6 +1360,45 @@ mod tests {
             far.aged(moment(u64::MAX, 1_000_000_000, 0)).offset,
             i64::MIN
         );
+    }
+
+    #[test]
+    fn servers_vote_on_their_answers_moved_to_one_moment() {
+        let ms = 1_000_000;
+        let wall = 50_000_000_000;
+        let reply = |offset: i64, sent: Moment| Reply {
+            result: Ok(Answer {
+                sample: Sample {
+                    offset,
+                    bound: 10 * ms,
+                },
+                leap: None,
+                at: sent,
+            }),
+            authenticated: false,
+        };
+        // Two requests go out, the system clock steps 50 ms ahead, and the
+        // third goes out: its offset is 50 ms less, for the same true time.
+        let replies = vec![
+            reply(0, moment(wall, 0, 0)),
+            reply(0, moment(wall, 0, 0)),
+            reply(-50 * ms as i64, moment(wall + 50 * ms, 0, 0)),
+        ];
+        let servers = Servers::new(["a", "b", "c"]);
+        let mut peers: Vec<Peer> = (0..3).map(|_| Peer::default()).collect();
+        let mut report = SyncReport::default();
+        let stamped = moment(wall + 50 * ms, 0, 0);
+        let sample = agree(
+            &servers,
+            &mut peers,
+            &[0, 1, 2],
+            replies,
+            0,
+            stamped,
+            &mut report,
+        );
+        assert!(report.falsetickers.is_empty(), "{report:?}");
+        assert_eq!(sample.unwrap().offset, -50 * ms as i64);
     }
 
     #[test]
@@ -1458,32 +1457,21 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_that_may_be_past_a_leap_second_is_refused() {
-        let reading = |latest| Reading {
-            earliest: Nanos(0),
-            latest: Nanos(latest),
-        };
-        assert_eq!(before_leap(reading(99), 100), Ok(reading(99)));
-        assert_eq!(
-            before_leap(reading(100), 100),
-            Err(ClockFault::Unsynchronized)
-        );
-        assert_eq!(before_leap(reading(u64::MAX), 0), Ok(reading(u64::MAX)));
-    }
-
-    #[test]
     fn a_leap_second_is_noted_for_the_end_of_the_month_true_time_is_in() {
-        let mut report = SyncReport::default();
-        let sample = Sample {
-            offset: 2_000_000_000,
-            bound: 0,
-        };
         // The system clock reads a second before 2027; true time is a
         // second into it.
-        let at = moment(unix(1_798_761_599), 0, 0);
-        assert_eq!(leap_at(&report, sample, at), 0);
-        report.leap = Some(Leap::Insert);
-        assert_eq!(leap_at(&report, sample, at), unix(1_801_440_000));
+        let taken = Taken {
+            sample: Sample {
+                offset: 2_000_000_000,
+                bound: 0,
+            },
+            at: moment(unix(1_798_761_599), 0, 0),
+        };
+        assert_eq!(leap_at(None, taken), None);
+        assert_eq!(
+            leap_at(Some(Leap::Insert), taken),
+            Some(Nanos(unix(1_801_440_000)))
+        );
     }
 
     #[test]
@@ -1573,14 +1561,10 @@ mod tests {
     #[test]
     fn a_bad_reply_is_refused() {
         let good = reply(NOW, NOW, NOW);
-        let refused = |packet: &[u8], why: &str| match answer(packet, NOW, NOW) {
-            Err(ClockError::Reply(reason)) => assert_eq!(reason, why),
+        let refused = |packet: &[u8], why: &str| match measured(packet, NOW, NOW) {
+            Some(Err(ClockError::Reply(reason))) => assert_eq!(reason, why),
             other => panic!("{other:?}"),
         };
-        refused(&good[..47], "not 48 bytes");
-        let mut client = good;
-        client[0] = 0x23;
-        refused(&client, "not a server's reply");
         let mut alarm = good;
         alarm[0] = 0xe4;
         refused(&alarm, "the server isn't synchronized");
@@ -1589,16 +1573,25 @@ mod tests {
         refused(&unsynced, "the server isn't synchronized");
         let mut stratum_15 = good;
         stratum_15[1] = 15;
-        assert!(answer(&stratum_15, NOW, NOW).is_ok());
-        refused(&reply(NOW + 1_000, NOW, NOW), "it answers another request");
-        let mut kiss = reply(NOW + 1_000, NOW, NOW);
-        kiss[1] = 0;
-        refused(&kiss, "it answers another request");
+        assert!(measured(&stratum_15, NOW, NOW).unwrap().is_ok());
         // Answered at 1970 and received at the end of u64 time.
-        match answer(&reply(NOW, 0, 0), NOW, u64::MAX) {
-            Err(ClockError::Reply(reason)) => assert_eq!(reason, "offset out of range"),
+        match measured(&reply(NOW, 0, 0), NOW, u64::MAX) {
+            Some(Err(ClockError::Reply(reason))) => assert_eq!(reason, "offset out of range"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_datagram_that_isnt_a_reply_to_the_request_is_passed_over() {
+        let good = reply(NOW, NOW, NOW);
+        assert!(measured(&good[..47], NOW, NOW).is_none());
+        let mut client = good;
+        client[0] = 0x23;
+        assert!(measured(&client, NOW, NOW).is_none());
+        assert!(measured(&reply(NOW + 1_000, NOW, NOW), NOW, NOW).is_none());
+        let mut kiss = reply(NOW + 1_000, NOW, NOW);
+        kiss[1] = 0;
+        assert!(measured(&kiss, NOW, NOW).is_none());
     }
 
     #[test]

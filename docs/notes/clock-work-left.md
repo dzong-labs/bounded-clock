@@ -1,7 +1,7 @@
 ---
 title: Clock work left
 type: note
-summary: The clock in docs/specs/clock.md is built; what remains is deferred until a deployment on EC2, unverified on Fargate, or waits on the merge.
+summary: The clock in docs/specs/clock.md is built; what remains is deferred until a host with a reference clock, unverified on container platforms, or waits until the crate is on main.
 status: evolving
 ---
 
@@ -9,12 +9,12 @@ status: evolving
 
 ## Where it stands
 
-The clock that [[clock]] specifies is built, the port and the clocks. What follows is outside the spec: work deferred, questions not yet answered, and checks that run after the merge.
+The clock that [[clock]] specifies is built, the port and the clocks. What follows is outside the spec: work deferred, questions not yet answered, and checks that run once the crate is on main.
 
 ## Deferred
 
-- **A ClockBound clock.** AWS ClockBound publishes a bound of microseconds, which would cut a wait from tens of milliseconds. It runs as a daemon on the host, and ECS on Fargate has no host to run it on, so it waits for an EC2 deployment. It would be its own `SystemClock` variant, reading ClockBound's shared memory through `clock-bound-client` 2.0.3 behind an opt-in feature; ClockBound 3.0 was still in beta when this was decided.
-- **A soak test.** A long run comparing readings against a reference clock, such as ClockBound or a PTP hardware clock, counting readings whose range misses it. Neither CI nor Fargate has a reference clock, so it waits for EC2 too.
+- **A ClockBound clock.** AWS ClockBound publishes a bound of microseconds, which would cut a wait from tens of milliseconds. It runs as a daemon on the host, so it needs a host that runs one; a container platform without host access, such as ECS on Fargate, can't. It would be its own `SystemClock` variant, reading ClockBound's shared memory through `clock-bound-client` 2.0.3 behind an opt-in feature; ClockBound 3.0 was still in beta when this was decided.
+- **A soak test.** A long run comparing readings against a reference clock, such as ClockBound or a PTP hardware clock, counting readings whose range misses it. CI has no reference clock, so it waits for a host with one too.
 
 ## Explored and rejected
 
@@ -26,12 +26,12 @@ The clock that [[clock]] specifies is built, the port and the clocks. What follo
 
   Other Rust NTS crates were no better reviewed than ours, or too young. NTP is the fallback behind `LinuxClock`, so `nts.rs` stays, its parsers fuzzed instead. ntp-proto may still serve as a test oracle, its server checking that our client interoperates.
 
-## Unverified on Fargate
+## Unverified on container platforms
 
-- Whether a Fargate task's kernel reports a synchronized clock. If it does, `SystemClock` takes `LinuxClock`, with a bound from the platform's own time sync.
-- Whether a task can reach Amazon Time Sync at `169.254.169.123`. It smears leap seconds, so it can't join the public NTS servers in a quorum either way.
+- Whether a container's kernel, as on ECS Fargate, reports a synchronized clock. If it does, `SystemClock` takes `LinuxClock`, with a bound from the platform's own time sync.
+- Whether a container can reach Amazon Time Sync at `169.254.169.123`. It smears leap seconds, so it can't join the public NTS servers in a quorum either way.
 
-## After the merge
+## Once on main
 
 - Dispatch the `Clock platforms` workflow once: `LinuxClock` under chrony, and NTS from the public servers on Linux and Windows. It then runs weekly.
 - Run `cargo bench` on Linux for `linux_now` at 32 threads. `LinuxClock` reads the kernel under its lock, and the cost under contention hasn't been measured.

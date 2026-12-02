@@ -387,27 +387,39 @@ fn serve_exchanging(
 }
 
 /// NTS servers trusting only the test certificate, resolved to the
-/// simulated hosts.
+/// simulated hosts, each key exchange address after a refusing one: the
+/// exchange must move on to the next.
 fn servers(nts: &[&NtsServer], certificate: &[u8]) -> Servers {
+    let refusing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    servers_after(nts, certificate, refusing, None)
+}
+
+/// NTS servers trusting only `certificate`, resolved to the simulated
+/// hosts: each key exchange address after `ke_first`, and each NTP address
+/// after `ntp_first` when there is one.
+fn servers_after(
+    nts: &[&NtsServer],
+    certificate: &[u8],
+    ke_first: SocketAddr,
+    ntp_first: Option<SocketAddr>,
+) -> Servers {
     let addresses: HashMap<String, SocketAddr> = nts
         .iter()
         .map(|server| (format!("{}:4460", server.host), server.ke))
         .collect();
     let hosts: Vec<_> = nts.iter().map(|server| server.host).collect();
-    let refusing = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     Servers::nts(hosts)
         .unwrap()
         .trusting_only(certificate)
         .unwrap()
         .resolving_with(move |name: &str| match addresses.get(name) {
-            // A refusing address first: the exchange must move on to the next.
-            Some(address) => Ok(vec![refusing, *address]),
+            Some(address) => Ok(vec![ke_first, *address]),
             None => name
                 .parse()
-                .map(|address| vec![address])
+                .map(|address| ntp_first.into_iter().chain([address]).collect())
                 .map_err(|failed| io::Error::new(io::ErrorKind::InvalidInput, failed)),
         })
 }
@@ -606,22 +618,7 @@ fn certificate_of_another_authority() -> Vec<u8> {
 fn an_address_that_drops_packets_gives_the_next_its_share_of_the_deadline() {
     let (nts, certificate) = four(&[]);
     let blackhole: SocketAddr = "192.0.2.1:4460".parse().unwrap();
-    let addresses: HashMap<String, SocketAddr> = nts
-        .iter()
-        .map(|server| (format!("{}:4460", server.host), server.ke))
-        .collect();
-    let hosts: Vec<_> = nts.iter().map(|server| server.host).collect();
-    let servers = Servers::nts(hosts)
-        .unwrap()
-        .trusting_only(&certificate)
-        .unwrap()
-        .resolving_with(move |name: &str| match addresses.get(name) {
-            Some(address) => Ok(vec![blackhole, *address]),
-            None => name
-                .parse()
-                .map(|address| vec![address])
-                .map_err(|failed| io::Error::new(io::ErrorKind::InvalidInput, failed)),
-        });
+    let servers = servers_after(&all(&nts), &certificate, blackhole, None);
     let clock = NtpClock::sync(servers).unwrap();
     assert!(clock.last_sync().unanswered.is_empty());
 }
@@ -633,22 +630,11 @@ fn each_address_gets_a_request_and_cookie_of_its_own() {
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     silent.set_nonblocking(true).unwrap();
     let hole = silent.local_addr().unwrap();
-    let addresses: HashMap<String, SocketAddr> = nts
-        .iter()
-        .map(|server| (format!("{}:4460", server.host), server.ke))
-        .collect();
-    let hosts: Vec<_> = nts.iter().map(|server| server.host).collect();
-    let servers = Servers::nts(hosts)
+    let refusing = TcpListener::bind("127.0.0.1:0")
         .unwrap()
-        .trusting_only(&certificate)
-        .unwrap()
-        .resolving_with(move |name: &str| match addresses.get(name) {
-            Some(address) => Ok(vec![*address]),
-            None => name
-                .parse()
-                .map(|address| vec![hole, address])
-                .map_err(|failed| io::Error::new(io::ErrorKind::InvalidInput, failed)),
-        });
+        .local_addr()
+        .unwrap();
+    let servers = servers_after(&all(&nts), &certificate, refusing, Some(hole));
     let clock = NtpClock::sync(servers).unwrap();
     assert!(clock.last_sync().unanswered.is_empty());
     let spent: HashSet<Vec<u8>> = nts
