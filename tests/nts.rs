@@ -625,3 +625,45 @@ fn an_address_that_drops_packets_gives_the_next_its_share_of_the_deadline() {
     let clock = NtpClock::sync(servers).unwrap();
     assert!(clock.last_sync().unanswered.is_empty());
 }
+
+#[test]
+fn each_address_gets_a_request_and_cookie_of_its_own() {
+    let (nts, certificate) = four(&[]);
+    // A silent NTP address before each server's own, keeping what it got.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let hole = silent.local_addr().unwrap();
+    let addresses: HashMap<String, SocketAddr> = nts
+        .iter()
+        .map(|server| (format!("{}:4460", server.host), server.ke))
+        .collect();
+    let hosts: Vec<_> = nts.iter().map(|server| server.host).collect();
+    let servers = Servers::nts(hosts)
+        .unwrap()
+        .trusting_only(&certificate)
+        .unwrap()
+        .resolving_with(move |name: &str| match addresses.get(name) {
+            Some(address) => Ok(vec![*address]),
+            None => name
+                .parse()
+                .map(|address| vec![hole, address])
+                .map_err(|failed| io::Error::new(io::ErrorKind::InvalidInput, failed)),
+        });
+    let clock = NtpClock::sync(servers).unwrap();
+    assert!(clock.last_sync().unanswered.is_empty());
+    let spent: HashSet<Vec<u8>> = nts
+        .iter()
+        .flat_map(|server| server.state().spent.clone())
+        .collect();
+    let mut dropped = 0;
+    let mut packet = [0; 1_024];
+    while let Ok(length) = silent.recv(&mut packet) {
+        let (_, _, cookie) = *fields(&packet[48..length])
+            .iter()
+            .find(|(_, kind, _)| *kind == COOKIE)
+            .unwrap();
+        assert!(!spent.contains(cookie), "a cookie went to two addresses");
+        dropped += 1;
+    }
+    assert_eq!(dropped, 4);
+}

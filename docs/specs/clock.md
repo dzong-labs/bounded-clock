@@ -68,9 +68,13 @@ Servers that offer NTS include `time.cloudflare.com`, `nts.netnod.se`, `ptbtime1
 
 ### A sync
 
-A sync asks every server at once. The clock keeps the range where the most servers agree, as Marzullo's algorithm does, and a server outside it is a falseticker. A sync needs answers from at least three servers, so they can outvote one wrong one; with fewer it fails with `TooFewAnswers`, and the window stays as it was. Of `n` answers, up to `(n − 1) / 2` falsetickers are tolerated; past that, the sync fails with `Disagree`. Each answer's bound grows by drift from when its reply arrived to when the sample is stored. A server whose leap indicator announces a leap second is noted in the sync's report.
+A sync asks every server at once. The clock keeps the range where the most servers agree, as Marzullo's algorithm does, and a server outside it is a falseticker. A sync needs answers from at least three servers, so they can outvote one wrong one; with fewer it fails with `TooFewAnswers`, and the window stays as it was. Of `n` answers, up to `(n − 1) / 2` falsetickers are tolerated; past that, the sync fails with `Disagree`.
 
-Server names are resolved on every sync, so a pool's addresses can change. A lookup runs on a thread of its own, since a system lookup can't be interrupted. A query that finds a lookup of its name still running waits on it, within its own deadline, rather than starting another. A lookup running longer than a poll is taken to be stuck, and the next query starts a fresh one beside it, up to three threads a name, so one stuck lookup doesn't silence a server and a resolver that hangs can't hold more than three threads a name. A lookup whose resolver panics, or that the system can't start a thread for, fails that query alone. Every address a name resolves to is tried in turn, each with an equal share of the time left, so a dead address doesn't starve a working one. Resolving, connecting, sending and receiving all count against a query's 1 s.
+An answer is measured against the moment its request went out. T4 is that moment's system clock plus the monotonic time since, so a step of the system clock during the exchange doesn't skew the round trip. Each answer then moves to the moment the sync stores its sample: true time follows the monotonic clock, so a step of the system clock in between moves the offset, not true time, and the bound grows by drift over the monotonic time between and by both moments' uncertainty.
+
+A server whose leap indicator announces a leap second is noted in the sync's report. The window reads true time off the monotonic clock, which a leap second doesn't repeat or skip as Unix time does, so when the agreeing servers announce one, a reading whose `latest` reaches the end of the month faults `Unsynchronized` until a sync that announces none, taken after the leap.
+
+Server names are resolved on every sync, so a pool's addresses can change. A lookup runs on a thread of its own, since a system lookup can't be interrupted. A query that finds a lookup of its name still running waits on it, within its own deadline, rather than starting another. A lookup running longer than a poll is taken to be stuck, and the next query starts a fresh one beside it, up to three threads a name, so one stuck lookup doesn't silence a server and a resolver that hangs can't hold more than three threads a name. A lookup whose resolver panics, or that the system can't start a thread for, fails that query alone. Every address a name resolves to is tried in turn, each with an equal share of the time left, so a dead address doesn't starve a working one. Each gets a request of its own, with its own send time and, over NTS, its own cookie and identifier. A datagram that isn't a server's reply to the request, such as a stray or forged one, is skipped rather than ending the query. Resolving, connecting, sending and receiving all count against a query's 1 s.
 
 A server that answers Kiss-o'-Death is asked less often, as it requests. A kiss over NTS is honored as written. A kiss over plain NTP isn't authenticated, and an attacker on the path can forge one, so it is honored within limits:
 
@@ -182,6 +186,8 @@ The cases each class covers, at minimum.
 4. On Linux, time passed on `CLOCK_BOOTTIME` and the system clock together, as in a suspend, gives a reading that contains true time.
 5. A moment whose monotonic reads are far apart is retried up to three times, keeps the narrowest, and excuses that much step.
 6. A system clock before the Unix epoch reads as 0 without a panic.
+7. A step of the system clock during a sync, between a request and its reply or between a reply and the sample, leaves the reading containing true time.
+8. An answer moves to a later moment by the monotonic time between, less the system clock's movement, and saturates past an `i64`.
 
 #### Drift and the window
 
@@ -202,6 +208,7 @@ The cases each class covers, at minimum.
 
 1. Each fault a clock reports is counted by its kind in its status.
 2. A window whose bound is past 1 s faults `Unsynchronized`.
+3. A clock whose servers announce a leap second faults `Unsynchronized` once its reading's `latest` reaches the end of the month, and reads again after a resync that announces none. The end of the month is right across years, and in February of leap and common years, 2000 and 2100 included.
 
 #### NTP arithmetic
 
@@ -218,6 +225,7 @@ The cases each class covers, at minimum.
 4. A server that doesn't answer within the timeout is skipped, and a sync where none answers fails.
 5. A request is a version 4 client packet carrying its send time, and nothing else.
 6. Over IPv4 and IPv6 loopback, a simulated server's time is read within its bound.
+7. A datagram before the reply that isn't a server's reply, or answers another request, is skipped, and the reply is read.
 
 #### Agreement
 
@@ -241,6 +249,7 @@ The cases each class covers, at minimum.
 1. Against a local NTS server, key exchange gives cookies, and a query with one is answered and authenticated.
 2. A reply with an altered byte, or a wrong tag, is refused.
 3. A cookie is used once, and a fresh one from each reply replaces it.
+4. Each address a name resolves to gets a request and cookie of its own.
 
 #### Platform bounds
 
@@ -257,8 +266,9 @@ The cases each class covers, at minimum.
 
 1. `DevClock` reads 1, then 2. Started after 41, it reads 42.
 2. `DevClock`'s `wait` until 9 moves its next reading to 10, and a later `wait` until 3 doesn't move it back.
-3. `ManualClock` holds a wait while `earliest` is at or before `until`, and releases it once `earliest` passes.
-4. A fault set on `ManualClock` ends a wait and every reading until it is set again.
+3. `DevClock` stops at `u64::MAX` rather than overflowing, whether counted or waited there.
+4. `ManualClock` holds a wait while `earliest` is at or before `until`, and releases it once `earliest` passes.
+5. A fault set on `ManualClock` ends a wait and every reading until it is set again.
 
 #### Platforms
 

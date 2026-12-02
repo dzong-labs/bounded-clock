@@ -9,7 +9,7 @@
 //! agree.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
@@ -27,7 +27,7 @@ use crate::{Clock, ClockFault, Nanos, Reading};
 use rustls::ClientConfig;
 
 use crate::{
-    ClockError, ClockStatus, NtsError, OsTime, Servers, TimeSource,
+    ClockError, ClockStatus, Moment, NtsError, OsTime, Servers, TimeSource,
     nts::{self, Association},
     refresher,
     servers::Lookups,
@@ -62,11 +62,51 @@ const MAX_POLL: u64 = 131_072_000_000_000;
 /// The largest reply read: room for an NTS reply's cookies.
 const REPLY: usize = 2048;
 
-/// A leap second a server announces for the end of the day.
+/// A leap second a server announces for the end of the month.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Leap {
     Insert,
     Delete,
+}
+
+const DAY: u64 = 86_400 * 1_000_000_000;
+
+/// The end of the UTC month that `nanos` falls in, as nanoseconds since
+/// the Unix epoch: when a leap second announced during the month falls.
+///
+/// By Howard Hinnant's civil_from_days and days_from_civil, which count
+/// years from March, so February ends each and its leap day is last.
+fn end_of_month(nanos: u64) -> u64 {
+    let days = nanos / DAY + 719_468;
+    let era = days / 146_097;
+    let of_era = days % 146_097;
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month = (5 * of_year + 2) / 153;
+    // The month after, months counted from March: February's is March of
+    // the next year.
+    let year = era * 400 + year_of_era;
+    let (year, month) = if month == 11 {
+        (year + 1, 0)
+    } else {
+        (year, month + 1)
+    };
+    let (era, year_of_era) = (year / 400, year % 400);
+    let first = era * 146_097 + 365 * year_of_era + year_of_era / 4 - year_of_era / 100
+        + (153 * month + 2) / 5;
+    (first - 719_468) * DAY
+}
+
+/// `reading`, unless an announced leap second, at `leap`, may have passed.
+/// The window reads true time off the monotonic clock, which a leap second
+/// doesn't repeat or skip as Unix time does, so a reading past one may be a
+/// second out until a sample taken after it. `leap` is 0 when none is
+/// announced.
+fn before_leap(reading: Reading, leap: u64) -> Result<Reading, ClockFault> {
+    if leap != 0 && reading.latest.0 >= leap {
+        return Err(ClockFault::Unsynchronized);
+    }
+    Ok(reading)
 }
 
 /// What the last sync found, whether it succeeded or not.
@@ -169,6 +209,8 @@ pub struct NtpClock<T = OsTime> {
     peers: Mutex<Vec<Peer>>,
     last: Mutex<SyncReport>,
     sampled: Sampled<T>,
+    /// When a leap second the servers announce falls, or 0.
+    leap: AtomicU64,
     faults: Faults,
     failed_syncs: AtomicU64,
 }
@@ -186,12 +228,13 @@ impl<T: TimeSource> NtpClock<T> {
     pub fn sync_with(servers: Servers, time: T) -> Result<Self, ClockError> {
         let mut peers: Vec<Peer> = servers.names.iter().map(|_| Peer::default()).collect();
         let (sample, report) = sync(&servers, &mut peers, &time);
-        let sample = sample?;
+        let (sample, at) = sample?;
         Ok(Self {
             servers,
             peers: Mutex::new(peers),
+            leap: AtomicU64::new(leap_at(&report, sample, at)),
             last: Mutex::new(report),
-            sampled: Sampled::new(sample, time),
+            sampled: Sampled::new_at(sample, at, time),
             faults: Faults::default(),
             failed_syncs: AtomicU64::new(0),
         })
@@ -204,12 +247,24 @@ impl<T: TimeSource> NtpClock<T> {
     pub fn resync(&self) -> Result<(), ClockError> {
         let mut peers = self.peers.lock();
         let (sample, report) = sync(&self.servers, &mut peers, self.sampled.time());
-        *self.last.lock() = report;
-        let Ok(sample) = sample else {
-            self.failed_syncs.fetch_add(1, Ordering::Relaxed);
-            return sample.map(|_| ());
+        let (sample, at) = match sample {
+            Ok(taken) => taken,
+            Err(failed) => {
+                *self.last.lock() = report;
+                self.failed_syncs.fetch_add(1, Ordering::Relaxed);
+                return Err(failed);
+            }
         };
-        Ok(self.faults.record(self.sampled.add(sample))?)
+        self.leap
+            .store(leap_at(&report, sample, at), Ordering::Relaxed);
+        *self.last.lock() = report;
+        Ok(self.faults.record(self.sampled.add_at(sample, at))?)
+    }
+
+    /// The window's reading, unless a leap second may have passed since
+    /// its newest sample.
+    fn reading(&self) -> Result<Reading, ClockFault> {
+        before_leap(self.sampled.now()?, self.leap.load(Ordering::Relaxed))
     }
 
     /// The clock's state, read without counting a fault or touching the
@@ -220,7 +275,7 @@ impl<T: TimeSource> NtpClock<T> {
             failed_syncs: self.failed_syncs.load(Ordering::Relaxed),
             last_sync: Some(self.last_sync()),
             drift: Some(self.sampled.drift()),
-            ..ClockStatus::of(self.sampled.now(), self.faults.counts())
+            ..ClockStatus::of(self.reading(), self.faults.counts())
         }
     }
 
@@ -232,12 +287,21 @@ impl<T: TimeSource> NtpClock<T> {
 
 impl<T: TimeSource> Clock for NtpClock<T> {
     fn now(&self) -> Result<Reading, ClockFault> {
-        self.faults.record(self.sampled.now())
+        self.faults.record(self.reading())
     }
 
     fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
         wall::wait(self, until)
     }
+}
+
+/// When the leap second a sync's servers announce falls: the end of the
+/// month true time is in at `at`, as `sample` measures it. 0 when they
+/// announce none.
+fn leap_at(report: &SyncReport, sample: Sample, at: Moment) -> u64 {
+    report.leap.map_or(0, |_| {
+        end_of_month(at.wall.saturating_add_signed(sample.offset))
+    })
 }
 
 /// A server's schedule, and its NTS association once it has one.
@@ -264,12 +328,13 @@ impl Reply {
 }
 
 /// Asks every server that may be asked, at once, and keeps the majority's
-/// range. The report says what the sync found, even when it fails.
+/// range, as a sample and the moment it is measured against. The report
+/// says what the sync found, even when it fails.
 fn sync(
     servers: &Servers,
     peers: &mut [Peer],
     time: &impl TimeSource,
-) -> (Result<Sample, ClockError>, SyncReport) {
+) -> (Result<(Sample, Moment), ClockError>, SyncReport) {
     let now = time.monotonic();
     let mut report = SyncReport::default();
     let mut asked: Vec<usize> = (0..servers.names.len())
@@ -303,10 +368,11 @@ fn sync(
         peers[at].association = association;
         replies.push(reply);
     }
-    // The samples were measured when their replies came, the slowest up to
-    // a key exchange's deadline ago: each ages to now.
-    let stamped = time.monotonic();
-    let sample = agree(servers, peers, &asked, replies, now, stamped, &mut report);
+    // Each answer was measured against the moment its request went out,
+    // the slowest up to a key exchange's deadline ago: each moves to now.
+    let stamped = time.moment();
+    let sample = agree(servers, peers, &asked, replies, now, stamped, &mut report)
+        .map(|sample| (sample, stamped));
     for (name, peer) in servers.names.iter().zip(peers.iter()) {
         if peer.schedule.denied {
             report.denied.push(name.clone());
@@ -363,7 +429,7 @@ fn agree(
     asked: &[usize],
     replies: Vec<Reply>,
     now: u64,
-    stamped: u64,
+    stamped: Moment,
     report: &mut SyncReport,
 ) -> Result<Sample, ClockError> {
     let mut answers = Vec::new();
@@ -439,26 +505,52 @@ fn majority(ranges: &[(i128, i128)]) -> Option<Vec<usize>> {
 struct Answer {
     sample: Sample,
     leap: Option<Leap>,
-    /// The monotonic time the reply came, when the sample was measured.
-    at: u64,
+    /// The moment the request went out, which the sample is measured
+    /// against.
+    at: Moment,
 }
 
 impl Answer {
-    /// The answer, as measured at monotonic time `at`.
-    fn at(self, at: u64) -> Self {
+    /// The answer, as measured against moment `at`.
+    fn at(self, at: Moment) -> Self {
         Self { at, ..self }
     }
 
-    /// The sample, its bound widened by the drift from when it was
-    /// measured to `stamped`, the monotonic time the sync takes it.
-    fn aged(self, stamped: u64) -> Sample {
-        let since = Duration::from_nanos(stamped.saturating_sub(self.at));
+    /// The sample, measured against moment `stamped` instead. True time
+    /// follows the monotonic clock from the moment the sample was measured
+    /// against, so a step of the system clock since moves the offset, not
+    /// true time. The bound widens by the drift over the monotonic time
+    /// between, and by both moments' uncertainty.
+    fn aged(self, stamped: Moment) -> Sample {
+        let elapsed = stamped.monotonic.saturating_sub(self.at.monotonic);
+        let moved = i128::from(stamped.wall) - i128::from(self.at.wall);
+        let offset = i128::from(self.sample.offset) + i128::from(elapsed) - moved;
         Sample {
-            bound: self.sample.bound.saturating_add(wall::drift(since)),
-            ..self.sample
+            offset: offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+            bound: self
+                .sample
+                .bound
+                .saturating_add(wall::drift(Duration::from_nanos(elapsed)))
+                .saturating_add(self.at.uncertainty)
+                .saturating_add(stamped.uncertainty),
         }
     }
 }
+
+/// When a reply to the request sent at `sent` came, on the system clock as
+/// it read when the request went out: the monotonic time since, so a step
+/// of the system clock between the two can't skew the round trip.
+fn received(sent: Moment, time: &impl TimeSource) -> u64 {
+    let elapsed = time.monotonic().saturating_sub(sent.monotonic);
+    sent.wall.saturating_add(elapsed)
+}
+
+/// A moment before any request is sent.
+const UNSENT: Moment = Moment {
+    wall: 0,
+    monotonic: 0,
+    uncertainty: 0,
+};
 
 /// A connected socket that [`ask`] sends a request on and reads replies
 /// from.
@@ -503,18 +595,19 @@ fn left(deadline: Instant, now: Instant) -> io::Result<Duration> {
     Ok(left)
 }
 
-/// Sends `packet` to each of `addresses` in turn, on the socket `connect`
-/// gives, until one answers in a way `accept` takes, all by `deadline` as
-/// `now` reads the time. Each address gets an equal share of the time
-/// left, the last all of it, so a silent address can't starve a working
-/// one; one that refuses gives way at once. Packets `accept` passes over,
-/// such as a late reply to an earlier request, are skipped.
+/// Sends a request `packet` builds to each of `addresses` in turn, a fresh
+/// one for each, on the socket `connect` gives, until one answers in a way
+/// `accept` takes, all by `deadline` as `now` reads the time. Each address
+/// gets an equal share of the time left, the last all of it, so a silent
+/// address can't starve a working one; one that refuses gives way at once.
+/// Packets `accept` passes over, such as a late reply to an earlier
+/// request, are skipped. A request `packet` can't build ends the asking.
 fn ask<S: Datagrams, R>(
     addresses: &[SocketAddr],
     deadline: Instant,
     now: impl Fn() -> Instant,
     mut connect: impl FnMut(SocketAddr) -> io::Result<S>,
-    mut packet: impl FnMut() -> Vec<u8>,
+    mut packet: impl FnMut() -> Result<Vec<u8>, ClockError>,
     mut accept: impl FnMut(&[u8]) -> Option<Result<R, ClockError>>,
 ) -> Result<R, ClockError> {
     let mut failed = ClockError::NoServers;
@@ -528,7 +621,7 @@ fn ask<S: Datagrams, R>(
                 continue;
             }
         };
-        if let Err(error) = socket.send(&packet()) {
+        if let Err(error) = socket.send(&packet()?) {
             failed = error.into();
             continue;
         }
@@ -565,10 +658,10 @@ pub(crate) fn share(left: Duration, addresses: usize) -> Duration {
 fn query(server: &str, lookups: &Lookups, time: &impl TimeSource) -> Result<Answer, ClockError> {
     let deadline = Instant::now() + TIMEOUT;
     let addresses = lookups.resolve_by(server, deadline)?;
-    let sent = Cell::new(0);
+    let sent = Cell::new(UNSENT);
     let packet = || {
-        sent.set(time.wall());
-        request(sent.get()).to_vec()
+        sent.set(time.moment());
+        Ok(request(sent.get().wall).to_vec())
     };
     ask(
         &addresses,
@@ -577,8 +670,14 @@ fn query(server: &str, lookups: &Lookups, time: &impl TimeSource) -> Result<Answ
         connected,
         packet,
         |reply| {
-            let measured = answer(reply, sent.get(), time.wall());
-            Some(measured.map(|answer| answer.at(time.monotonic())))
+            let sent = sent.get();
+            // A datagram that isn't a server's reply to this request is
+            // passed over, so a stray or forged one can't end the query.
+            if !answers_request(reply, sent.wall) {
+                return None;
+            }
+            let measured = answer(reply, sent.wall, received(sent, time));
+            Some(measured.map(|answer| answer.at(sent)))
         },
     )
 }
@@ -605,8 +704,11 @@ fn query_nts(
     (reply, Some(association))
 }
 
-/// One NTS exchange. A NAK, the server saying it no longer knows our
-/// cookies, empties the association, so the next sync exchanges keys again.
+/// One NTS exchange. Each address the server's name resolves to gets a
+/// request of its own, with a fresh cookie, since NTS spends each once so
+/// requests can't be linked. A NAK, the server saying it no longer knows
+/// our cookies, empties the association, so the next sync exchanges keys
+/// again.
 fn ask_nts(
     association: &mut Association,
     lookups: &Lookups,
@@ -614,25 +716,34 @@ fn ask_nts(
 ) -> Result<Reply, ClockError> {
     let deadline = Instant::now() + TIMEOUT;
     let addresses = lookups.resolve_by(&association.server, deadline)?;
-    let sent = time.wall();
-    let unique = nts::random()?;
-    let packet = association.request(request(sent), unique)?;
+    let association = RefCell::new(association);
+    let sent = Cell::new((UNSENT, [0; 32]));
+    let packet = || {
+        let moment = time.moment();
+        let unique = nts::random()?;
+        let packet = association
+            .borrow_mut()
+            .request(request(moment.wall), unique)?;
+        sent.set((moment, unique));
+        Ok(packet)
+    };
     let mut nak_seen = false;
     let result = ask(
         &addresses,
         deadline,
         Instant::now,
         connected,
-        || packet.clone(),
+        packet,
         |reply| {
-            if let Some(header) = association.verify(reply, &unique) {
+            let (sent, unique) = sent.get();
+            if let Some(header) = association.borrow_mut().verify(reply, &unique) {
                 return Some(Ok(Reply {
-                    result: answer(header, sent, time.wall())
-                        .map(|answer| answer.at(time.monotonic())),
+                    result: answer(header, sent.wall, received(sent, time))
+                        .map(|answer| answer.at(sent)),
                     authenticated: true,
                 }));
             }
-            if nak(reply, sent, &unique) {
+            if nak(reply, sent.wall, &unique) {
                 nak_seen = true;
                 return Some(Err(NtsError::Nak.into()));
             }
@@ -640,7 +751,7 @@ fn ask_nts(
         },
     );
     if nak_seen {
-        association.cookies.clear();
+        association.borrow_mut().cookies.clear();
     }
     result
 }
@@ -662,6 +773,12 @@ fn nak(reply: &[u8], sent: u64, unique: &[u8; 32]) -> bool {
         && header[1] == 0
         && &header[12..16] == b"NTSN"
         && header[24..32] == to_ntp(sent).to_be_bytes()
+}
+
+/// Whether `reply` is a server's reply to the request sent at `sent`: 48
+/// bytes, in server mode, echoing its transmit time as the origin.
+fn answers_request(reply: &[u8], sent: u64) -> bool {
+    reply.len() == PACKET && reply[0] & 0b111 == 4 && reply[24..32] == to_ntp(sent).to_be_bytes()
 }
 
 /// A client request, version 4, with `sent` as its transmit time, which the
@@ -714,7 +831,7 @@ fn answer(reply: &[u8], sent: u64, received: u64) -> Result<Answer, ClockError> 
     Ok(Answer {
         sample,
         leap,
-        at: 0,
+        at: UNSENT,
     })
 }
 
@@ -1063,6 +1180,16 @@ mod tests {
             ports: &[u16],
             accept: impl FnMut(&[u8]) -> Option<Result<u8, ClockError>>,
         ) -> Result<u8, ClockError> {
+            self.ask_with(ports, || Ok(Vec::new()), accept)
+        }
+
+        /// [`Simulation::ask`], with requests `packet` builds.
+        fn ask_with(
+            &self,
+            ports: &[u16],
+            packet: impl FnMut() -> Result<Vec<u8>, ClockError>,
+            accept: impl FnMut(&[u8]) -> Option<Result<u8, ClockError>>,
+        ) -> Result<u8, ClockError> {
             let addresses: Vec<_> = ports
                 .iter()
                 .map(|&port| SocketAddr::from(([192, 0, 2, 1], port)))
@@ -1078,14 +1205,7 @@ mod tests {
                 })
             };
             let deadline = self.start + Duration::from_secs(1);
-            ask(
-                &addresses,
-                deadline,
-                || self.now(),
-                connect,
-                Vec::new,
-                accept,
-            )
+            ask(&addresses, deadline, || self.now(), connect, packet, accept)
         }
     }
 
@@ -1209,6 +1329,14 @@ mod tests {
         assert!(matches!(none, Err(ClockError::NoServers)));
     }
 
+    fn moment(wall: u64, monotonic: u64, uncertainty: u64) -> Moment {
+        Moment {
+            wall,
+            monotonic,
+            uncertainty,
+        }
+    }
+
     #[test]
     fn an_answer_ages_by_the_drift_since_it_was_measured() {
         let answer = Answer {
@@ -1217,19 +1345,145 @@ mod tests {
                 bound: 7,
             },
             leap: None,
-            at: 0,
+            at: UNSENT,
         }
-        .at(1_000_000_000);
-        // Two seconds at 500 ppm: 1 ms.
+        .at(moment(50_000_000_000, 1_000_000_000, 2));
+        // Two seconds at 500 ppm: 1 ms, and both moments' uncertainty.
         assert_eq!(
-            answer.aged(3_000_000_000),
+            answer.aged(moment(52_000_000_000, 3_000_000_000, 3)),
             Sample {
                 offset: -3,
-                bound: 7 + 1_000_000,
+                bound: 7 + 1_000_000 + 2 + 3,
             }
         );
-        assert_eq!(answer.aged(1_000_000_000).bound, 7);
-        assert_eq!(answer.aged(0).bound, 7);
+        assert_eq!(
+            answer.aged(moment(50_000_000_000, 1_000_000_000, 0)).bound,
+            9
+        );
+        assert_eq!(answer.aged(moment(49_000_000_000, 0, 0)).bound, 9);
+    }
+
+    #[test]
+    fn an_answer_moves_true_time_with_the_monotonic_clock_across_a_step() {
+        let answer = Answer {
+            sample: Sample {
+                offset: 10,
+                bound: 7,
+            },
+            leap: None,
+            at: moment(50_000_000_000, 1_000_000_000, 0),
+        };
+        // A second passes, and the system clock is stepped 50 ms ahead:
+        // true time, read off the monotonic clock, is 50 ms behind it.
+        let aged = answer.aged(moment(51_050_000_000, 2_000_000_000, 0));
+        assert_eq!(aged.offset, 10 - 50_000_000);
+        // And 50 ms back: 50 ms ahead of it.
+        let aged = answer.aged(moment(50_950_000_000, 2_000_000_000, 0));
+        assert_eq!(aged.offset, 10 + 50_000_000);
+        // An offset past an i64 saturates.
+        let far = Answer {
+            sample: Sample {
+                offset: i64::MAX,
+                bound: 0,
+            },
+            ..answer
+        };
+        assert_eq!(far.aged(moment(0, 2_000_000_000, 0)).offset, i64::MAX);
+        let far = Answer {
+            sample: Sample {
+                offset: i64::MIN,
+                bound: 0,
+            },
+            ..answer
+        };
+        assert_eq!(
+            far.aged(moment(u64::MAX, 1_000_000_000, 0)).offset,
+            i64::MIN
+        );
+    }
+
+    #[test]
+    fn a_reply_comes_on_the_system_clock_as_it_read_at_the_request() {
+        let time = crate::ManualTime::new(50_000_000_000);
+        let sent = time.moment();
+        time.advance(Duration::from_millis(30));
+        time.step(-1_000_000_000);
+        assert_eq!(received(sent, &time), 50_030_000_000);
+    }
+
+    #[test]
+    fn a_request_that_cant_be_built_ends_the_asking() {
+        let simulation = Simulation::new();
+        let failed = simulation.ask_with(
+            &[ANSWERS, ANSWERS],
+            || Err(NtsError::NoCookieLeft.into()),
+            |_| Some(Ok(0)),
+        );
+        assert!(matches!(
+            failed,
+            Err(ClockError::Nts(NtsError::NoCookieLeft))
+        ));
+    }
+
+    /// Unix seconds as nanoseconds.
+    fn unix(seconds: u64) -> u64 {
+        seconds * 1_000_000_000
+    }
+
+    #[test]
+    fn a_leap_second_falls_at_the_end_of_the_month() {
+        // 2026-12-15T12:00Z, and the end of 2026.
+        assert_eq!(end_of_month(unix(1_797_336_000)), unix(1_798_761_600));
+        // A second before the end of June 2026, and a second into July.
+        assert_eq!(end_of_month(unix(1_782_863_999)), unix(1_782_864_000));
+        assert_eq!(end_of_month(unix(1_782_864_000)), unix(1_785_542_400));
+        // February in a leap year, and in a common one.
+        assert_eq!(end_of_month(unix(1_835_395_200)), unix(1_835_481_600));
+        assert_eq!(end_of_month(unix(1_772_240_400)), unix(1_772_323_200));
+        assert_eq!(end_of_month(0), unix(2_678_400));
+        // 2100 isn't a leap year; 2000 was.
+        assert_eq!(end_of_month(unix(4_107_478_800)), unix(4_107_542_400));
+        assert_eq!(end_of_month(unix(951_804_000)), unix(951_868_800));
+        // The last second of 2099.
+        assert_eq!(end_of_month(unix(4_102_444_799)), unix(4_102_444_800));
+        // January, which the March-based year counts last but one.
+        assert_eq!(end_of_month(unix(1_799_971_200)), unix(1_801_440_000));
+        // Past 2100-03-01, where the century's missing leap day counts.
+        assert_eq!(end_of_month(unix(4_108_752_000)), unix(4_110_220_800));
+        assert_eq!(end_of_month(unix(4_133_937_600)), unix(4_133_980_800));
+        // 2100-03-01, the first day after the century's missing leap day.
+        assert_eq!(end_of_month(unix(4_107_585_600)), unix(4_110_220_800));
+        // 2400-02-29, the last day of a 400-year era.
+        assert_eq!(end_of_month(unix(13_574_606_400)), unix(13_574_649_600));
+    }
+
+    #[test]
+    fn a_reading_that_may_be_past_a_leap_second_is_refused() {
+        let reading = |latest| Reading {
+            earliest: Nanos(0),
+            latest: Nanos(latest),
+        };
+        assert_eq!(before_leap(reading(99), 100), Ok(reading(99)));
+        assert_eq!(
+            before_leap(reading(100), 100),
+            Err(ClockFault::Unsynchronized)
+        );
+        assert_eq!(before_leap(reading(u64::MAX), 0), Ok(reading(u64::MAX)));
+    }
+
+    #[test]
+    fn a_leap_second_is_noted_for_the_end_of_the_month_true_time_is_in() {
+        let mut report = SyncReport::default();
+        let sample = Sample {
+            offset: 2_000_000_000,
+            bound: 0,
+        };
+        // The system clock reads a second before 2027; true time is a
+        // second into it.
+        let at = moment(unix(1_798_761_599), 0, 0);
+        assert_eq!(leap_at(&report, sample, at), 0);
+        report.leap = Some(Leap::Insert);
+        assert_eq!(leap_at(&report, sample, at), unix(1_801_440_000));
     }
 
     #[test]

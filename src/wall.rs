@@ -306,13 +306,6 @@ struct Taken {
 }
 
 impl Taken {
-    fn read(sample: Sample, time: &impl TimeSource) -> Self {
-        Self {
-            sample,
-            at: time.moment(),
-        }
-    }
-
     /// True time as this sample bounds it, its low and high ends, at
     /// moment `now`, its bound growing as `drifting` allows.
     fn range(&self, now: Moment, drifting: Drift) -> Result<(i128, i128), ClockFault> {
@@ -388,11 +381,17 @@ impl Window {
 }
 
 impl<T: TimeSource> Sampled<T> {
+    #[cfg(test)]
     pub(crate) fn new(sample: Sample, time: T) -> Self {
-        let first = Taken::read(sample, &time);
+        let at = time.moment();
+        Self::new_at(sample, at, time)
+    }
+
+    /// A window of one sample, measured against moment `at`.
+    pub(crate) fn new_at(sample: Sample, at: Moment, time: T) -> Self {
         Self {
             time,
-            window: Mutex::new(Window::of(VecDeque::new(), first)),
+            window: Mutex::new(Window::of(VecDeque::new(), Taken { sample, at })),
         }
     }
 
@@ -411,12 +410,17 @@ impl<T: TimeSource> Sampled<T> {
         &self.time
     }
 
-    /// Adds a fresh sample. Samples from before a jump leave the window.
-    /// [`ClockFault::Drifted`] when the sample doesn't overlap the rest,
-    /// which then leave the window too, so the clock reads from the fresh
-    /// sample alone.
+    #[cfg(test)]
     pub(crate) fn add(&self, sample: Sample) -> Result<(), ClockFault> {
-        let fresh = Taken::read(sample, &self.time);
+        self.add_at(sample, self.time.moment())
+    }
+
+    /// Adds a fresh sample, measured against moment `at`. Samples from
+    /// before a jump leave the window. [`ClockFault::Drifted`] when the
+    /// sample doesn't overlap the rest, which then leave the window too, so
+    /// the clock reads from the fresh sample alone.
+    pub(crate) fn add_at(&self, sample: Sample, at: Moment) -> Result<(), ClockFault> {
+        let fresh = Taken { sample, at };
         let mut window = self.window.lock();
         let drift = window.drift;
         let ranges: Vec<_> = window

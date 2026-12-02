@@ -768,8 +768,8 @@ fn an_address_that_refuses_gives_way_to_the_next() {
 fn a_slow_resolver_leaves_its_server_unanswered_in_time() {
     let good = counting_trio(vec![Answer::Ahead(0)]);
     let names = ["a.test:123", "b.test:123", "c.test:123", "slow.test:123"];
-    // The slow lookup holds until the test lets it go, or for a minute
-    // should the sync wait on it.
+    // The slow lookup holds until the test lets it go, or for 5 s, five
+    // times the query's deadline, should the sync wait on it.
     let (release, released) = mpsc::channel::<()>();
     let released = Mutex::new(released);
     let finished = Arc::new(AtomicBool::new(false));
@@ -779,7 +779,7 @@ fn a_slow_resolver_leaves_its_server_unanswered_in_time() {
             let _ = released
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(60));
+                .recv_timeout(Duration::from_secs(5));
             done.store(true, Ordering::SeqCst);
         }
         let at = usize::from(name.as_bytes()[0] - b'a') % 3;
@@ -807,4 +807,113 @@ fn a_silent_address_gives_the_next_its_share_of_the_time() {
     // Half the second waiting on the silent address, then the good one.
     let clock = NtpClock::sync(servers).unwrap();
     assert!(clock.last_sync().unanswered.is_empty());
+}
+
+#[test]
+fn a_dev_clock_stops_at_the_end_of_time() {
+    let clock = DevClock::starting_after(Nanos(u64::MAX - 1));
+    assert_eq!(clock.now(), Ok(at(u64::MAX, u64::MAX)));
+    assert_eq!(clock.now(), Ok(at(u64::MAX, u64::MAX)));
+}
+
+#[tokio::test]
+async fn a_dev_clock_wait_until_the_end_of_time_stops_it_there() {
+    let clock = DevClock::default();
+    clock.wait(Nanos(u64::MAX)).await.unwrap();
+    assert_eq!(clock.now(), Ok(at(u64::MAX, u64::MAX)));
+}
+
+/// A server that answers each request with two stray datagrams, one not a
+/// server's reply and one answering another request, then the reply.
+fn straying() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    thread::spawn(move || {
+        loop {
+            let mut request = [0; 48];
+            let (_, client) = socket.recv_from(&mut request).unwrap();
+            let mut client_packet = reply(&request, Answer::Ahead(0));
+            client_packet[0] = 0x23;
+            socket.send_to(&client_packet, client).unwrap();
+            let mut other = request;
+            other[47] ^= 1;
+            socket
+                .send_to(&reply(&other, Answer::Ahead(0)), client)
+                .unwrap();
+            socket
+                .send_to(&reply(&request, Answer::Ahead(0)), client)
+                .unwrap();
+        }
+    });
+    address
+}
+
+#[test]
+fn stray_datagrams_before_a_reply_are_skipped() {
+    let servers: Vec<_> = (0..3).map(|_| straying()).collect();
+    let clock = NtpClock::sync(Servers::new(servers)).unwrap();
+    assert!(clock.last_sync().unanswered.is_empty());
+    reads_ahead(&clock, 0);
+}
+
+/// A server in step with true time that steps the client's system clock
+/// `by` nanoseconds while it holds the request, as a time service might.
+fn stepping(time: Arc<ManualTime>, by: i64) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut request = [0; 48];
+        let (_, client) = socket.recv_from(&mut request).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        time.step(by);
+        thread::sleep(Duration::from_millis(200));
+        let _ = socket.send_to(&reply(&request, Answer::Ahead(0)), client);
+    });
+    address
+}
+
+#[test]
+fn a_step_during_a_sync_moves_true_time_with_the_monotonic_clock() {
+    for by in [50_000_000, -50_000_000] {
+        let truth = wall();
+        let time = Arc::new(ManualTime::new(truth));
+        // Two servers answer before the step, and the third after it: the
+        // step falls between their replies and the sample, and between the
+        // third's request and its reply.
+        let mut servers = vec![
+            counting(vec![Answer::Ahead(0)]).0,
+            counting(vec![Answer::Ahead(0)]).0,
+        ];
+        servers.push(stepping(time.clone(), by));
+        let clock = NtpClock::sync_with(Servers::new(servers), time.clone()).unwrap();
+        assert_eq!(time.wall(), truth.wrapping_add_signed(by));
+        let now = clock.now().unwrap();
+        assert!(
+            now.earliest.0 <= truth && truth <= now.latest.0,
+            "{by}: {now:?}"
+        );
+        assert!(now.width() <= 2 * DISPERSION, "{by}: {now:?}");
+    }
+}
+
+/// 2027-01-01T00:00:00Z, the end of a month, when a leap second may fall.
+const MONTH_END: u64 = 1_798_761_600 * SECOND;
+
+#[test]
+fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() {
+    for indicator in [1, 2] {
+        let time = Arc::new(ManualTime::new(MONTH_END - 2 * SECOND));
+        let servers = counting_trio(vec![Answer::Leap(indicator), Answer::Ahead(0)]);
+        let clock = NtpClock::sync_with(Servers::new(servers), time.clone()).unwrap();
+        time.advance(Duration::from_secs(1));
+        assert!(clock.now().is_ok());
+        // True time may now be past the leap, which the monotonic clock
+        // doesn't count.
+        time.advance(Duration::from_secs(2));
+        assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
+        assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
+        // A sample taken after the leap reads again.
+        clock.resync().unwrap();
+        assert!(clock.now().is_ok());
+    }
 }

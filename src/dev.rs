@@ -11,7 +11,8 @@ use crate::{Clock, ClockFault, Nanos, Reading};
 /// last, with `earliest` equal to `latest`, so a wait never sleeps. It
 /// counts readings rather than following real time. A process that
 /// restarts starts the counter after the latest time it handed out, so it
-/// never reads one twice.
+/// never reads one twice. At `u64::MAX` it stops, and reads that from then
+/// on.
 #[derive(Debug, Default)]
 pub struct DevClock {
     last: AtomicU64,
@@ -28,7 +29,12 @@ impl DevClock {
 
 impl Clock for DevClock {
     fn now(&self) -> Result<Reading, ClockFault> {
-        let next = Nanos(self.last.fetch_add(1, Ordering::SeqCst) + 1);
+        let last = self
+            .last
+            .update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                last.saturating_add(1)
+            });
+        let next = Nanos(last.saturating_add(1));
         Ok(Reading {
             earliest: next,
             latest: next,
