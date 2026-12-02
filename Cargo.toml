@@ -1,0 +1,50 @@
+[package]
+name = "bounded-clock"
+version = "0.1.0"
+edition = "2024"
+description = "A clock whose readings bound true time between an earliest and a latest nanosecond, and a wait until a time is certainly past."
+license = "Apache-2.0"
+repository = "https://github.com/dzong-labs/bounded-clock"
+exclude = ["/.github", "/.githooks", "/.vscode", "/docs", "/fuzz", "/scripts"]
+
+[lints.rust]
+# cargo-fuzz builds with --cfg fuzzing, which exposes the fuzz entry points.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[features]
+# ManualClock and ManualTime, which a test sets by hand.
+test-util = ["tokio/sync"]
+
+[dependencies]
+aes-siv = "0.8.0"
+getrandom = "0.4.3"
+parking_lot = "0.13.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+thiserror = "2.0.21"
+tokio = { version = "1.53.2", features = ["rt", "time"] }
+webpki-roots = "1.0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.190"
+
+[dev-dependencies]
+bounded-clock = { path = ".", features = ["test-util"] }
+divan = "0.1.21"
+proptest = "1.11.0"
+rcgen = "0.14.10"
+tokio = { version = "1.53.2", features = ["macros", "rt", "test-util", "time"] }
+
+[[bench]]
+name = "clock"
+harness = false
+
+# cargo-mutants builds every mutant; debug info only slows those builds.
+# Line numbers in backtraces, without full debug info, and no incremental
+# state: both keep target/ small.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.mutants]
+inherits = "test"
+debug = "none"

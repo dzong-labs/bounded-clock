@@ -1,0 +1,40 @@
+[package]
+name = "bounded-clock-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bounded-clock = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "ntp"
+path = "fuzz_targets/ntp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nts_ke"
+path = "fuzz_targets/nts_ke.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nts_fields"
+path = "fuzz_targets/nts_fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nts_verify"
+path = "fuzz_targets/nts_verify.rs"
+test = false
+doc = false
+bench = false
