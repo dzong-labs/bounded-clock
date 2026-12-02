@@ -12,7 +12,7 @@ use std::{
     },
     task::{Context, Poll, Waker},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bounded_clock::{Clock, ClockFault, Nanos, Reading};
@@ -855,7 +855,8 @@ fn stray_datagrams_before_a_reply_are_skipped() {
 }
 
 /// A server in step with true time that holds its request until the
-/// servers counting into `others` have each been asked, then steps the
+/// servers counting into `others` have each been asked, or five seconds
+/// have passed, then steps the
 /// client's system clock `by` nanoseconds, as a time service might, and
 /// answers.
 fn stepping(time: Arc<ManualTime>, by: i64, others: Vec<Arc<AtomicUsize>>) -> SocketAddr {
@@ -864,7 +865,8 @@ fn stepping(time: Arc<ManualTime>, by: i64, others: Vec<Arc<AtomicUsize>>) -> So
     thread::spawn(move || {
         let mut request = [0; 48];
         let (_, client) = socket.recv_from(&mut request).unwrap();
-        while others.iter().any(|count| asked(count) == 0) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while others.iter().any(|count| asked(count) == 0) && Instant::now() < deadline {
             thread::yield_now();
         }
         time.step(by);

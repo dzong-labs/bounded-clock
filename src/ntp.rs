@@ -694,12 +694,9 @@ fn ask_nts(
         packet,
         |reply| {
             let (sent, unique) = sent.get();
-            let verified = association.borrow_mut().verify(reply, &unique);
-            if let Some(result) =
-                verified.and_then(|header| answer(header, sent, received(sent, time)))
-            {
+            if let Some(header) = association.borrow_mut().verify(reply, &unique) {
                 return Some(Ok(Reply {
-                    result,
+                    result: authenticated(header, sent, received(sent, time)),
                     authenticated: true,
                 }));
             }
@@ -724,13 +721,14 @@ fn nak(reply: &[u8], sent: u64, unique: &[u8; 32]) -> bool {
             .iter()
             .any(|&(_, kind, body)| kind == nts::UNIQUE_ID && body == unique)
     });
-    echoed && answers_request(header, sent) && header[1] == 0 && &header[12..16] == b"NTSN"
+    echoed && reply_to(header, sent).is_some() && header[1] == 0 && &header[12..16] == b"NTSN"
 }
 
-/// Whether `reply` is a server's reply to the request sent at `sent`: 48
+/// `reply`, when it is a server's reply to the request sent at `sent`: 48
 /// bytes, in server mode, echoing its transmit time as the origin.
-fn answers_request(reply: &[u8], sent: u64) -> bool {
-    reply.len() == PACKET && reply[0] & 0b111 == 4 && reply[24..32] == to_ntp(sent).to_be_bytes()
+fn reply_to(reply: &[u8], sent: u64) -> Option<&[u8; PACKET]> {
+    let reply: &[u8; PACKET] = reply.try_into().ok()?;
+    (reply[0] & 0b111 == 4 && reply[24..32] == to_ntp(sent).to_be_bytes()).then_some(reply)
 }
 
 /// A client request, version 4, with `sent` as its transmit time, which the
@@ -748,14 +746,18 @@ fn request(sent: u64) -> [u8; PACKET] {
 /// datagram, which the query then passes over. A reply with stratum 0 is
 /// a Kiss-o'-Death, whose code is in the reference id.
 fn answer(reply: &[u8], sent: Moment, received: u64) -> Option<Result<Answer, ClockError>> {
-    if !answers_request(reply, sent.wall) {
-        return None;
-    }
-    Some(measure(reply, sent, received))
+    Some(measure(reply_to(reply, sent.wall)?, sent, received))
 }
 
-/// [`answer`], for a reply already known to answer the request.
-fn measure(reply: &[u8], sent: Moment, received: u64) -> Result<Answer, ClockError> {
+/// [`answer`], for a reply NTS authenticated. Only the server could have
+/// sent it, so one that doesn't answer the request is refused rather than
+/// passed over.
+fn authenticated(reply: &[u8], sent: Moment, received: u64) -> Result<Answer, ClockError> {
+    answer(reply, sent, received).unwrap_or(Err(ClockError::Reply("it doesn't answer the request")))
+}
+
+/// [`answer`], for a reply known to answer the request.
+fn measure(reply: &[u8; PACKET], sent: Moment, received: u64) -> Result<Answer, ClockError> {
     let word =
         |at: usize| u32::from_be_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]]);
     let stamp = |at: usize| (u64::from(word(at)) << 32) + u64::from(word(at + 4));
@@ -1579,6 +1581,19 @@ mod tests {
             Some(Err(ClockError::Reply(reason))) => assert_eq!(reason, "offset out of range"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn an_authenticated_reply_that_doesnt_answer_the_request_is_refused() {
+        let refused = |packet: &[u8]| {
+            matches!(
+                authenticated(packet, moment(NOW, 0, 0), NOW),
+                Err(ClockError::Reply("it doesn't answer the request"))
+            )
+        };
+        assert!(refused(&reply(NOW + 1_000, NOW, NOW)));
+        assert!(refused(&reply(NOW, NOW, NOW)[..47]));
+        assert!(authenticated(&reply(NOW, NOW, NOW), moment(NOW, 0, 0), NOW).is_ok());
     }
 
     #[test]

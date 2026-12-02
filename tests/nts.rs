@@ -394,16 +394,16 @@ fn servers(nts: &[&NtsServer], certificate: &[u8]) -> Servers {
         .unwrap()
         .local_addr()
         .unwrap();
-    servers_after(nts, certificate, refusing, None)
+    servers_after(nts, certificate, Some(refusing), None)
 }
 
 /// NTS servers trusting only `certificate`, resolved to the simulated
 /// hosts: each key exchange address after `ke_first`, and each NTP address
-/// after `ntp_first` when there is one.
+/// after `ntp_first`, when there are.
 fn servers_after(
     nts: &[&NtsServer],
     certificate: &[u8],
-    ke_first: SocketAddr,
+    ke_first: Option<SocketAddr>,
     ntp_first: Option<SocketAddr>,
 ) -> Servers {
     let addresses: HashMap<String, SocketAddr> = nts
@@ -416,7 +416,7 @@ fn servers_after(
         .trusting_only(certificate)
         .unwrap()
         .resolving_with(move |name: &str| match addresses.get(name) {
-            Some(address) => Ok(vec![ke_first, *address]),
+            Some(address) => Ok(ke_first.into_iter().chain([*address]).collect()),
             None => name
                 .parse()
                 .map(|address| ntp_first.into_iter().chain([address]).collect())
@@ -618,7 +618,7 @@ fn certificate_of_another_authority() -> Vec<u8> {
 fn an_address_that_drops_packets_gives_the_next_its_share_of_the_deadline() {
     let (nts, certificate) = four(&[]);
     let blackhole: SocketAddr = "192.0.2.1:4460".parse().unwrap();
-    let servers = servers_after(&all(&nts), &certificate, blackhole, None);
+    let servers = servers_after(&all(&nts), &certificate, Some(blackhole), None);
     let clock = NtpClock::sync(servers).unwrap();
     assert!(clock.last_sync().unanswered.is_empty());
 }
@@ -630,11 +630,7 @@ fn each_address_gets_a_request_and_cookie_of_its_own() {
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     silent.set_nonblocking(true).unwrap();
     let hole = silent.local_addr().unwrap();
-    let refusing = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let servers = servers_after(&all(&nts), &certificate, refusing, Some(hole));
+    let servers = servers_after(&all(&nts), &certificate, None, Some(hole));
     let clock = NtpClock::sync(servers).unwrap();
     assert!(clock.last_sync().unanswered.is_empty());
     let spent: HashSet<Vec<u8>> = nts

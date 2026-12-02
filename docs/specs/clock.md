@@ -141,7 +141,7 @@ A clock whose reading misses true time reverses the order of stamps without an e
 5. **Drift and the window.** A sample's bound grows by the allowance over the time since it was taken, measured from the window within its baseline and 500 ppm past it, or 500 ppm when the window can't measure. A rate that wanders within the floor keeps every reading true; a sudden change gives `Drifted`. The window reads where its samples meet, holds eight, and restarts on a sample that disagrees. A failed resync keeps the window.
 6. **Faults.** Each fault is reported where [Faults](#faults) says, and counted by kind.
 7. **NTP arithmetic.** Timestamps convert between NTP and Unix time to the nanosecond in both eras, and offset, round trip and root distance follow [NTP](#ntp).
-8. **NTP replies.** Each refusal: wrong length, not a server's reply, an unsynchronized server, and a reply to another request. A server's clock that runs backwards gives no negative round trip.
+8. **NTP replies.** Each refusal: an unsynchronized server, and an offset out of range. A datagram of the wrong length, not in server mode, or answering another request is passed over, unless NTS authenticated it, when it is refused. A server's clock that runs backwards gives no negative round trip.
 9. **Agreement.** The majority's range is kept, falsetickers up to the tolerance are dropped, and more fail the sync, as do fewer than three answers.
 10. **The synchronizer.** Parallel queries, Kiss-o'-Death, re-resolution, the leap indicator, and the refresher's interval and backoff.
 11. **NTS.** Key exchange, cookies, and refusal of a forged or altered reply.

@@ -418,12 +418,16 @@ impl<T: TimeSource> Sampled<T> {
         self.take(Taken { sample, at }, None)
     }
 
-    /// Adds a fresh sample, which announces a leap second at `leap`.
-    /// Samples from before a jump leave the window. [`ClockFault::Drifted`]
+    /// Adds a fresh sample, which announces a leap second at `leap`. A leap
+    /// announced before is kept until a sample taken after it, so servers
+    /// that drop the flag early don't clear it. Samples from before a jump
+    /// leave the window. [`ClockFault::Drifted`]
     /// when the sample doesn't overlap the rest, which then leave the
     /// window too, so the clock reads from the fresh sample alone.
     pub(crate) fn take(&self, fresh: Taken, leap: Option<Nanos>) -> Result<(), ClockFault> {
         let mut window = self.window.lock();
+        let true_time = Nanos(fresh.at.wall.saturating_add_signed(fresh.sample.offset));
+        let leap = leap.or(window.leap.filter(|&leap| true_time < leap));
         let drift = window.drift;
         let ranges: Vec<_> = window
             .samples()
@@ -934,7 +938,12 @@ mod tests {
         assert!(sampled.now().is_ok());
         let sampled = Sampled::taking(taken(time.moment()), Some(Nanos(5_001 * MS)), time.clone());
         assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
-        // A sample that announces none reads again.
+        // A sample from before the leap that announces none keeps it.
+        sampled.take(taken(time.moment()), None).unwrap();
+        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
+        // One from the moment of the leap clears it, and the clock reads
+        // again.
+        time.advance(Duration::from_millis(1));
         sampled.take(taken(time.moment()), None).unwrap();
         assert!(sampled.now().is_ok());
     }
