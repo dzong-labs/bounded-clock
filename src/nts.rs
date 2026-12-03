@@ -43,6 +43,7 @@ pub(crate) const PLACEHOLDER: u16 = 0x0304;
 pub(crate) const AUTHENTICATOR: u16 = 0x0404;
 
 const COOKIES: usize = 8;
+const MOST_COOKIE_FIELD: usize = 1_024;
 
 pub(crate) fn tls(roots: RootCertStore) -> Result<Arc<ClientConfig>, NtsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -84,7 +85,8 @@ pub(crate) struct Cookie {
 
 impl Cookie {
     pub(crate) fn new(bytes: Vec<u8>) -> Option<Self> {
-        let length = length(bytes.len())?;
+        let length =
+            length(bytes.len()).filter(|&length| usize::from(length) <= MOST_COOKIE_FIELD)?;
         Some(Self { bytes, length })
     }
 }
@@ -119,7 +121,7 @@ pub(crate) struct Negotiated {
 
 pub(crate) fn ke_response(stream: &mut impl Read) -> Result<Negotiated, ClockError> {
     let mut negotiated = Negotiated::default();
-    let (mut protocol, mut aead) = (false, false);
+    let (mut protocol, mut aead, mut oversized) = (false, false, false);
     let mut read = 0;
     loop {
         let mut header = [0; 4];
@@ -146,10 +148,11 @@ pub(crate) fn ke_response(stream: &mut impl Read) -> Result<Negotiated, ClockErr
                 return Err(NtsError::Refused { code }.into());
             }
             NEW_COOKIE => {
-                if negotiated.cookies.len() < COOKIES
-                    && let Some(cookie) = Cookie::new(body)
-                {
-                    negotiated.cookies.push(cookie);
+                if negotiated.cookies.len() < COOKIES {
+                    match Cookie::new(body) {
+                        Some(cookie) => negotiated.cookies.push(cookie),
+                        None => oversized = true,
+                    }
                 }
             }
             SERVER => {
@@ -166,7 +169,12 @@ pub(crate) fn ke_response(stream: &mut impl Read) -> Result<Negotiated, ClockErr
         return Err(NtsError::Disagreed.into());
     }
     if negotiated.cookies.is_empty() {
-        return Err(NtsError::NoCookies.into());
+        return Err(if oversized {
+            NtsError::CookiesTooLarge
+        } else {
+            NtsError::NoCookies
+        }
+        .into());
     }
     Ok(negotiated)
 }
@@ -606,6 +614,11 @@ mod tests {
         ];
         refused(other_aead, disagreed);
         refused([agreed(), vec![end.clone()]].concat(), NtsError::NoCookies);
+        let oversized = record(NEW_COOKIE, &[0; MOST_COOKIE_FIELD - 3]);
+        refused(
+            [agreed(), vec![oversized, end.clone()]].concat(),
+            NtsError::CookiesTooLarge,
+        );
         refused(
             vec![record(CRITICAL | ERROR, &[0, 1])],
             NtsError::Refused { code: Some(1) },
@@ -629,6 +642,7 @@ mod tests {
     fn a_response_keeps_eight_cookies_and_stops_at_64_kib() -> TestResult {
         let mut records = agreed();
         records.extend((0..12).map(|n| record(NEW_COOKIE, &[n])));
+        records.push(record(CRITICAL | NEW_COOKIE, &[12]));
         records.push(record(CRITICAL | END, &[]));
         let negotiated = response(&records)?;
         assert_eq!(
@@ -780,6 +794,18 @@ mod tests {
         );
         let short_nonce = [0, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
         assert_eq!(open(&cipher(1), &short_nonce, b""), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_asking_for_seven_of_the_largest_cookies_fits_a_macos_datagram() -> TestResult {
+        assert!(Cookie::new(vec![0; MOST_COOKIE_FIELD - 4]).is_some());
+        assert!(Cookie::new(vec![0; MOST_COOKIE_FIELD - 3]).is_none());
+        let mut association = association()?;
+        let largest = Cookie::new(vec![0; MOST_COOKIE_FIELD - 4]).ok_or("the largest cookie")?;
+        association.cookies = vec![largest];
+        let packet = association.request([0; PACKET], [4; 32], random()?)?;
+        assert!(packet.len() <= 9_216, "{}", packet.len());
         Ok(())
     }
 

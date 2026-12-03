@@ -21,7 +21,7 @@ The clock's assurance case sets out what bounded-clock guarantees, the threats i
 
 ## Threat model and trust boundaries
 
-The [threat model](threat-model.md) names the six sources of input, how far each is trusted, and what each may control: the network path and the resolver are untrusted, time servers are trusted only as a majority, a key exchange server only for its own association, and the calling service and the host in full. The trust boundaries are the UDP sockets that carry NTP queries and replies, the TCP connections that carry NTS key exchange, and the system resolver. The service that links the crate, and the host it runs on, are inside the boundary.
+The [threat model](threat-model.md) names the six sources of input, how far each is trusted, and what each may control: the network path and the resolver are untrusted, time servers are trusted for the time only as a majority and for a leap second alone, a key exchange server only for its own association, and the calling service and the host in full. The trust boundaries are the UDP sockets that carry NTP queries and replies, the TCP connections that carry NTS key exchange, and the system resolver. The service that links the crate, and the host it runs on, are inside the boundary.
 
 ## Secure design
 
@@ -44,7 +44,7 @@ The design applies Saltzer and Schroeder's principles, and the requirements foll
 | Forged or altered time (CWE-345) | NTS authentication with AES-SIV; a reply must echo the request's identifier or origin time; the majority outvotes a lying server | NTS tests refuse an altered byte and a wrong tag: `src/nts.rs`, `tests/nts.rs`; agreement tests and properties: `src/ntp.rs` |
 | Improper certificate validation (CWE-295) | rustls checks the key exchange server's certificate against Mozilla's roots or a private root; no option turns it off | `tests/nts.rs`: a local NTS server is trusted through its own root, and refused under another |
 | Unauthenticated denial of service, spoofed Kiss-o'-Death | Holds capped at 1024 s, raised polls halved back, held servers asked when fewer than three are askable | Kiss-o'-Death tests: `tests/clocks.rs` |
-| Uncontrolled resource consumption (CWE-400, CWE-770) | Key exchange responses capped at 64 KiB, at most eight cookies, a 1 s query deadline and 5 s key exchange deadline, at most three lookup threads a name | Unit tests in `src/nts.rs` and `src/servers.rs`; the fuzz targets assert the cookie cap |
+| Uncontrolled resource consumption (CWE-400, CWE-770) | Key exchange responses capped at 64 KiB, at most eight cookies, a 1 s query deadline and 5 s key exchange deadline, at most three lookup threads a name in a server list | Unit tests in `src/nts.rs` and `src/servers.rs`; the fuzz targets assert the cookie cap |
 | Crashes on malformed input (CWE-20, CWE-248) | Panics and unchecked indexing denied by lint, tests included; a panicking query or lookup fails its server alone | Four fuzz targets with AddressSanitizer, debug assertions and overflow checks: `fuzz/`; a property test of the NTP reply parser |
 | Memory corruption (CWE-787, CWE-416) | Safe Rust, with `unsafe` denied except the two libc calls that read the kernel's clock, each documented | The crate's lints in `Cargo.toml`, enforced by clippy in CI |
 | Integer overflow in time arithmetic (CWE-190) | Saturating and checked arithmetic on `u64` nanoseconds and `i128` intermediates | Saturation tests and properties: `src/wall.rs`, `src/ntp.rs`; mutation testing |

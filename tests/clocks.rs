@@ -629,11 +629,34 @@ fn a_failed_resync_reports_what_it_found() -> TestResult {
 
 #[test]
 fn a_leap_second_a_server_announces_is_noted() -> TestResult {
-    for (indicator, leap) in [(0, None), (1, Some(Leap::Insert)), (2, Some(Leap::Delete))] {
+    for (indicator, leaps) in [
+        (0, vec![]),
+        (1, vec![Leap::Insert]),
+        (2, vec![Leap::Delete]),
+    ] {
         let servers = counting_trio(vec![Answer::Leap(indicator)])?;
         let clock = NtpClock::sync(Servers::new(servers))?;
-        assert_eq!(clock.last_sync().leap, leap);
+        assert_eq!(clock.last_sync().leaps, leaps);
     }
+    Ok(())
+}
+
+#[test]
+fn a_leap_one_agreeing_server_announces_is_heeded_over_a_silent_majority() -> TestResult {
+    let servers = [
+        counting(vec![Answer::Leap(1)])?.0,
+        counting(vec![Answer::Ahead(0)])?.0,
+        counting(vec![Answer::Ahead(0)])?.0,
+    ];
+    let clock = NtpClock::sync(Servers::new(servers))?;
+    assert_eq!(clock.last_sync().leaps, [Leap::Insert]);
+    let servers = [
+        counting(vec![Answer::Leap(2)])?.0,
+        counting(vec![Answer::Leap(1)])?.0,
+        counting(vec![Answer::Leap(2)])?.0,
+    ];
+    let clock = NtpClock::sync(Servers::new(servers))?;
+    assert_eq!(clock.last_sync().leaps, [Leap::Insert, Leap::Delete]);
     Ok(())
 }
 
@@ -890,15 +913,22 @@ const MONTH_END: u64 = 1_798_761_600 * SECOND;
 
 #[test]
 fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestResult {
-    for indicator in [1, 2] {
-        let time = Arc::new(ManualTime::new(MONTH_END - 2 * SECOND));
-        let servers = counting_trio(vec![Answer::Leap(indicator), Answer::Ahead(0)])?;
+    for (indicator, until_certainly_past) in [(1, 2), (2, 1)] {
+        let time = Arc::new(ManualTime::new(MONTH_END - 3 * SECOND));
+        let servers = counting_trio(vec![
+            Answer::Leap(indicator),
+            Answer::Ahead(0),
+            Answer::Ahead(0),
+        ])?;
         let clock = NtpClock::sync_with(Servers::new(servers), time.clone())?;
         time.advance(Duration::from_secs(1));
         assert!(clock.now().is_ok());
-        time.advance(Duration::from_secs(2));
+        time.advance(Duration::from_secs(1));
         assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
         assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
+        clock.resync()?;
+        assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
+        time.advance(Duration::from_secs(until_certainly_past));
         clock.resync()?;
         assert!(clock.now().is_ok());
     }

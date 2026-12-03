@@ -74,6 +74,8 @@ pub enum NtsError {
     Disagreed,
     #[error("the server gave no cookies")]
     NoCookies,
+    #[error("the server's cookies are too large for a request to carry")]
+    CookiesTooLarge,
     #[error("{0:?} isn't a valid host name")]
     HostName(String),
     #[error("a trusted certificate isn't valid: {0}")]
