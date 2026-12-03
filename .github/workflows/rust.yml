@@ -20,7 +20,8 @@ env:
 
 jobs:
   # The jobs below run only when the commits change Rust code, its build
-  # settings, the fuzz targets or this pipeline. Runner minutes are limited.
+  # settings, the dependency rules, the fuzz targets or this pipeline.
+  # Runner minutes are limited.
   changes:
     runs-on: ubuntu-latest
     outputs:
@@ -32,7 +33,7 @@ jobs:
     - id: rust
       uses: ./.github/actions/changes
       with:
-        pattern: '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain\.toml$|^fuzz/|^\.github/(workflows/rust\.yml|actions/)'
+        pattern: '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain\.toml$|^deny\.toml$|^fuzz/|^scripts/fuzz\.sh$|^\.github/(workflows/rust\.yml|actions/)'
 
   format:
     needs: changes
@@ -90,7 +91,7 @@ jobs:
     - uses: ./.github/actions/setup-rust
       with:
         components: llvm-tools-preview
-    - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+    - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-llvm-cov@0.9.1
 
@@ -103,12 +104,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+    - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-audit@0.22.2
 
     - name: Audit dependencies against the RustSec advisory database
       run: cargo audit --deny warnings
+
+    # The fuzz crate keeps its own lockfile.
+    - name: Audit the fuzz dependencies
+      run: cargo audit --deny warnings --file fuzz/Cargo.lock
+
+  deny:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      # The runner's own stable cargo reads the metadata; the components
+      # rust-toolchain.toml names would go unused.
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      with:
+        tool: cargo-deny@0.21.0
+
+    # Advisories are the audit job's.
+    - name: Check where dependencies come from and their licenses
+      run: cargo deny --locked check bans licenses sources
 
   mutants:
     needs: changes
@@ -125,7 +148,7 @@ jobs:
       with:
         fetch-depth: 0
     - uses: ./.github/actions/setup-rust
-    - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+    - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-mutants@27.1.0
 
@@ -154,7 +177,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install nightly
       run: rustup toolchain install $NIGHTLY --profile minimal
-    - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+    - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-fuzz@0.13.2
     # The corpus a run grows is kept for the next, so each starts where the last left off.
@@ -164,34 +187,8 @@ jobs:
         key: fuzz-corpus-${{ github.run_id }}
         restore-keys: fuzz-corpus-
 
-    # A reply is 48 bytes; the 16 before it are the send and receive times.
-    - name: Fuzz the NTP reply parser for 30 seconds
-      run: >
-        mkdir -p fuzz/corpus/ntp &&
-        cargo +$NIGHTLY fuzz run --target x86_64-unknown-linux-gnu
-        ntp fuzz/corpus/ntp -- -max_len=64 -max_total_time=30
-
-    # The NTS parsers read untrusted bytes from the key exchange and from
-    # replies. Odd-first inputs to the reply target are sealed, so the
-    # cookie parsing behind the authenticator is reached too. Inputs up to
-    # 64 KiB reach the size caps: a key exchange response's, and a field's.
-    - name: Fuzz the NTS key exchange response parser for 30 seconds
-      run: >
-        mkdir -p fuzz/corpus/nts_ke &&
-        cargo +$NIGHTLY fuzz run --target x86_64-unknown-linux-gnu
-        nts_ke fuzz/corpus/nts_ke -- -max_len=65536 -max_total_time=30
-
-    - name: Fuzz the NTP extension field parser for 30 seconds
-      run: >
-        mkdir -p fuzz/corpus/nts_fields &&
-        cargo +$NIGHTLY fuzz run --target x86_64-unknown-linux-gnu
-        nts_fields fuzz/corpus/nts_fields -- -max_len=65536 -max_total_time=30
-
-    - name: Fuzz NTS reply verification for 30 seconds
-      run: >
-        mkdir -p fuzz/corpus/nts_verify &&
-        cargo +$NIGHTLY fuzz run --target x86_64-unknown-linux-gnu
-        nts_verify fuzz/corpus/nts_verify -- -max_len=65536 -max_total_time=30
+    - name: Fuzz every target for 30 seconds
+      run: scripts/fuzz.sh 30
 
     - name: Keep the crashing input
       if: failure()
@@ -204,7 +201,7 @@ jobs:
   # matrix legs. Skipped jobs pass only when there were no Rust changes.
   passed:
     if: always()
-    needs: [ changes, format, lint, test, coverage, audit, mutants, fuzz ]
+    needs: [ changes, format, lint, test, coverage, audit, deny, mutants, fuzz ]
     runs-on: ubuntu-latest
     steps:
     - name: Require every job to succeed

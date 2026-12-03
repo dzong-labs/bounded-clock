@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/dzong-labs/bounded-clock/security/advisories/new
+    about: Report a security flaw privately, as SECURITY.md describes. Never open a public issue for one.
+  - name: Ask a question or float an idea
+    url: https://github.com/dzong-labs/bounded-clock/discussions
+    about: Questions about using bounded-clock, and ideas that aren't a concrete request yet, go to Discussions.

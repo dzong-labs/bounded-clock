@@ -8,6 +8,8 @@ on:
   schedule:
     - cron: "27 6 * * 1"
 
+permissions: read-all
+
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
@@ -20,13 +22,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each language is analyzed only when its files change, and always on
-        # the weekly schedule. Runner minutes are limited. The job itself
-        # always runs, so the required Analyze checks still report.
+        # Rust is analyzed only when its files change, and always on the
+        # weekly schedule, since runner minutes are limited. The workflows
+        # are analyzed on every commit: it takes seconds, and gives each
+        # commit a CodeQL result, which Scorecard's SAST check looks for.
+        # The job itself always runs, so the required Analyze checks still
+        # report.
         include:
           - language: actions
             build-mode: none
-            paths: '^\.github/'
+            paths: '.'
           - language: rust
             build-mode: none
             paths: '\.rs$|(^|/)Cargo\.(toml|lock)$|^rust-toolchain\.toml$'
@@ -41,12 +46,12 @@ jobs:
           pattern: ${{ matrix.paths }}
       - name: Initialize CodeQL
         if: steps.changes.outputs.changed == 'true'
-        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
       - name: Perform CodeQL Analysis
         if: steps.changes.outputs.changed == 'true'
-        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:${{matrix.language}}"

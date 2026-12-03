@@ -1,0 +1,48 @@
+name: Bug report
+description: The clock does something it shouldn't, or doesn't do something it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A security flaw goes through private reporting instead, never a public issue: see [SECURITY.md](https://github.com/dzong-labs/bounded-clock/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The release tag, or the commit you built.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: The operating system and architecture, and on Linux whether chrony or another time service keeps the kernel's clock.
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: The reading, fault or error, and the clock's status if you have it.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: The steps, or a failing test. The smallest case that shows it is best.
+    validations:
+      required: true
+  - type: textarea
+    id: servers
+    attributes:
+      label: Servers
+      description: The NTP or NTS servers the clock was given, and whether you built the list with `Servers::nts`, `Servers::new` or `trusting_only`. Remove host names and addresses you don't want public.

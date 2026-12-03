@@ -1,0 +1,7 @@
+#!/bin/sh
+# Signs off as the commit's author, the identity the DCO check compares the
+# Signed-off-by trailer with, under the Developer Certificate of Origin.
+set -e
+author=$(git var GIT_AUTHOR_IDENT | sed 's/ [0-9]* [-+][0-9]*$//')
+git interpret-trailers --in-place --if-exists addIfDifferent \
+  --trailer "Signed-off-by: $author" "$1"

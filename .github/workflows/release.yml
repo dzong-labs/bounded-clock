@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions: read-all
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crate:
+    runs-on: ubuntu-latest
+    permissions:
+      # Creates the draft release and uploads its files.
+      contents: write
+      # Signs the attestation with a certificate for this workflow.
+      id-token: write
+      attestations: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Release only a commit on main
+      run: |
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          echo "$GITHUB_REF_NAME points at a commit that isn't on main" >&2
+          exit 1
+        fi
+    # No build cache: the package is verified against a clean target and
+    # freshly fetched, checksum-verified crates, so nothing a cache holds
+    # can reach it.
+    - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+    - name: Package the crate
+      run: scripts/package.sh
+
+    - name: Name it and sum it
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        crate="bounded-clock-${TAG#v}.crate"
+        if [ ! -f "target/package/$crate" ]; then
+          echo "$TAG doesn't match the version in Cargo.toml" >&2
+          exit 1
+        fi
+        mkdir dist
+        cp "target/package/$crate" dist/
+        (cd dist && sha256sum "$crate" > SHA256SUMS)
+        cat dist/SHA256SUMS
+
+    - name: Sign it with an attestation
+      id: attest
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: |
+          dist/*.crate
+          dist/SHA256SUMS
+
+    # The attestation's signed bundle goes on the release too, so a file
+    # can be verified offline and tools that look for signatures beside a
+    # release's files, such as OpenSSF Scorecard, find it.
+    - name: Attach the signed provenance
+      env:
+        BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+      run: cp "$BUNDLE" dist/bounded-clock.intoto.jsonl
+
+    # A published release is never changed. A draft's files are replaced,
+    # so a re-run after a partial upload finishes it.
+    - name: Attach it to a draft release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+          if [ "$draft" != true ]; then
+            echo "release $TAG is already published; it is never changed" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+        else
+          gh release create "$TAG" dist/* --draft --verify-tag --generate-notes \
+            --title "${TAG#v}" --repo "$GITHUB_REPOSITORY"
+        fi

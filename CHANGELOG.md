@@ -1,0 +1,31 @@
+# Changelog
+
+Each release lists what changed for people who build on bounded-clock. Security fixes are listed first in their release, with the advisory and CVE. bounded-clock follows [Semantic Versioning](https://semver.org); before 1.0, a minor release can break the API.
+
+## 0.1.0
+
+The first release.
+
+### Added
+
+- The `Clock` port: `now()` gives a `Reading { earliest, latest }` in nanoseconds since the Unix epoch, and `wait(until)` resolves once true time is certainly past `until`.
+- Faults instead of wrong readings: `Jumped`, `Drifted` and `Unsynchronized`.
+- `NtpClock`: NTP servers asked in parallel, the majority's range kept, a window of eight samples, and a drift allowance measured from the window.
+- NTS, RFC 8915: key exchange over TLS 1.3, against Mozilla's roots or a private root, and authenticated queries with AES-SIV.
+- Kiss-o'-Death handling, with limits on what an unauthenticated kiss can do.
+- `LinuxClock`: the kernel's `maxerror`, read through `adjtimex`, with steps the kernel's bound doesn't cover added to it.
+- `SystemClock`: the Linux kernel's clock where it reports a bound, and NTP everywhere else.
+- `DevClock`, and `ManualClock` and `ManualTime` behind the `test-util` feature.
+- `refresher`, which resyncs every 64 seconds, and `ClockStatus` for metrics.
+
+### Security and testing
+
+- A [threat model](docs/notes/threat-model.md) and an [assurance case](docs/notes/assurance-case.md).
+- Panics and unchecked indexing denied by lint, tests included, and `unsafe` limited to the libc calls that read the kernel's clock.
+- Four fuzz targets for the NTP and NTS parsers, and property tests of the clock's arithmetic and the servers' agreement.
+- Mutation testing, a 95% line-coverage floor, cargo audit and cargo-deny on every pull request.
+- An [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/dzong-labs/bounded-clock) score for the repository.
+
+## Later releases
+
+Release notes after 0.1.0 are published with each [GitHub release](https://github.com/dzong-labs/bounded-clock/releases), not in this file.
