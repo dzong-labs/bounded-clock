@@ -103,6 +103,10 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "adjtimex is the only way to read the kernel's maxerror"
+)]
 fn read() -> (c_int, c_int, c_long) {
     // SAFETY: `timex` holds only integers, so all zeros is a valid value.
     let mut timex: libc::timex = unsafe { std::mem::zeroed() };
@@ -145,6 +149,8 @@ impl<T: TimeSource> Clock for LinuxClock<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
     #[test]
     fn a_clock_is_synchronized_unless_the_kernel_says_otherwise() {
@@ -204,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn every_reading_after_a_step_contains_true_time() {
+    fn every_reading_after_a_step_contains_true_time() -> TestResult {
         let start = wall::wall_nanos();
         let time = std::sync::Arc::new(crate::ManualTime::new(start));
         if let Some(clock) = LinuxClock::detect_with(time.clone()) {
@@ -212,17 +218,18 @@ mod tests {
             for _ in 0..3 {
                 time.advance(Duration::from_millis(1));
                 let truth = time.wall() - 8_000_000;
-                let now = clock.now().unwrap();
+                let now = clock.now()?;
                 assert!(now.earliest.0 <= truth && truth <= now.latest.0, "{now:?}");
             }
             time.step(20_000_000);
             assert_eq!(clock.now(), Err(ClockFault::Jumped { by: 20_000_000 }));
             let truth = time.wall() - 28_000_000;
-            let now = clock.now().unwrap();
+            let now = clock.now()?;
             assert!(now.earliest.0 <= truth && truth <= now.latest.0, "{now:?}");
             let status = clock.status();
             assert!(status.width.is_some_and(|width| width >= 56_000_000));
         }
+        Ok(())
     }
 
     #[test]
@@ -259,16 +266,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_detected_clock_reads_the_system_clock_and_waits_it_out() {
+    async fn a_detected_clock_reads_the_system_clock_and_waits_it_out() -> TestResult {
         if let Some(clock) = LinuxClock::detect() {
             let before = wall::wall_nanos();
-            let now = clock.now().unwrap();
+            let now = clock.now()?;
             let after = wall::wall_nanos();
             assert!(now.earliest.0 <= after && before <= now.latest.0);
             assert!((1..=2 * MAX_BOUND).contains(&now.width()));
             let waited = tokio::time::timeout(Duration::from_secs(5), clock.wait(now.latest)).await;
-            waited.unwrap().unwrap();
-            assert!(clock.now().unwrap().earliest > now.latest);
+            waited??;
+            assert!(clock.now()?.earliest > now.latest);
         }
+        Ok(())
     }
 }

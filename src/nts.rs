@@ -357,7 +357,7 @@ pub(crate) fn fields(bytes: &[u8]) -> Option<Vec<(usize, u16, &[u8])>> {
             return None;
         }
         let (field, after) = rest.split_at_checked(length)?;
-        fields.push((bytes.len() - rest.len(), kind, &field[4..]));
+        fields.push((bytes.len() - rest.len(), kind, field.get(4..)?));
         rest = after;
     }
     rest.is_empty().then_some(fields)
@@ -445,7 +445,7 @@ impl Association {
         if !echoed {
             return None;
         }
-        let plaintext = open(&self.s2c, body, &reply[..PACKET + at])?;
+        let plaintext = open(&self.s2c, body, reply.get(..PACKET + at)?)?;
         for (_, kind, cookie) in fields(&plaintext)? {
             if kind == COOKIE
                 && let Some(cookie) = Cookie::new(cookie.to_vec())
@@ -490,7 +490,7 @@ pub fn fuzz_verify(data: &[u8]) {
     let reply = if mode % 2 == 1 {
         let mut reply = vec![0x24; 48];
         reply.extend(unique_id(&unique));
-        let plaintext = &rest[..rest.len().min(60_000)];
+        let plaintext = rest.get(..60_000).unwrap_or(rest);
         let Ok(sealed) = authenticator(&association.s2c, [0; 16], &reply, plaintext) else {
             return;
         };
@@ -509,21 +509,31 @@ mod tests {
 
     use super::*;
 
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
     fn cipher(byte: u8) -> Aes128SivAead {
         Aes128SivAead::new(&Key::<Aes128SivAead>::from([byte; 32]))
     }
 
-    fn cookie(bytes: &[u8]) -> Cookie {
-        Cookie::new(bytes.to_vec()).unwrap()
+    fn cookie(bytes: &[u8]) -> TestResult<Cookie> {
+        Ok(Cookie::new(bytes.to_vec()).ok_or("a cookie fits a field")?)
     }
 
-    fn association() -> Association {
-        Association {
+    fn association() -> TestResult<Association> {
+        Ok(Association {
             c2s: cipher(1),
             s2c: cipher(2),
-            cookies: vec![cookie(&[7; 8]), cookie(&[9; 8])],
+            cookies: vec![cookie(&[7; 8])?, cookie(&[9; 8])?],
             server: "ntp.test:123".to_owned(),
-        }
+        })
+    }
+
+    fn padded(kind: u16, body: &[u8]) -> TestResult<Vec<u8>> {
+        Ok(field(kind, body).ok_or("too long for a field")?)
+    }
+
+    fn sealed_body(field: &[u8]) -> TestResult<&[u8]> {
+        Ok(field.get(4..).ok_or("a field has a header")?)
     }
 
     #[test]
@@ -546,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn a_response_gives_cookies_and_the_server_to_ask() {
+    fn a_response_gives_cookies_and_the_server_to_ask() -> TestResult {
         let mut records = agreed();
         records.extend([
             record(CRITICAL | WARNING, &[0, 1]),
@@ -558,22 +568,26 @@ mod tests {
             record(CRITICAL | END, &[]),
         ]);
         assert_eq!(
-            response(&records).unwrap(),
+            response(&records)?,
             Negotiated {
-                cookies: vec![cookie(b"one"), cookie(b"two")],
+                cookies: vec![cookie(b"one")?, cookie(b"two")?],
                 server: Some("ntp.test".to_owned()),
                 port: Some(12_345),
             }
         );
+        Ok(())
     }
 
     #[test]
     fn a_response_that_doesnt_agree_is_refused() {
         let end = record(CRITICAL | END, &[]);
         let cookie = record(NEW_COOKIE, b"c");
-        let refused = |records: Vec<Vec<u8>>, why: NtsError| match response(&records) {
-            Err(ClockError::Nts(reason)) => assert_eq!(reason, why),
-            other => panic!("{other:?}"),
+        let refused = |records: Vec<Vec<u8>>, why: NtsError| {
+            let response = response(&records);
+            assert!(
+                matches!(&response, Err(ClockError::Nts(reason)) if *reason == why),
+                "{response:?}"
+            );
         };
         let disagreed = NtsError::Disagreed;
         refused(
@@ -612,40 +626,44 @@ mod tests {
     }
 
     #[test]
-    fn a_response_keeps_eight_cookies_and_stops_at_64_kib() {
+    fn a_response_keeps_eight_cookies_and_stops_at_64_kib() -> TestResult {
         let mut records = agreed();
         records.extend((0..12).map(|n| record(NEW_COOKIE, &[n])));
         records.push(record(CRITICAL | END, &[]));
-        let negotiated = response(&records).unwrap();
+        let negotiated = response(&records)?;
         assert_eq!(
             negotiated.cookies,
-            (0..8).map(|n| cookie(&[n])).collect::<Vec<_>>()
+            (0..8)
+                .map(|n| cookie(&[n]))
+                .collect::<TestResult<Vec<_>>>()?
         );
         let mut flood = agreed();
         flood.extend((0..64).map(|_| record(NEW_COOKIE, &[0; 1_020])));
         flood.push(record(CRITICAL | END, &[]));
-        match response(&flood) {
-            Err(ClockError::Nts(reason)) => assert_eq!(reason, NtsError::ResponseTooLong),
-            other => panic!("{other:?}"),
-        }
+        let flooded = response(&flood);
+        assert!(
+            matches!(flooded, Err(ClockError::Nts(NtsError::ResponseTooLong))),
+            "{flooded:?}"
+        );
         let mut full = agreed();
         full.extend((0..63).map(|_| record(NEW_COOKIE, &[0; 1_020])));
         full.push(record(NEW_COOKIE, &[0; 1_024 - 16 - 4]));
         full.push(record(CRITICAL | END, &[]));
         assert_eq!(full.iter().map(Vec::len).sum::<usize>(), KE_LIMIT);
         assert!(response(&full).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn keys_are_exported_for_each_direction() {
+    fn keys_are_exported_for_each_direction() -> TestResult {
         let seen = std::cell::RefCell::new(Vec::new());
         let export = |key: &mut [u8], label: &[u8], context: &[u8]| {
             seen.borrow_mut().push((label.to_vec(), context.to_vec()));
-            key.fill(context[4]);
+            key.fill(context.last().copied().unwrap_or_default());
             Ok(())
         };
-        let to_server = exported(export, Direction::ToServer).unwrap();
-        let to_client = exported(export, Direction::ToClient).unwrap();
+        let to_server = exported(export, Direction::ToServer)?;
+        let to_client = exported(export, Direction::ToClient)?;
         assert_eq!(
             *seen.borrow(),
             [
@@ -653,9 +671,9 @@ mod tests {
                 (EXPORTER.to_vec(), vec![0, 0, 0, 15, 1]),
             ]
         );
-        let sealed = authenticator(&to_server, random().unwrap(), b"ad", b"").unwrap();
-        assert!(open(&cipher(0), &sealed[4..], b"ad").is_some());
-        assert!(open(&to_client, &sealed[4..], b"ad").is_none());
+        let sealed = authenticator(&to_server, random()?, b"ad", b"")?;
+        assert!(open(&cipher(0), sealed_body(&sealed)?, b"ad").is_some());
+        assert!(open(&to_client, sealed_body(&sealed)?, b"ad").is_none());
         let failed = exported(
             |_, _, _| Err(rustls::Error::HandshakeNotComplete),
             Direction::ToServer,
@@ -666,6 +684,7 @@ mod tests {
                 rustls::Error::HandshakeNotComplete
             )))
         ));
+        Ok(())
     }
 
     #[test]
@@ -687,48 +706,52 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_host_name_fails_before_a_lookup() {
-        let lookups =
-            Lookups::new(|_: &str| -> io::Result<Vec<SocketAddr>> { panic!("no lookup") });
-        let tls = tls(public_roots()).unwrap();
+    fn an_invalid_host_name_fails_before_a_lookup() -> TestResult {
+        let lookups = Lookups::new(|_: &str| -> io::Result<Vec<SocketAddr>> {
+            Err(io::Error::other("a lookup"))
+        });
+        let tls = tls(public_roots())?;
         assert!(matches!(
             exchange("bad host!", &lookups, &tls),
             Err(ClockError::Nts(NtsError::HostName(host))) if host == "bad host!"
         ));
+        Ok(())
     }
 
     #[test]
-    fn an_association_shows_its_cookies_and_server_but_not_its_keys() {
+    fn an_association_shows_its_cookies_and_server_but_not_its_keys() -> TestResult {
         assert_eq!(
-            format!("{:?}", association()),
+            format!("{:?}", association()?),
             r#"Association { cookies: 2, server: "ntp.test:123", .. }"#
         );
+        Ok(())
     }
 
     #[test]
-    fn a_field_is_padded_to_four_bytes() {
-        let field = |kind, body: &[u8]| field(kind, body).unwrap();
-        assert_eq!(field(0x0104, &[1, 2, 3]), [1, 4, 0, 8, 1, 2, 3, 0]);
-        assert_eq!(field(0x0204, &[1, 2, 3, 4]), [2, 4, 0, 8, 1, 2, 3, 4]);
-        assert_eq!(field(0x0304, &[]), [3, 4, 0, 4]);
+    fn a_field_is_padded_to_four_bytes() -> TestResult {
+        assert_eq!(padded(0x0104, &[1, 2, 3])?, [1, 4, 0, 8, 1, 2, 3, 0]);
+        assert_eq!(padded(0x0204, &[1, 2, 3, 4])?, [2, 4, 0, 8, 1, 2, 3, 4]);
+        assert_eq!(padded(0x0304, &[])?, [3, 4, 0, 4]);
+        Ok(())
     }
 
     #[test]
-    fn a_body_past_64_kib_has_no_field() {
+    fn a_body_past_64_kib_has_no_field() -> TestResult {
         assert_eq!(length(65_528), Some(65_532));
         assert_eq!(length(65_529), None);
         assert_eq!(length(usize::MAX), None);
         assert!(field(1, &vec![0; 65_529]).is_none());
         assert!(Cookie::new(vec![0; 65_529]).is_none());
         assert_eq!(
-            authenticator(&cipher(1), random().unwrap(), b"", &vec![0; 65_500]),
+            authenticator(&cipher(1), random()?, b"", &vec![0; 65_500]),
             Err(NtsError::Seal)
         );
+        Ok(())
     }
 
     #[test]
-    fn fields_are_read_until_one_is_malformed() {
-        let bytes = [field(1, &[5; 4]).unwrap(), field(2, &[]).unwrap()].concat();
+    fn fields_are_read_until_one_is_malformed() -> TestResult {
+        let bytes = [padded(1, &[5; 4])?, padded(2, &[])?].concat();
         assert_eq!(
             fields(&bytes),
             Some(vec![(0, 1, &[5u8; 4][..]), (8, 2, &[][..])])
@@ -738,87 +761,104 @@ mod tests {
         assert_eq!(fields(&[0, 1, 0, 6, 0, 0]), None);
         assert_eq!(fields(&[0, 1, 0, 12, 0, 0, 0, 0]), None);
         assert_eq!(fields(&[0, 1, 0]), None);
+        Ok(())
     }
 
     #[test]
-    fn a_sealed_message_opens_only_unaltered() {
-        let sealed = authenticator(&cipher(1), random().unwrap(), b"before", b"secret").unwrap();
-        let body = &sealed[4..];
+    fn a_sealed_message_opens_only_unaltered() -> TestResult {
+        let sealed = authenticator(&cipher(1), random()?, b"before", b"secret")?;
+        let body = sealed_body(&sealed)?;
         assert_eq!(open(&cipher(1), body, b"before"), Some(b"secret".to_vec()));
         assert_eq!(open(&cipher(1), body, b"altered"), None);
         assert_eq!(open(&cipher(2), body, b"before"), None);
         let mut flipped = body.to_vec();
-        flipped[20] ^= 1;
+        *flipped.get_mut(20).ok_or("a sealed body past its nonce")? ^= 1;
         assert_eq!(open(&cipher(1), &flipped, b"before"), None);
-        assert_eq!(open(&cipher(1), &body[..3], b"before"), None);
+        assert_eq!(
+            open(&cipher(1), body.get(..3).unwrap_or(body), b"before"),
+            None
+        );
         let short_nonce = [0, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
         assert_eq!(open(&cipher(1), &short_nonce, b""), None);
+        Ok(())
     }
 
     #[test]
-    fn a_request_spends_a_cookie_and_asks_for_the_rest() {
-        let request = |association: &mut Association| {
-            association.request([0; PACKET], [4; 32], random().unwrap())
-        };
-        let mut association = association();
-        let packet = request(&mut association).unwrap();
-        assert_eq!(association.cookies, [cookie(&[7; 8])]);
-        let fields = fields(&packet[PACKET..]).unwrap();
+    fn a_request_spends_a_cookie_and_asks_for_the_rest() -> TestResult {
+        let request =
+            |association: &mut Association| association.request([0; PACKET], [4; 32], random()?);
+        let mut association = association()?;
+        let packet = request(&mut association)?;
+        assert_eq!(association.cookies, [cookie(&[7; 8])?]);
+        let extensions = packet.get(PACKET..).ok_or("a short request")?;
+        let fields = fields(extensions).ok_or("malformed fields")?;
         let kinds: Vec<_> = fields.iter().map(|&(_, kind, _)| kind).collect();
         let mut expected = vec![UNIQUE_ID, COOKIE];
         expected.extend([PLACEHOLDER; 6]);
         expected.push(AUTHENTICATOR);
         assert_eq!(kinds, expected);
-        assert_eq!(fields[1].2, [9; 8]);
-        assert_eq!(fields[2].2, [0; 8]);
-        let (at, _, body) = fields[8];
-        assert_eq!(open(&cipher(1), body, &packet[..PACKET + at]), Some(vec![]));
-        request(&mut association).unwrap();
+        let &[_, (_, _, cookie), (_, _, placeholder), .., (at, _, body)] = fields.as_slice() else {
+            return Err("nine fields".into());
+        };
+        assert_eq!(cookie, [9; 8]);
+        assert_eq!(placeholder, [0; 8]);
+        let before = packet.get(..PACKET + at).ok_or("a short request")?;
+        assert_eq!(open(&cipher(1), body, before), Some(vec![]));
+        request(&mut association)?;
         assert_eq!(request(&mut association), Err(NtsError::NoCookieLeft));
+        Ok(())
     }
 
-    fn reply(unique: [u8; 32], key: &Aes128SivAead, cookies: &[&[u8]]) -> Vec<u8> {
+    fn reply(unique: [u8; 32], key: &Aes128SivAead, cookies: &[&[u8]]) -> TestResult<Vec<u8>> {
         let mut packet = vec![0x24; 48];
         packet.extend(unique_id(&unique));
-        let plaintext: Vec<u8> = cookies
-            .iter()
-            .flat_map(|cookie| field(COOKIE, cookie).unwrap())
-            .collect();
-        let sealed = authenticator(key, random().unwrap(), &packet, &plaintext).unwrap();
+        let mut plaintext = Vec::new();
+        for cookie in cookies {
+            plaintext.extend(padded(COOKIE, cookie)?);
+        }
+        let sealed = authenticator(key, random()?, &packet, &plaintext)?;
         packet.extend(sealed);
-        packet
+        Ok(packet)
     }
 
     #[test]
-    fn a_verified_reply_gives_its_header_and_its_cookies() {
-        let mut association = association();
-        let packet = reply([4; 32], &cipher(2), &[b"new1", b"new2"]);
-        assert_eq!(association.verify(&packet, &[4; 32]), Some(&packet[..48]));
+    fn a_verified_reply_gives_its_header_and_its_cookies() -> TestResult {
+        let mut association = association()?;
+        let packet = reply([4; 32], &cipher(2), &[b"new1", b"new2"])?;
+        assert_eq!(association.verify(&packet, &[4; 32]), packet.get(..48));
         assert_eq!(association.cookies.len(), 4);
-        assert_eq!(association.cookies[3].bytes, b"new2");
+        assert_eq!(
+            association
+                .cookies
+                .last()
+                .map(|cookie| cookie.bytes.as_slice()),
+            Some(&b"new2"[..])
+        );
+        Ok(())
     }
 
     #[test]
-    fn a_reply_with_more_cookies_than_asked_keeps_eight() {
-        let mut association = association();
+    fn a_reply_with_more_cookies_than_asked_keeps_eight() -> TestResult {
+        let mut association = association()?;
         let cookies: Vec<[u8; 4]> = (0..20).map(|n| [n; 4]).collect();
         let cookies: Vec<&[u8]> = cookies.iter().map(|cookie| &cookie[..]).collect();
-        let packet = reply([4; 32], &cipher(2), &cookies);
+        let packet = reply([4; 32], &cipher(2), &cookies)?;
         assert!(association.verify(&packet, &[4; 32]).is_some());
         assert_eq!(association.cookies.len(), 8);
+        Ok(())
     }
 
     #[test]
-    fn a_reply_that_isnt_ours_or_isnt_authentic_is_refused() {
-        let mut association = association();
+    fn a_reply_that_isnt_ours_or_isnt_authentic_is_refused() -> TestResult {
+        let mut association = association()?;
         let refused = |packet: &[u8], association: &mut Association| {
             assert_eq!(association.verify(packet, &[4; 32]), None);
             assert_eq!(association.cookies.len(), 2);
         };
-        refused(&reply([6; 32], &cipher(2), &[b"c"]), &mut association);
-        refused(&reply([4; 32], &cipher(1), &[b"c"]), &mut association);
-        let mut altered = reply([4; 32], &cipher(2), &[b"c"]);
-        altered[10] ^= 1;
+        refused(&reply([6; 32], &cipher(2), &[b"c"])?, &mut association);
+        refused(&reply([4; 32], &cipher(1), &[b"c"])?, &mut association);
+        let mut altered = reply([4; 32], &cipher(2), &[b"c"])?;
+        *altered.get_mut(10).ok_or("a short reply")? ^= 1;
         refused(&altered, &mut association);
         refused(&[0x24; 48], &mut association);
         refused(&[0x24; 47], &mut association);
@@ -826,23 +866,21 @@ mod tests {
         malformed.extend([0, 1, 0, 3]);
         refused(&malformed, &mut association);
         let mut late = vec![0x24; 48];
-        let sealed = authenticator(&cipher(2), random().unwrap(), &late, &[]).unwrap();
+        let sealed = authenticator(&cipher(2), random()?, &late, &[])?;
         late.extend(sealed);
         late.extend(unique_id(&[4; 32]));
         refused(&late, &mut association);
         let mut garbled = vec![0x24; 48];
         garbled.extend(unique_id(&[4; 32]));
-        let sealed = authenticator(&cipher(2), random().unwrap(), &garbled, &[0, 1, 0, 3]).unwrap();
+        let sealed = authenticator(&cipher(2), random()?, &garbled, &[0, 1, 0, 3])?;
         garbled.extend(sealed);
         refused(&garbled, &mut association);
+        Ok(())
     }
 
     #[test]
-    fn the_last_address_gets_all_the_time_left() {
-        let addresses: Vec<SocketAddr> = vec![
-            "192.0.2.1:4460".parse().unwrap(),
-            "192.0.2.2:4460".parse().unwrap(),
-        ];
+    fn the_last_address_gets_all_the_time_left() -> TestResult {
+        let addresses: Vec<SocketAddr> = vec!["192.0.2.1:4460".parse()?, "192.0.2.2:4460".parse()?];
         let mut given = Vec::new();
         let now = Instant::now();
         let failed = first(
@@ -858,6 +896,7 @@ mod tests {
         assert_eq!(given, [Duration::from_secs(5), Duration::from_secs(10)]);
         let late = first(&addresses, now, || now, |_, _| Ok(()));
         assert!(matches!(late, Err(ClockError::NoServers)));
+        Ok(())
     }
 
     struct Trickle {
@@ -886,7 +925,10 @@ mod tests {
     impl Read for &Trickle {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             self.tick();
-            buffer[0] = 7;
+            let Some(byte) = buffer.first_mut() else {
+                return Ok(0);
+            };
+            *byte = 7;
             Ok(1)
         }
     }
@@ -904,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_exchange_that_trickles_gives_up_at_its_deadline() {
+    fn a_key_exchange_that_trickles_gives_up_at_its_deadline() -> TestResult {
         let trickle = Trickle {
             start: Instant::now(),
             passed: Cell::new(Duration::ZERO),
@@ -916,12 +958,12 @@ mod tests {
             now: || trickle.now(),
         };
         let mut byte = [0];
-        assert_eq!(timed.read(&mut byte).unwrap(), 1);
+        assert_eq!(timed.read(&mut byte)?, 1);
         assert_eq!(byte, [7]);
-        assert_eq!(timed.write(&[1]).unwrap(), 1);
-        timed.flush().unwrap();
-        assert_eq!(timed.read(&mut byte).unwrap(), 1);
-        timed.flush().unwrap();
+        assert_eq!(timed.write(&[1])?, 1);
+        timed.flush()?;
+        assert_eq!(timed.read(&mut byte)?, 1);
+        timed.flush()?;
         let seconds: Vec<_> = trickle
             .timeouts
             .borrow()
@@ -930,14 +972,16 @@ mod tests {
             .collect();
         assert_eq!(seconds, [5, 4, 3, 2, 1]);
         let timed_out = |failed: io::Error| failed.kind() == io::ErrorKind::TimedOut;
-        assert!(timed_out(timed.read(&mut byte).unwrap_err()));
-        assert!(timed_out(timed.write(&[1]).unwrap_err()));
-        assert!(timed_out(timed.flush().unwrap_err()));
+        assert!(timed.read(&mut byte).is_err_and(timed_out));
+        assert!(timed.write(&[1]).is_err_and(timed_out));
+        assert!(timed.flush().is_err_and(timed_out));
         assert_eq!(trickle.timeouts.borrow().len(), 5);
+        Ok(())
     }
 
     #[test]
-    fn random_bytes_differ() {
-        assert_ne!(random::<16>().unwrap(), random::<16>().unwrap());
+    fn random_bytes_differ() -> TestResult {
+        assert_ne!(random::<16>()?, random::<16>()?);
+        Ok(())
     }
 }

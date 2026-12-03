@@ -10,6 +10,24 @@ exclude = ["/.github", "/.githooks", "/.vscode", "/docs", "/fuzz", "/scripts"]
 [lints.rust]
 # cargo-fuzz builds with --cfg fuzzing, which exposes the fuzz entry points.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+# Not forbid: adjtimex and clock_gettime(CLOCK_BOOTTIME) have no safe
+# equivalent, so the two functions that call them opt in with #[expect].
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+# Failures are values, tests included; assert! and its kin are how a test
+# fails.
+[lints.clippy]
+expect_used = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_in_result = "deny"
+unwrap_used = "deny"
 
 [features]
 # ManualClock and ManualTime, which a test sets by hand.

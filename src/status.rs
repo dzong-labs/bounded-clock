@@ -84,10 +84,10 @@ mod tests {
     fn each_fault_is_counted_by_its_kind() {
         let faults = Faults::default();
         let fault = |fault| faults.record::<()>(Err(fault));
-        fault(ClockFault::Jumped { by: 1 }).unwrap_err();
-        fault(ClockFault::Jumped { by: 2 }).unwrap_err();
-        fault(ClockFault::Drifted).unwrap_err();
-        fault(ClockFault::Unsynchronized).unwrap_err();
+        assert!(fault(ClockFault::Jumped { by: 1 }).is_err());
+        assert!(fault(ClockFault::Jumped { by: 2 }).is_err());
+        assert!(fault(ClockFault::Drifted).is_err());
+        assert!(fault(ClockFault::Unsynchronized).is_err());
         assert_eq!(faults.record(Ok(7)), Ok(7));
         assert_eq!(
             faults.counts(),

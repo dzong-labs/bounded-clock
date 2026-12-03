@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::{SocketAddr, UdpSocket},
     sync::OnceLock,
     thread,
@@ -12,34 +13,40 @@ fn main() {
     divan::main();
 }
 
-fn server() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    thread::spawn(move || {
+fn server() -> io::Result<SocketAddr> {
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let address = socket.local_addr()?;
+    thread::spawn(move || -> io::Result<()> {
         loop {
             let mut request = [0; 48];
-            let (_, client) = socket.recv_from(&mut request).unwrap();
+            let (_, client) = socket.recv_from(&mut request)?;
+            let origin = &request[40..48];
             let mut reply = [0; 48];
             reply[0] = 0x24;
             reply[1] = 2;
             reply[8..12].copy_from_slice(&655u32.to_be_bytes());
-            for at in [24, 32, 40] {
-                reply[at..at + 8].copy_from_slice(&request[40..48]);
-            }
-            socket.send_to(&reply, client).unwrap();
+            reply[24..32].copy_from_slice(origin);
+            reply[32..40].copy_from_slice(origin);
+            reply[40..48].copy_from_slice(origin);
+            socket.send_to(&reply, client)?;
         }
     });
-    address
+    Ok(address)
 }
 
-fn ntp() -> &'static NtpClock {
-    static CLOCK: OnceLock<NtpClock> = OnceLock::new();
-    CLOCK.get_or_init(|| NtpClock::sync(Servers::new((0..3).map(|_| server()))).unwrap())
+fn ntp() -> Option<&'static NtpClock> {
+    static CLOCK: OnceLock<Option<NtpClock>> = OnceLock::new();
+    CLOCK
+        .get_or_init(|| {
+            let servers = (0..3).map(|_| server()).collect::<io::Result<Vec<_>>>();
+            NtpClock::sync(Servers::new(servers.ok()?)).ok()
+        })
+        .as_ref()
 }
 
 #[divan::bench(threads = [1, 2, 8, 32])]
-fn ntp_now() -> Result<Reading, ClockFault> {
-    ntp().now()
+fn ntp_now() -> Option<Result<Reading, ClockFault>> {
+    Some(ntp()?.now())
 }
 
 #[divan::bench(threads = [1, 2, 8, 32])]
@@ -72,16 +79,16 @@ fn linux_now() -> Option<Result<Reading, ClockFault>> {
 }
 
 #[divan::bench]
-fn ntp_status() -> ClockStatus {
-    ntp().status()
+fn ntp_status() -> Option<ClockStatus> {
+    Some(ntp()?.status())
 }
 
 #[divan::bench]
 fn ntp_wait_until_a_passed_time(bencher: divan::Bencher) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
-        .build()
-        .unwrap();
-    let clock = ntp();
-    bencher.bench_local(|| runtime.block_on(clock.wait(Nanos(0))));
+        .build();
+    if let (Ok(runtime), Some(clock)) = (runtime, ntp()) {
+        bencher.bench_local(|| runtime.block_on(clock.wait(Nanos(0))));
+    }
 }

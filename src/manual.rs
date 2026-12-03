@@ -36,10 +36,10 @@ impl Clock for ManualClock {
                 Ok(now) => now.earliest > until,
                 Err(_) => true,
             };
-            match state.wait_for(done).await {
-                Ok(now) => now.map(|_| ()),
-                Err(_) => unreachable!("the sender lives as long as the clock"),
-            }
+            state
+                .wait_for(done)
+                .await
+                .map_or(Err(ClockFault::Unsynchronized), |now| now.map(|_| ()))
         }
     }
 }

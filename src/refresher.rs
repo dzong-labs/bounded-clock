@@ -67,6 +67,8 @@ mod tests {
 
     use super::*;
 
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
     #[derive(Default)]
     struct Counting(Mutex<u32>);
 
@@ -104,6 +106,10 @@ mod tests {
     struct Panicking(Mutex<u32>);
 
     impl Refresh for Panicking {
+        #[expect(
+            clippy::panic,
+            reason = "the refresher must survive a refresh that panics"
+        )]
         fn refresh(&self) -> Result<(), ClockError> {
             let mut count = self.0.lock();
             *count += 1;
@@ -134,17 +140,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_panic_without_a_message_is_still_reported() {
+    #[expect(clippy::panic, reason = "a panic's message is what is under test")]
+    async fn a_panic_without_a_message_is_still_reported() -> TestResult {
         let failed = task::spawn_blocking(|| std::panic::panic_any(7))
             .await
-            .unwrap_err();
+            .err()
+            .ok_or("the task returned")?;
         assert!(
             matches!(panicked(failed), ClockError::Panicked { message, .. } if message == "no message")
         );
-        let formatted = task::spawn_blocking(|| panic!("{}", 7)).await.unwrap_err();
+        let formatted = task::spawn_blocking(|| panic!("{}", 7))
+            .await
+            .err()
+            .ok_or("the task returned")?;
         assert!(
             matches!(panicked(formatted), ClockError::Panicked { message, .. } if message == "7")
         );
+        Ok(())
     }
 
     #[test]
