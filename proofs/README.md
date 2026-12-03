@@ -4,12 +4,12 @@ Lean 4 proofs of what a reading promises, written against a model of the clock r
 
 | File | Proves |
 |------|--------|
-| `Span.lean` | A reading is a span `{ earliest, latest }` of nanoseconds; it brackets true time `t` when `earliest ≤ t ≤ latest`. |
-| `Ordering.lean` | A reading taken after a wait past `a.latest` has a later `latest`, on any clock that brackets true time. |
+| `Span.lean` | A reading is a span `{ earliest, latest }` of nanoseconds; it brackets actual time `t` when `earliest ≤ t ≤ latest`. |
+| `Ordering.lean` | A reading taken after a wait past `a.latest` has a later `latest`, on any clock that brackets actual time. |
 | `Wait.lean` | A wait ends only on a reading whose `earliest` is past `until`, and ends if any reading's does. |
-| `Meet.lean` | Spans that each contain true time meet, and where they meet contains it; they meet exactly when some time lies in all of them. |
-| `Behind.lean` | A timestamp past an observer's `latest`, from a writer that waited past it, means the observer's reading misses true time. |
-| `Ntp.lean` | One NTP exchange: the RFC 5905 bound contains the true offset once the round trip's half rounds up. As `measure` writes it, it can miss by 1 ns. |
+| `Meet.lean` | Spans that each contain actual time meet, and where they meet contains it; they meet exactly when some time lies in all of them. |
+| `Behind.lean` | A timestamp past an observer's `latest`, from a writer that waited past it, means the observer's reading misses actual time. |
+| `Ntp.lean` | One NTP exchange: `measure`'s range contains the actual offset when the server is within the root distance and precision it claims, counting the nanosecond `from_ntp` floors away. Truncating the round trip's half, as it did before #18, can miss by 1 ns. |
 
 ## Build
 

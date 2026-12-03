@@ -20,7 +20,7 @@ def meet : List Span → Option Span
     let m := ss.foldl narrow s
     if m.earliest ≤ m.latest then some m else none
 
-/-- Narrowing spans that each contain true time leaves a span containing it. -/
+/-- Narrowing spans that each contain actual time leaves a span containing it. -/
 theorem fold_brackets {t : Nat} :
     ∀ (ss : List Span) (acc : Span),
       acc.Brackets t → (∀ s ∈ ss, s.Brackets t) → (ss.foldl narrow acc).Brackets t
@@ -49,7 +49,7 @@ theorem fold_within :
     | inl h => subst h; omega
     | inr h => exact rest s h
 
-/-- Spans that each contain true time meet, and where they meet contains it. -/
+/-- Spans that each contain actual time meet, and where they meet contains it. -/
 theorem meet_brackets {ss : List Span} {t : Nat}
     (nonempty : ss ≠ []) (sound : ∀ s ∈ ss, s.Brackets t) :
     ∃ m, meet ss = some m ∧ m.Brackets t := by
