@@ -1,11 +1,3 @@
-//! Network Time Security, RFC 8915.
-//!
-//! A key exchange over TLS 1.3, on TCP port 4460, agrees two keys and hands
-//! the client cookies. Each NTP request then carries one cookie, a unique
-//! identifier and an AES-SIV authenticator. The server's reply is
-//! authenticated with the other key, and carries fresh cookies inside its
-//! encrypted part, so a forged or altered reply is refused.
-
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -19,26 +11,22 @@ use aes_siv::{
 };
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
 
-use crate::{ClockError, NtsError, ntp::share, servers::Lookups};
+use crate::{
+    ClockError, NtsError,
+    ntp::{PACKET, share},
+    servers::Lookups,
+};
 
-/// The key exchange's port.
 pub(crate) const KE_PORT: u16 = 4460;
-/// The longest a whole key exchange may take, so a server that trickles
-/// bytes can't stall a sync.
 pub(crate) const KE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The most a key exchange response may hold, so a server can't stream
-/// records without end.
 const KE_LIMIT: usize = 64 * 1024;
 const ALPN: &[u8] = b"ntske/1";
 const EXPORTER: &[u8] = b"EXPORTER-network-time-security";
 
-/// NTPv4, the only next protocol.
 const NTPV4: u16 = 0;
-/// AEAD_AES_SIV_CMAC_256, the only algorithm every server supports.
 const AES_SIV: u16 = 15;
 
-/// Key exchange record types.
 const END: u16 = 0;
 const NEXT_PROTOCOL: u16 = 1;
 const ERROR: u16 = 2;
@@ -49,17 +37,13 @@ const SERVER: u16 = 6;
 const PORT: u16 = 7;
 const CRITICAL: u16 = 0x8000;
 
-/// NTP extension field types.
 pub(crate) const UNIQUE_ID: u16 = 0x0104;
 pub(crate) const COOKIE: u16 = 0x0204;
 pub(crate) const PLACEHOLDER: u16 = 0x0304;
 pub(crate) const AUTHENTICATOR: u16 = 0x0404;
 
-/// How many cookies the client keeps, as RFC 8915 recommends.
 const COOKIES: usize = 8;
 
-/// The TLS settings for key exchange: TLS 1.3 only, ALPN `ntske/1`, and
-/// the roots that sign the servers' certificates.
 pub(crate) fn tls(roots: RootCertStore) -> Result<Arc<ClientConfig>, NtsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -70,15 +54,12 @@ pub(crate) fn tls(roots: RootCertStore) -> Result<Arc<ClientConfig>, NtsError> {
     Ok(Arc::new(config))
 }
 
-/// Mozilla's roots, which the public NTS servers' certificates chain to.
 pub(crate) fn public_roots() -> RootCertStore {
     RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     }
 }
 
-/// What a key exchange agreed: the keys, the cookies, and the NTP server
-/// to ask, as `host:port`.
 pub(crate) struct Association {
     c2s: Aes128SivAead,
     s2c: Aes128SivAead,
@@ -95,8 +76,6 @@ impl std::fmt::Debug for Association {
     }
 }
 
-/// A cookie, with the length of the field that sends it back. One too long
-/// for a field is dropped when it arrives, so every one kept can be sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cookie {
     pub(crate) bytes: Vec<u8>,
@@ -104,15 +83,12 @@ pub(crate) struct Cookie {
 }
 
 impl Cookie {
-    /// `None` when `bytes` won't fit a field.
     pub(crate) fn new(bytes: Vec<u8>) -> Option<Self> {
         let length = length(bytes.len())?;
         Some(Self { bytes, length })
     }
 }
 
-/// One key exchange record: the critical bit and type, then the body. A
-/// body past 64 KiB doesn't compile.
 fn record<const N: usize>(kind: u16, body: &[u8; N]) -> Vec<u8> {
     let length = const {
         assert!(N <= u16::MAX as usize, "a record body fits 64 KiB");
@@ -125,18 +101,15 @@ fn record<const N: usize>(kind: u16, body: &[u8; N]) -> Vec<u8> {
     record
 }
 
-/// The client's request: NTPv4, AES-SIV, end.
 pub(crate) fn ke_request() -> Vec<u8> {
     [
-        record(CRITICAL + NEXT_PROTOCOL, &NTPV4.to_be_bytes()),
+        record(CRITICAL | NEXT_PROTOCOL, &NTPV4.to_be_bytes()),
         record(AEAD, &AES_SIV.to_be_bytes()),
-        // The end record is type 0, so its type is the critical bit alone.
-        record(CRITICAL, &[]),
+        record(CRITICAL | END, &[]),
     ]
     .concat()
 }
 
-/// What a server's key exchange response says.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Negotiated {
     pub(crate) cookies: Vec<Cookie>,
@@ -144,9 +117,6 @@ pub(crate) struct Negotiated {
     pub(crate) port: Option<u16>,
 }
 
-/// Reads key exchange records from `stream` until the end record, keeping
-/// at most eight cookies that fit a field, and refusing a response past
-/// 64 KiB.
 pub(crate) fn ke_response(stream: &mut impl Read) -> Result<Negotiated, ClockError> {
     let mut negotiated = Negotiated::default();
     let (mut protocol, mut aead) = (false, false);
@@ -201,20 +171,30 @@ pub(crate) fn ke_response(stream: &mut impl Read) -> Result<Negotiated, ClockErr
     Ok(negotiated)
 }
 
-/// The key a direction of an association uses, exported from the TLS
-/// session: 0 for client to server, 1 for server to client.
+#[derive(Clone, Copy)]
+pub(crate) enum Direction {
+    ToServer = 0,
+    ToClient = 1,
+}
+
 pub(crate) fn exported(
     export: impl FnOnce(&mut [u8], &[u8], &[u8]) -> Result<(), rustls::Error>,
-    direction: u8,
+    direction: Direction,
 ) -> Result<Aes128SivAead, ClockError> {
-    let context = [0, 0, 0, 15, direction];
-    // The exporter fills the key in place.
+    let [protocol_high, protocol_low] = NTPV4.to_be_bytes();
+    let [aead_high, aead_low] = AES_SIV.to_be_bytes();
+    let context = [
+        protocol_high,
+        protocol_low,
+        aead_high,
+        aead_low,
+        direction as u8,
+    ];
     let mut key = Key::<Aes128SivAead>::default();
     export(key.as_mut_slice(), EXPORTER, &context).map_err(NtsError::Tls)?;
     Ok(Aes128SivAead::new(&key))
 }
 
-/// A stream whose reads and writes give up after a timeout.
 trait Timeouts: Read + Write {
     fn set_timeouts(&self, timeout: Duration) -> io::Result<()>;
 }
@@ -226,9 +206,6 @@ impl Timeouts for TcpStream {
     }
 }
 
-/// A socket that gives up at a deadline, however the bytes trickle. TLS
-/// reads and writes it as often as a record needs, and every one of those
-/// gets only the time left, as `now` reads the time.
 struct Deadline<S, N> {
     socket: S,
     until: Instant,
@@ -236,7 +213,6 @@ struct Deadline<S, N> {
 }
 
 impl<S: Timeouts, N: Fn() -> Instant> Deadline<S, N> {
-    /// Sets the socket's timeouts to the time left, or fails once none is.
     fn remaining(&self) -> io::Result<()> {
         let left = self.until.saturating_duration_since((self.now)());
         if left.is_zero() {
@@ -268,9 +244,6 @@ impl<S: Timeouts, N: Fn() -> Instant> Write for Deadline<S, N> {
     }
 }
 
-/// Connects to each of `addresses` in turn until one accepts, by
-/// `deadline`. Each gets an equal share of the time left, the last all of
-/// it, so an address that drops packets can't starve a working one.
 fn connect(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, ClockError> {
     first(
         addresses,
@@ -280,8 +253,6 @@ fn connect(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, Clo
     )
 }
 
-/// The first of `addresses` that `attempt` succeeds with, given each its
-/// share of the time left before `deadline`, as `now` reads the time.
 fn first<T>(
     addresses: &[SocketAddr],
     deadline: Instant,
@@ -302,14 +273,11 @@ fn first<T>(
     Err(failed)
 }
 
-/// Runs a key exchange with `host`, on port 4460, giving up after
-/// [`KE_DEADLINE`], resolving and connecting included.
 pub(crate) fn exchange(
     host: &str,
     lookups: &Lookups,
     tls: &Arc<ClientConfig>,
 ) -> Result<Association, ClockError> {
-    // A name that can't be valid fails before it costs a lookup.
     let name =
         ServerName::try_from(host.to_owned()).map_err(|_| NtsError::HostName(host.to_owned()))?;
     let deadline = Instant::now() + KE_DEADLINE;
@@ -334,7 +302,7 @@ pub(crate) fn exchange(
             direction,
         )
     };
-    let (c2s, s2c) = (export(0)?, export(1)?);
+    let (c2s, s2c) = (export(Direction::ToServer)?, export(Direction::ToClient)?);
     let server = negotiated.server.unwrap_or_else(|| host.to_owned());
     let port = negotiated.port.unwrap_or(123);
     Ok(Association {
@@ -345,15 +313,12 @@ pub(crate) fn exchange(
     })
 }
 
-/// Sends the key exchange request on `stream`, and reads the response.
 fn negotiate(stream: &mut (impl Read + Write)) -> Result<Negotiated, ClockError> {
     stream.write_all(&ke_request())?;
     stream.flush()?;
     ke_response(stream)
 }
 
-/// A TLS failure, such as a certificate that doesn't verify, which the
-/// stream reports as an I/O error, as the TLS error it is.
 fn tls_failure(failed: ClockError) -> ClockError {
     if let ClockError::Io(io) = &failed
         && let Some(tls) = io
@@ -365,20 +330,14 @@ fn tls_failure(failed: ClockError) -> ClockError {
     failed
 }
 
-/// The length of a field with a `body`-byte body: the 4-byte header and
-/// the body padded to a multiple of four bytes. `None` past 64 KiB.
 fn length(body: usize) -> Option<u16> {
     u16::try_from(body.checked_next_multiple_of(4)?.checked_add(4)?).ok()
 }
 
-/// An NTP extension field: type, length, and the body padded to a
-/// multiple of four bytes. `None` when it won't fit 64 KiB.
 pub(crate) fn field(kind: u16, body: &[u8]) -> Option<Vec<u8>> {
     Some(encode(kind, length(body.len())?, body))
 }
 
-/// A field `length` long, at least `length(body.len())`, the body padded
-/// with zeros.
 fn encode(kind: u16, length: u16, body: &[u8]) -> Vec<u8> {
     let mut field = Vec::with_capacity(usize::from(length));
     field.extend_from_slice(&kind.to_be_bytes());
@@ -388,8 +347,6 @@ fn encode(kind: u16, length: u16, body: &[u8]) -> Vec<u8> {
     field
 }
 
-/// The extension fields in `bytes`, with where each starts, or `None` when
-/// one is malformed.
 pub(crate) fn fields(bytes: &[u8]) -> Option<Vec<(usize, u16, &[u8])>> {
     let mut fields = Vec::new();
     let mut rest = bytes;
@@ -406,9 +363,6 @@ pub(crate) fn fields(bytes: &[u8]) -> Option<Vec<(usize, u16, &[u8])>> {
     rest.is_empty().then_some(fields)
 }
 
-/// The authenticator field over everything before it: the nonce, and the
-/// AEAD's output for `plaintext`. [`NtsError::Seal`] when the AEAD refuses,
-/// or its output won't fit a field.
 pub(crate) fn authenticator(
     cipher: &Aes128SivAead,
     nonce: [u8; 16],
@@ -433,8 +387,6 @@ pub(crate) fn authenticator(
     field(AUTHENTICATOR, &body).ok_or(NtsError::Seal)
 }
 
-/// Opens an authenticator field's body over `before`, giving the
-/// plaintext, or `None` when it was forged or altered.
 pub(crate) fn open(cipher: &Aes128SivAead, body: &[u8], before: &[u8]) -> Option<Vec<u8>> {
     let nonce_length = usize::from(u16::from_be_bytes([*body.first()?, *body.get(1)?]));
     let sealed_length = usize::from(u16::from_be_bytes([*body.get(2)?, *body.get(3)?]));
@@ -453,12 +405,10 @@ pub(crate) fn open(cipher: &Aes128SivAead, body: &[u8], before: &[u8]) -> Option
         .ok()
 }
 
-/// The unique identifier field.
 pub(crate) fn unique_id(unique: &[u8; 32]) -> Vec<u8> {
-    encode(UNIQUE_ID, 36, unique)
+    encode(UNIQUE_ID, 4 + 32, unique)
 }
 
-/// Random bytes for an identifier or a nonce.
 pub(crate) fn random<const N: usize>() -> Result<[u8; N], NtsError> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(NtsError::Randomness)?;
@@ -466,36 +416,28 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], NtsError> {
 }
 
 impl Association {
-    /// A request carrying one cookie, a unique identifier, and placeholders
-    /// for the cookies that would refill the client's eight. The nonce is
-    /// drawn first, so a request the system can't give randomness for
-    /// doesn't spend a cookie.
     pub(crate) fn request(
         &mut self,
-        header: [u8; 48],
+        header: [u8; PACKET],
         unique: [u8; 32],
+        nonce: [u8; 16],
     ) -> Result<Vec<u8>, NtsError> {
-        let nonce = random()?;
-        let cookie = self.cookies.pop().ok_or(NtsError::NoCookieLeft)?;
+        let cookie = self.cookies.last().ok_or(NtsError::NoCookieLeft)?;
         let mut packet = header.to_vec();
         packet.extend(unique_id(&unique));
         packet.extend(encode(COOKIE, cookie.length, &cookie.bytes));
-        for _ in self.cookies.len() + 1..COOKIES {
+        for _ in self.cookies.len()..COOKIES {
             packet.extend(encode(PLACEHOLDER, cookie.length, &[]));
         }
-        let sealed = authenticator(&self.c2s, nonce, &packet, &[])?;
-        packet.extend(sealed);
+        packet.extend(authenticator(&self.c2s, nonce, &packet, &[])?);
+        self.cookies.pop();
         Ok(packet)
     }
 
-    /// Checks that `reply` answers the request with `unique`, authenticated
-    /// by the server, and keeps the cookies it carries. Gives the NTP
-    /// header.
     pub(crate) fn verify<'a>(&mut self, reply: &'a [u8], unique: &[u8; 32]) -> Option<&'a [u8]> {
-        let (header, extensions) = reply.split_at_checked(48)?;
+        let (header, extensions) = reply.split_at_checked(PACKET)?;
         let found = fields(extensions)?;
         let (at, _, body) = *found.iter().find(|(_, kind, _)| *kind == AUTHENTICATOR)?;
-        // Only fields before the authenticator are authenticated.
         let echoed = found
             .iter()
             .take_while(|&&(_, kind, _)| kind != AUTHENTICATOR)
@@ -503,7 +445,7 @@ impl Association {
         if !echoed {
             return None;
         }
-        let plaintext = open(&self.s2c, body, &reply[..48 + at])?;
+        let plaintext = open(&self.s2c, body, &reply[..PACKET + at])?;
         for (_, kind, cookie) in fields(&plaintext)? {
             if kind == COOKIE
                 && let Some(cookie) = Cookie::new(cookie.to_vec())
@@ -511,15 +453,11 @@ impl Association {
                 self.cookies.push(cookie);
             }
         }
-        // A server that sends more than were asked for doesn't grow the
-        // store past eight.
         self.cookies.truncate(COOKIES);
         Some(header)
     }
 }
 
-/// Runs the key exchange response parser on arbitrary bytes, for the
-/// fuzzer. However the bytes end, it keeps at most eight cookies.
 #[cfg(fuzzing)]
 pub fn fuzz_ke_response(data: &[u8]) {
     let mut stream = data;
@@ -528,8 +466,6 @@ pub fn fuzz_ke_response(data: &[u8]) {
     }
 }
 
-/// Runs the extension field parser on arbitrary bytes, for the fuzzer. The
-/// fields it finds account for every byte.
 #[cfg(fuzzing)]
 pub fn fuzz_fields(data: &[u8]) {
     if let Some(found) = fields(data) {
@@ -538,10 +474,6 @@ pub fn fuzz_fields(data: &[u8]) {
     }
 }
 
-/// Runs reply verification on arbitrary bytes, for the fuzzer. A forger
-/// can't pass the authenticator, so when the first byte is odd the rest is
-/// sealed as the reply's plaintext, and the cookie parsing past it is
-/// reached too. Either way the association keeps at most eight cookies.
 #[cfg(fuzzing)]
 pub fn fuzz_verify(data: &[u8]) {
     let Some((&mode, rest)) = data.split_first() else {
@@ -558,7 +490,6 @@ pub fn fuzz_verify(data: &[u8]) {
     let reply = if mode % 2 == 1 {
         let mut reply = vec![0x24; 48];
         reply.extend(unique_id(&unique));
-        // A sealed plaintext past this wouldn't fit a field's length.
         let plaintext = &rest[..rest.len().min(60_000)];
         let Ok(sealed) = authenticator(&association.s2c, [0; 16], &reply, plaintext) else {
             return;
@@ -618,7 +549,7 @@ mod tests {
     fn a_response_gives_cookies_and_the_server_to_ask() {
         let mut records = agreed();
         records.extend([
-            record(CRITICAL + WARNING, &[0, 1]),
+            record(CRITICAL | WARNING, &[0, 1]),
             record(99, b"ignored"),
             record(NEW_COOKIE, b"one"),
             record(NEW_COOKIE, b"two"),
@@ -690,7 +621,6 @@ mod tests {
             negotiated.cookies,
             (0..8).map(|n| cookie(&[n])).collect::<Vec<_>>()
         );
-        // A 4-byte header and 1,020-byte body is 1,024 bytes a record.
         let mut flood = agreed();
         flood.extend((0..64).map(|_| record(NEW_COOKIE, &[0; 1_020])));
         flood.push(record(CRITICAL | END, &[]));
@@ -698,10 +628,8 @@ mod tests {
             Err(ClockError::Nts(reason)) => assert_eq!(reason, NtsError::ResponseTooLong),
             other => panic!("{other:?}"),
         }
-        // Exactly 64 KiB is read.
         let mut full = agreed();
         full.extend((0..63).map(|_| record(NEW_COOKIE, &[0; 1_020])));
-        // What the agreement and end records leave of the last 1,024 bytes.
         full.push(record(NEW_COOKIE, &[0; 1_024 - 16 - 4]));
         full.push(record(CRITICAL | END, &[]));
         assert_eq!(full.iter().map(Vec::len).sum::<usize>(), KE_LIMIT);
@@ -716,8 +644,8 @@ mod tests {
             key.fill(context[4]);
             Ok(())
         };
-        let to_server = exported(export, 0).unwrap();
-        let to_client = exported(export, 1).unwrap();
+        let to_server = exported(export, Direction::ToServer).unwrap();
+        let to_client = exported(export, Direction::ToClient).unwrap();
         assert_eq!(
             *seen.borrow(),
             [
@@ -728,7 +656,10 @@ mod tests {
         let sealed = authenticator(&to_server, random().unwrap(), b"ad", b"").unwrap();
         assert!(open(&cipher(0), &sealed[4..], b"ad").is_some());
         assert!(open(&to_client, &sealed[4..], b"ad").is_none());
-        let failed = exported(|_, _, _| Err(rustls::Error::HandshakeNotComplete), 0);
+        let failed = exported(
+            |_, _, _| Err(rustls::Error::HandshakeNotComplete),
+            Direction::ToServer,
+        );
         assert!(matches!(
             failed,
             Err(ClockError::Nts(NtsError::Tls(
@@ -816,7 +747,6 @@ mod tests {
         assert_eq!(open(&cipher(1), body, b"before"), Some(b"secret".to_vec()));
         assert_eq!(open(&cipher(1), body, b"altered"), None);
         assert_eq!(open(&cipher(2), body, b"before"), None);
-        // The sealed bytes start after the lengths and the 16-byte nonce.
         let mut flipped = body.to_vec();
         flipped[20] ^= 1;
         assert_eq!(open(&cipher(1), &flipped, b"before"), None);
@@ -827,12 +757,14 @@ mod tests {
 
     #[test]
     fn a_request_spends_a_cookie_and_asks_for_the_rest() {
+        let request = |association: &mut Association| {
+            association.request([0; PACKET], [4; 32], random().unwrap())
+        };
         let mut association = association();
-        let packet = association.request([0; 48], [4; 32]).unwrap();
+        let packet = request(&mut association).unwrap();
         assert_eq!(association.cookies, [cookie(&[7; 8])]);
-        let fields = fields(&packet[48..]).unwrap();
+        let fields = fields(&packet[PACKET..]).unwrap();
         let kinds: Vec<_> = fields.iter().map(|&(_, kind, _)| kind).collect();
-        // One cookie left, so six placeholders refill eight.
         let mut expected = vec![UNIQUE_ID, COOKIE];
         expected.extend([PLACEHOLDER; 6]);
         expected.push(AUTHENTICATOR);
@@ -840,16 +772,11 @@ mod tests {
         assert_eq!(fields[1].2, [9; 8]);
         assert_eq!(fields[2].2, [0; 8]);
         let (at, _, body) = fields[8];
-        assert_eq!(open(&cipher(1), body, &packet[..48 + at]), Some(vec![]));
-        association.request([0; 48], [4; 32]).unwrap();
-        assert_eq!(
-            association.request([0; 48], [4; 32]),
-            Err(NtsError::NoCookieLeft)
-        );
+        assert_eq!(open(&cipher(1), body, &packet[..PACKET + at]), Some(vec![]));
+        request(&mut association).unwrap();
+        assert_eq!(request(&mut association), Err(NtsError::NoCookieLeft));
     }
 
-    /// A server's reply: the header, the echoed identifier, and an
-    /// authenticator sealing `cookies` with `key`.
     fn reply(unique: [u8; 32], key: &Aes128SivAead, cookies: &[&[u8]]) -> Vec<u8> {
         let mut packet = vec![0x24; 48];
         packet.extend(unique_id(&unique));
@@ -898,13 +825,11 @@ mod tests {
         let mut malformed = vec![0x24; 48];
         malformed.extend([0, 1, 0, 3]);
         refused(&malformed, &mut association);
-        // The identifier must come before the authenticator, not after.
         let mut late = vec![0x24; 48];
         let sealed = authenticator(&cipher(2), random().unwrap(), &late, &[]).unwrap();
         late.extend(sealed);
         late.extend(unique_id(&[4; 32]));
         refused(&late, &mut association);
-        // Plaintext that isn't fields gives no cookies.
         let mut garbled = vec![0x24; 48];
         garbled.extend(unique_id(&[4; 32]));
         let sealed = authenticator(&cipher(2), random().unwrap(), &garbled, &[0, 1, 0, 3]).unwrap();
@@ -931,13 +856,10 @@ mod tests {
         );
         assert!(failed.is_err());
         assert_eq!(given, [Duration::from_secs(5), Duration::from_secs(10)]);
-        // A deadline already passed tries no address.
         let late = first(&addresses, now, || now, |_, _| Ok(()));
         assert!(matches!(late, Err(ClockError::NoServers)));
     }
 
-    /// A stream on a clock that moves a second with every read, write and
-    /// flush, noting each timeout it is given.
     struct Trickle {
         start: Instant,
         passed: Cell<Duration>,
@@ -993,8 +915,6 @@ mod tests {
             until: trickle.start + KE_DEADLINE,
             now: || trickle.now(),
         };
-        // A byte a second: each step gets only the time left, so the steps
-        // stop at the deadline however quickly each one came.
         let mut byte = [0];
         assert_eq!(timed.read(&mut byte).unwrap(), 1);
         assert_eq!(byte, [7]);

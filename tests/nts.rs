@@ -1,6 +1,3 @@
-//! NTS end to end: key exchange over TLS 1.3, then authenticated NTP,
-//! against servers simulated on the loopback interface.
-
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Read, Write},
@@ -27,27 +24,19 @@ const COOKIE: u16 = 0x0204;
 const PLACEHOLDER: u16 = 0x0304;
 const AUTHENTICATOR: u16 = 0x0404;
 
-/// What a server does with the next request.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Behavior {
     Honest,
-    /// Alters a byte after sealing.
     Tamper,
-    /// Seals with the client's key instead of its own.
     WrongKey,
-    /// Answers with an unauthenticated NTS NAK.
     Nak,
-    /// Answers with a NAK that doesn't echo the request's identifier.
     NakWithoutId,
-    /// Sends a stray packet, then an honest reply.
     Stray,
-    /// Answers with an authenticated Kiss-o'-Death DENY.
     Deny,
 }
 
 #[derive(Default)]
 struct State {
-    /// The client-to-server and server-to-client keys of the last exchange.
     keys: Option<([u8; 32], [u8; 32])>,
     issued: HashSet<Vec<u8>>,
     spent: Vec<Vec<u8>>,
@@ -56,29 +45,18 @@ struct State {
     behaviors: VecDeque<Behavior>,
 }
 
-/// How a server runs its key exchange.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Exchange {
     Honest,
-    /// Sends the start of its response, then stalls.
     Stalls,
-    /// Sends the first byte of its TLS handshake, then stalls, so no TLS
-    /// record is ever whole.
     StallsTls,
-    /// Streams more than 64 KiB of cookies.
     Flood,
 }
 
-/// Holds a stalled server until the test drops it, or for 15 s at most,
-/// three times the key exchange's deadline, after which it goes on
-/// honestly: a client that ignores its deadline gets its answer, and the
-/// test fails well within the timeout cargo-mutants sets.
 fn stall(until: &mpsc::Receiver<()>) {
     let _ = until.recv_timeout(Duration::from_secs(15));
 }
 
-/// A socket that, given a stall, writes one byte and holds every write
-/// after it until the stall ends.
 struct Stalling<'s> {
     socket: std::net::TcpStream,
     stall: Option<&'s mpsc::Receiver<()>>,
@@ -112,8 +90,6 @@ impl Write for Stalling<'_> {
     }
 }
 
-/// An NTS server: a key exchange listener and an NTP socket. A stalled key
-/// exchange ends when the server is dropped.
 struct NtsServer {
     host: &'static str,
     ke: SocketAddr,
@@ -193,7 +169,6 @@ fn record(kind: u16, body: &[u8]) -> Vec<u8> {
     record
 }
 
-/// A certificate for every simulated host.
 fn certificate() -> rcgen::CertifiedKey<rcgen::KeyPair> {
     let hosts = ["a.test", "b.test", "c.test", "d.test"].map(str::to_owned);
     rcgen::generate_simple_self_signed(hosts.to_vec()).unwrap()
@@ -215,8 +190,6 @@ fn tls(certified: &rcgen::CertifiedKey<rcgen::KeyPair>) -> Arc<ServerConfig> {
     Arc::new(config)
 }
 
-/// Starts a server for `host` that behaves as `behaviors` says, request by
-/// request, and honestly after them.
 fn serve(host: &'static str, config: Arc<ServerConfig>, behaviors: &[Behavior]) -> NtsServer {
     serve_exchanging(host, config, behaviors, Exchange::Honest)
 }
@@ -248,8 +221,6 @@ fn serve_exchanging(
                     wrote: false,
                 },
             );
-            // The client's records end with the critical end record.
-            // A client that refuses the certificate never sends them.
             let mut request = Vec::new();
             let mut byte = [0];
             while !request.ends_with(&[0x80, 0, 0, 0]) && stream.read_exact(&mut byte).is_ok() {
@@ -316,7 +287,6 @@ fn serve_exchanging(
             let (_, _, cookie) = find(COOKIE).unwrap();
             let (at, _, body) = find(AUTHENTICATOR).unwrap();
             let placeholders = found.iter().filter(|field| field.1 == PLACEHOLDER).count();
-            // A request must be authentic and spend a cookie only once.
             if !opens(to_server, body, &request[..48 + at]) || !state.issued.remove(cookie) {
                 continue;
             }
@@ -386,9 +356,6 @@ fn serve_exchanging(
     }
 }
 
-/// NTS servers trusting only the test certificate, resolved to the
-/// simulated hosts, each key exchange address after a refusing one: the
-/// exchange must move on to the next.
 fn servers(nts: &[&NtsServer], certificate: &[u8]) -> Servers {
     let refusing = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -397,9 +364,6 @@ fn servers(nts: &[&NtsServer], certificate: &[u8]) -> Servers {
     servers_after(nts, certificate, Some(refusing), None)
 }
 
-/// NTS servers trusting only `certificate`, resolved to the simulated
-/// hosts: each key exchange address after `ke_first`, and each NTP address
-/// after `ntp_first`, when there are.
 fn servers_after(
     nts: &[&NtsServer],
     certificate: &[u8],
@@ -429,7 +393,6 @@ fn wall() -> u64 {
     u64::try_from(since.as_nanos()).unwrap()
 }
 
-/// Three honest servers and a fourth that behaves as `fourth` says.
 fn four(fourth: &[Behavior]) -> (Vec<NtsServer>, Vec<u8>) {
     let certified = certificate();
     let config = tls(&certified);
@@ -467,8 +430,6 @@ fn a_cookie_is_spent_once_and_each_reply_replaces_it() {
     }
     for server in &nts {
         let state = server.state();
-        // Ten requests on eight cookies: replies refilled them, so the
-        // keys were exchanged once.
         assert_eq!(state.exchanges, 1);
         let spent: HashSet<_> = state.spent.iter().collect();
         assert_eq!(spent.len(), 10);
@@ -506,7 +467,6 @@ fn a_nak_without_our_identifier_is_ignored() {
     clock.resync().unwrap();
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     clock.resync().unwrap();
-    // Its cookies weren't dropped, so there was no second exchange.
     assert_eq!(nts[3].state().exchanges, 1);
 }
 
@@ -517,8 +477,6 @@ fn a_stray_packet_before_the_reply_is_skipped() {
     assert!(clock.last_sync().unanswered.is_empty());
 }
 
-/// Three honest servers and a fourth whose key exchange runs as
-/// `exchange` says.
 fn four_exchanging(exchange: Exchange) -> (Vec<NtsServer>, Vec<u8>) {
     let certified = certificate();
     let config = tls(&certified);
@@ -552,8 +510,6 @@ fn a_key_exchange_that_floods_is_refused() {
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
 }
 
-/// Real NTS servers on the internet, so a misreading of RFC 8915 that our
-/// own server shares can't pass. Run with `cargo test -- --ignored`.
 #[test]
 #[ignore = "needs the internet"]
 fn public_nts_servers_sync() {
@@ -626,7 +582,6 @@ fn an_address_that_drops_packets_gives_the_next_its_share_of_the_deadline() {
 #[test]
 fn each_address_gets_a_request_and_cookie_of_its_own() {
     let (nts, certificate) = four(&[]);
-    // A silent NTP address before each server's own, keeping what it got.
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     silent.set_nonblocking(true).unwrap();
     let hole = silent.local_addr().unwrap();

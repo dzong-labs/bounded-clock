@@ -1,5 +1,3 @@
-//! The NTP servers a clock asks, and how their names resolve.
-
 use std::{
     collections::HashMap,
     fmt, io,
@@ -15,9 +13,6 @@ use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
 use crate::{ClockError, NtsError, POLL, nts};
 
-/// Turns a server's name into the addresses to try, in order. A clock
-/// resolves each name again on every sync, so a pool's addresses can
-/// change.
 pub trait Resolve: Send + Sync {
     fn resolve(&self, server: &str) -> io::Result<Vec<SocketAddr>>;
 }
@@ -28,7 +23,6 @@ impl<F: Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync> Resolve for F {
     }
 }
 
-/// The system's resolver: every address `host:port` resolves to.
 #[derive(Clone, Copy, Debug)]
 struct Dns;
 
@@ -45,26 +39,18 @@ impl Resolve for Dns {
     }
 }
 
-/// What a lookup found: the addresses, or the error's kind and message,
-/// since an [`io::Error`] can't be cloned for every caller waiting on it.
 type Found = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
 
-/// A lookup running this long is taken to be stuck, and the next caller
-/// starts another beside it: a poll.
 const STALE: Duration = POLL;
 
-/// The most lookup threads one name holds at once, stuck ones included.
 const MOST: usize = 3;
 
-/// One lookup on a thread of its own, and what it found once it finishes.
 struct Lookup {
     started: Instant,
     found: Mutex<Option<Found>>,
     finished: Condvar,
 }
 
-/// A name's lookups: the one callers wait on, if it hasn't finished, and
-/// how many threads the name holds, stuck ones included.
 #[derive(Default)]
 struct Running {
     current: Option<Arc<Lookup>>,
@@ -73,18 +59,10 @@ struct Running {
 
 type Names = Arc<Mutex<HashMap<String, Running>>>;
 
-/// A resolver, and the lookups it is running. A system lookup can't be
-/// interrupted, so each runs on a thread of its own, which finishes alone
-/// if the caller's deadline passes first. A caller that finds a lookup of
-/// its name running waits on it rather than starting another, so a
-/// resolver that hangs doesn't leave a thread behind on every sync. A
-/// lookup running past [`STALE`] is taken to be stuck, and the next caller
-/// starts a fresh one, up to [`MOST`] threads a name.
 #[derive(Clone)]
 pub(crate) struct Lookups {
     pub(crate) resolver: Arc<dyn Resolve>,
     running: Names,
-    /// The time a lookup starts at and is judged stuck by.
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -97,7 +75,6 @@ impl Lookups {
         }
     }
 
-    /// Resolves `server`, giving up at `deadline`.
     pub(crate) fn resolve_by(
         &self,
         server: &str,
@@ -107,7 +84,6 @@ impl Lookups {
         Self::wait(&lookup, server, deadline)
     }
 
-    /// What `lookup` of `server` finds, giving up at `deadline`.
     fn wait(
         lookup: &Lookup,
         server: &str,
@@ -129,9 +105,6 @@ impl Lookups {
         }
     }
 
-    /// The lookup of `server` to wait on: the one running, unless it is
-    /// stuck and the name has room for another thread, or a new one. The
-    /// error when the system can't start a thread.
     fn start(&self, server: &str) -> io::Result<Arc<Lookup>> {
         let now = (self.now)();
         let mut running = self.running.lock();
@@ -152,9 +125,6 @@ impl Lookups {
             server.to_owned(),
             lookup.clone(),
         );
-        // The thread counts itself out under the lock this holds, so the
-        // count is raised below before the thread can lower it. A thread
-        // that can't start leaves no entry behind.
         thread::Builder::new()
             .name("clock-dns".to_owned())
             .spawn(move || {
@@ -174,9 +144,6 @@ impl Lookups {
     }
 }
 
-/// Finishes a lookup when its thread ends, however it ends. A resolver
-/// that panics leaves an error, rather than a name that waits on it until
-/// every deadline passes.
 struct Finish {
     lookup: Arc<Lookup>,
     names: Names,
@@ -194,7 +161,6 @@ impl Drop for Finish {
         });
         *self.lookup.found.lock() = Some(found);
         self.lookup.finished.notify_all();
-        // The next caller starts afresh, so a pool's addresses can change.
         let mut names = self.names.lock();
         if let Some(running) = names.get_mut(&self.name) {
             running.threads = running.threads.saturating_sub(1);
@@ -212,22 +178,14 @@ impl Drop for Finish {
     }
 }
 
-/// The servers a clock asks, and the resolver that finds them. A plain
-/// NTP server is named `host:port`, such as `time.example.com:123`; an NTS
-/// server by its host alone, such as `time.cloudflare.com`. A deployment
-/// names at least four, from independent operators, none of which smears
-/// leap seconds.
 #[derive(Clone)]
 pub struct Servers {
     pub(crate) names: Vec<String>,
-    /// Each server's TLS settings for NTS key exchange, or `None` for a
-    /// plain NTP server. Lists joined with [`Servers::and`] keep their own.
     pub(crate) tls: Vec<Option<Arc<ClientConfig>>>,
     pub(crate) lookups: Lookups,
 }
 
 impl Servers {
-    /// Plain NTP servers, resolved through the system's resolver.
     pub fn new<S: ToString>(names: impl IntoIterator<Item = S>) -> Self {
         let names: Vec<String> = names.into_iter().map(|name| name.to_string()).collect();
         Self {
@@ -237,15 +195,12 @@ impl Servers {
         }
     }
 
-    /// NTS servers, by host, whose certificates chain to Mozilla's roots.
-    /// [`NtsError::Tls`] when TLS 1.3 can't be set up.
     pub fn nts<S: ToString>(hosts: impl IntoIterator<Item = S>) -> Result<Self, ClockError> {
         let mut servers = Self::new(hosts);
         servers.tls.fill(Some(nts::tls(nts::public_roots())?));
         Ok(servers)
     }
 
-    /// These servers and `others`, resolved through this list's resolver.
     #[must_use]
     pub fn and(mut self, others: Self) -> Self {
         self.names.extend(others.names);
@@ -253,9 +208,6 @@ impl Servers {
         self
     }
 
-    /// The same servers, their NTS servers trusting only `certificate`,
-    /// DER-encoded: a private deployment's own certificate authority. Join
-    /// other lists after this, with [`Servers::and`], to keep their trust.
     pub fn trusting_only(mut self, certificate: &[u8]) -> Result<Self, ClockError> {
         let mut roots = RootCertStore::empty();
         roots
@@ -268,7 +220,6 @@ impl Servers {
         Ok(self)
     }
 
-    /// The same servers, resolved through `resolver`.
     #[must_use]
     pub fn resolving_with(self, resolver: impl Resolve + 'static) -> Self {
         Self {
@@ -311,8 +262,6 @@ mod tests {
         matches!(resolved, Err(ClockError::Io(failed)) if failed.kind() == io::ErrorKind::TimedOut)
     }
 
-    /// A resolver whose every lookup hangs until the returned sender is
-    /// dropped, counting the lookups it was asked for.
     fn hanging(address: SocketAddr) -> (Lookups, Arc<AtomicUsize>, mpsc::Sender<()>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let (release, released) = mpsc::channel::<()>();
@@ -326,8 +275,6 @@ mod tests {
         (lookups, calls, release)
     }
 
-    /// How many lookup threads `name` holds. `start` counts a thread in
-    /// before it returns, so this doesn't wait on the thread.
     fn threads(lookups: &Lookups, name: &str) -> usize {
         lookups
             .running
@@ -336,7 +283,6 @@ mod tests {
             .map_or(0, |entry| entry.threads)
     }
 
-    /// Waits until every lookup thread has counted itself out.
     fn settled(lookups: &Lookups) -> bool {
         let gone = Instant::now() + Duration::from_secs(10);
         while !lookups.running.lock().is_empty() && Instant::now() < gone {
@@ -348,7 +294,6 @@ mod tests {
     #[test]
     fn a_slow_resolver_is_given_up_at_the_deadline() {
         let (slow, _, release) = hanging("10.0.0.4:123".parse().unwrap());
-        // A deadline already passed gives up without waiting at all.
         assert!(timed_out(slow.resolve_by("slow.test:123", Instant::now())));
         drop(release);
         assert!(settled(&slow));
@@ -370,10 +315,8 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &hung.start("hung.test:123").unwrap()));
         }
         assert_eq!(threads(&hung, "hung.test:123"), 1);
-        // Another name has a lookup of its own.
         assert!(!Arc::ptr_eq(&first, &hung.start("other.test:123").unwrap()));
         assert_eq!(threads(&hung, "other.test:123"), 1);
-        // A caller waiting on the running lookup gets what it finds.
         drop(release);
         let later = Instant::now() + Duration::from_secs(10);
         assert_eq!(
@@ -388,18 +331,15 @@ mod tests {
     fn a_stuck_lookup_makes_way_for_another_up_to_three() {
         let address: SocketAddr = "10.0.0.3:123".parse().unwrap();
         let (mut hung, calls, release) = hanging(address);
-        // Time moves only when the test moves it.
         let time = Arc::new(Mutex::new(Instant::now()));
         let read = time.clone();
         hung.now = Arc::new(move || *read.lock());
         let pass = |by: Duration| *time.lock() += by;
         let name = "hung.test:123";
-        // A fresh lookup is waited on, until the moment it turns stale.
         let first = hung.start(name).unwrap();
         pass(STALE - Duration::from_nanos(1));
         assert!(Arc::ptr_eq(&first, &hung.start(name).unwrap()));
         assert_eq!(threads(&hung, name), 1);
-        // A stuck one makes way.
         pass(Duration::from_nanos(1));
         let second = hung.start(name).unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
@@ -408,7 +348,6 @@ mod tests {
         let third = hung.start(name).unwrap();
         assert!(!Arc::ptr_eq(&second, &third));
         assert_eq!(threads(&hung, name), 3);
-        // Three threads is the most a name holds.
         pass(STALE);
         assert!(Arc::ptr_eq(&third, &hung.start(name).unwrap()));
         assert_eq!(threads(&hung, name), 3);
@@ -434,7 +373,6 @@ mod tests {
         assert!(
             matches!(panicked, Err(ClockError::Io(failed)) if failed.to_string() == "the resolver stopped without an answer")
         );
-        // The lookup that panicked leaves the running set once it has ended.
         assert!(settled(&lookups));
         assert_eq!(lookups.resolve_by("a.test:123", later()).unwrap().len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -473,7 +411,6 @@ mod tests {
         assert!(tls[0].is_none());
         let (pinned, public) = (tls[1].unwrap(), tls[2].unwrap());
         assert!(!Arc::ptr_eq(pinned, public));
-        // Pinning a joined list pins its NTS servers and leaves plain ones.
         let pinned = Servers::new(["a:123"])
             .and(Servers::nts(["q.test"]).unwrap())
             .trusting_only(&certificate)

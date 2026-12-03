@@ -1,7 +1,3 @@
-//! Runs the NTS key exchange response parser on arbitrary bytes: it must
-//! refuse or accept every response without panicking, and keep at most
-//! eight cookies.
-
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

@@ -1,5 +1,3 @@
-//! The machine's two clocks, behind a trait so a test can drive them.
-
 use std::sync::Arc;
 #[cfg(not(target_os = "linux"))]
 use std::{sync::OnceLock, time::Instant};
@@ -11,17 +9,10 @@ use std::{
 
 use crate::wall;
 
-/// A bracket this narrow, 1 ms, is taken without trying for a narrower
-/// one.
 const NARROW: u64 = 1_000_000;
 
-/// How many brackets [`TimeSource::moment`] tries for a narrow one.
 const TRIES: usize = 3;
 
-/// Both clocks read as one moment. The system clock is read between two
-/// readings of the monotonic clock, `monotonic` is their middle, and
-/// `uncertainty` is how far apart they were: a thread descheduled between
-/// the reads widens it rather than skewing the pair.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Moment {
     pub wall: u64,
@@ -29,20 +20,11 @@ pub struct Moment {
     pub uncertainty: u64,
 }
 
-/// A system clock and a monotonic clock. The clocks that read time take
-/// both from a source, [`OsTime`] in production.
 pub trait TimeSource: Send + Sync {
-    /// The system clock, in nanoseconds since the Unix epoch. A time
-    /// service may step it.
     fn wall(&self) -> u64;
 
-    /// A clock that never steps, in nanoseconds from an arbitrary start.
-    /// It keeps counting while the machine is suspended where the platform
-    /// allows, as Linux's `CLOCK_BOOTTIME` does.
     fn monotonic(&self) -> u64;
 
-    /// Both clocks as one moment: the narrowest of up to three
-    /// brackets, stopping at the first no wider than 1 ms.
     fn moment(&self) -> Moment {
         let mut best = bracket(self);
         for _ in 1..TRIES {
@@ -58,7 +40,6 @@ pub trait TimeSource: Send + Sync {
     }
 }
 
-/// The system clock read between two readings of the monotonic clock.
 fn bracket(time: &(impl TimeSource + ?Sized)) -> Moment {
     let before = time.monotonic();
     let wall = time.wall();
@@ -81,8 +62,6 @@ impl<T: TimeSource + ?Sized> TimeSource for Arc<T> {
     }
 }
 
-/// The operating system's clocks. The monotonic clock is `CLOCK_BOOTTIME`
-/// on Linux, and [`std::time::Instant`] elsewhere.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsTime;
 
@@ -118,8 +97,6 @@ fn since_start() -> u64 {
     u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Clocks a test moves by hand: time passing moves both, and a step moves
-/// the system clock alone.
 #[cfg(feature = "test-util")]
 #[derive(Debug, Default)]
 pub struct ManualTime {
@@ -129,7 +106,6 @@ pub struct ManualTime {
 
 #[cfg(feature = "test-util")]
 impl ManualTime {
-    /// Clocks whose system clock reads `wall`.
     pub fn new(wall: u64) -> Self {
         Self {
             wall: AtomicU64::new(wall),
@@ -137,17 +113,13 @@ impl ManualTime {
         }
     }
 
-    /// Time passes: both clocks move `by`.
     pub fn advance(&self, by: Duration) {
         let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
         self.wall.fetch_add(by, Ordering::SeqCst);
         self.monotonic.fetch_add(by, Ordering::SeqCst);
     }
 
-    /// A time service steps the system clock alone, `by` nanoseconds
-    /// forward, or back when negative.
     pub fn step(&self, by: i64) {
-        // Adding the two's complement of a negative step subtracts it.
         self.wall.fetch_add(by.cast_unsigned(), Ordering::SeqCst);
     }
 }
@@ -173,8 +145,6 @@ mod tests {
 
     use super::*;
 
-    /// A source whose monotonic clock reads from a script, one value per
-    /// read, with the system clock at 1,000.
     struct Scripted(Mutex<Vec<u64>>);
 
     impl Scripted {
@@ -254,8 +224,6 @@ mod tests {
         let within = inner.elapsed();
         let counted = OsTime.monotonic() - first;
         let around = outer.elapsed();
-        // It counted at least the time between its readings, and no more
-        // than the time around them.
         assert!(nanos(within) <= counted, "{within:?} {counted}");
         assert!(counted <= nanos(around), "{counted} {around:?}");
     }

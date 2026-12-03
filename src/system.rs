@@ -1,5 +1,3 @@
-//! The production clock, chosen at startup.
-
 use std::future::Future;
 
 use crate::{Clock, ClockFault, Nanos, Reading};
@@ -8,10 +6,6 @@ use crate::{Clock, ClockFault, Nanos, Reading};
 use crate::LinuxClock;
 use crate::{ClockError, ClockStatus, NtpClock, Servers, wall};
 
-/// The Linux kernel's clock when it reports a bound, else NTP. An enum
-/// rather than a `Box<dyn Clock>`: [`Clock::wait`] returns `impl Future`,
-/// so the trait can't be a trait object, and the Linux variant exists only
-/// on Linux.
 #[derive(Debug)]
 #[cfg_attr(
     target_os = "linux",
@@ -27,8 +21,6 @@ pub enum SystemClock {
 }
 
 impl SystemClock {
-    /// The Linux kernel's clock when it is synchronized, else an
-    /// [`NtpClock`] synced from `servers`, which blocks on the network.
     pub fn detect(servers: Servers) -> Result<Self, ClockError> {
         #[cfg(target_os = "linux")]
         if let Some(clock) = LinuxClock::detect() {
@@ -37,7 +29,6 @@ impl SystemClock {
         NtpClock::sync(servers).map(Self::Ntp)
     }
 
-    /// The clock's state, read without disturbing it.
     pub fn status(&self) -> ClockStatus {
         match self {
             #[cfg(target_os = "linux")]
@@ -46,8 +37,6 @@ impl SystemClock {
         }
     }
 
-    /// Takes a fresh sample, for a clock that samples. The kernel keeps
-    /// Linux's bound current, so it needs none.
     pub fn refresh(&self) -> Result<(), ClockError> {
         match self {
             #[cfg(target_os = "linux")]

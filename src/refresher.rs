@@ -1,5 +1,3 @@
-//! Keeps a sampling clock's window fresh in the background.
-
 use std::{any::Any, sync::Arc, time::Duration};
 
 use tokio::{
@@ -9,13 +7,9 @@ use tokio::{
 
 use crate::{ClockError, NtpClock, SystemClock, TimeSource};
 
-/// How often the refresher takes a sample, NTP's shortest standard poll.
-/// A server that sent Kiss-o'-Death `RATE` is held off longer on its own.
 pub const POLL: Duration = Duration::from_secs(64);
 
-/// A clock that takes fresh samples.
 pub trait Refresh: Send + Sync + 'static {
-    /// Takes a fresh sample. It may block on the network.
     fn refresh(&self) -> Result<(), ClockError>;
 }
 
@@ -31,12 +25,6 @@ impl Refresh for SystemClock {
     }
 }
 
-/// Refreshes `clock` every [`POLL`], starting one poll from now, until the
-/// returned task is aborted. Each refresh runs on a blocking thread, so
-/// `now()` never waits on the network, and its result goes to `report`.
-/// A failed refresh leaves the clock as it was, and the next one comes a
-/// poll later. So does one that panics, reported as
-/// [`ClockError::Panicked`].
 pub fn refresher<C: Refresh>(
     clock: Arc<C>,
     report: impl Fn(Result<(), ClockError>) + Send + 'static,
@@ -53,8 +41,6 @@ pub fn refresher<C: Refresh>(
     })
 }
 
-/// The error a refresh that didn't finish reports, with its panic's
-/// message where it has one.
 fn panicked(failed: task::JoinError) -> ClockError {
     let message = match failed.try_into_panic() {
         Ok(panic) => panic_message(panic),
@@ -66,7 +52,6 @@ fn panicked(failed: task::JoinError) -> ClockError {
     }
 }
 
-/// A panic's message, where it has one.
 pub(crate) fn panic_message(panic: Box<dyn Any + Send>) -> String {
     match panic.downcast::<&str>() {
         Ok(text) => (*text).to_owned(),
@@ -82,7 +67,6 @@ mod tests {
 
     use super::*;
 
-    /// A clock that counts its refreshes and fails every other one.
     #[derive(Default)]
     struct Counting(Mutex<u32>);
 
@@ -116,7 +100,6 @@ mod tests {
         task.abort();
     }
 
-    /// A clock whose first refresh panics.
     #[derive(Default)]
     struct Panicking(Mutex<u32>);
 

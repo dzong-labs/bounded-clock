@@ -1,9 +1,3 @@
-//! The platform's own clock on a real machine. Ignored by default: the
-//! weekly platform workflow runs them on a Linux runner with chrony synced.
-
-/// With chrony synced, the kernel reports a bound, so the Linux clock is
-/// detected and reads the system clock within it. Prints the bound, to show
-/// what a runner's virtual machine really gets.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs chrony synced"]

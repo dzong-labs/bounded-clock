@@ -1,14 +1,3 @@
-//! Implementations of [`Clock`].
-//!
-//! [`SystemClock`] is the production clock: the Linux kernel's own bound
-//! where it reports one, and [`NtpClock`] everywhere else, Windows
-//! included.
-//! [`DevClock`] is a counter for a single process, and `ManualClock`,
-//! behind the `test-util` feature, is set by hand.
-//!
-//! The clocks that read time report [`Nanos`], nanoseconds since the Unix
-//! epoch.
-
 mod clock;
 mod dev;
 #[cfg(target_os = "linux")]
@@ -46,7 +35,6 @@ pub use time::ManualTime;
 pub use time::{Moment, OsTime, TimeSource};
 pub use wall::Drift;
 
-/// Why a clock couldn't take a sample.
 #[derive(Debug, thiserror::Error)]
 pub enum ClockError {
     #[error("no NTP server address")]
@@ -63,20 +51,16 @@ pub enum ClockError {
     Kiss([u8; 4]),
     #[error(transparent)]
     Fault(#[from] ClockFault),
-    /// A refresh or a query panicked, with the panic's message.
     #[error("{what} panicked: {message}")]
     Panicked { what: &'static str, message: String },
     #[error("NTS: {0}")]
     Nts(#[from] NtsError),
 }
 
-/// Why an NTS key exchange or an authenticated query failed.
 #[derive(Clone, PartialEq, Debug, thiserror::Error)]
 pub enum NtsError {
     #[error("the key exchange response is too long")]
     ResponseTooLong,
-    /// The server sent an error record, with its code when the record
-    /// carries one.
     #[error(
         "the key exchange server refused{}",
         .code.map_or_else(String::new, |code| format!(" with error code {code}"))
@@ -98,14 +82,10 @@ pub enum NtsError {
     Tls(#[from] rustls::Error),
     #[error("no cookie is left")]
     NoCookieLeft,
-    /// AES-SIV refused to seal a request, or its output won't fit a field.
     #[error("the request couldn't be sealed")]
     Seal,
-    /// The system couldn't give random bytes for a request's identifier
-    /// or nonce.
     #[error("the system gave no random bytes: {0}")]
     Randomness(getrandom::Error),
-    /// An `NTSN` Kiss-o'-Death: the server no longer knows our cookies.
     #[error("the server no longer knows our cookies")]
     Nak,
 }

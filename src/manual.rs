@@ -1,14 +1,8 @@
-//! A clock a test sets by hand.
-
 use std::future::Future;
 
 use crate::{Clock, ClockFault, Nanos, Reading};
 use tokio::sync::watch;
 
-/// Reads whatever the test last set: a reading, or a fault. A wait
-/// resolves when a later [`ManualClock::set`] moves `earliest` past the
-/// time it waits on, so a test can hold a wait and then release it, or
-/// ends with the fault a later [`ManualClock::fault`] sets.
 #[derive(Debug)]
 pub struct ManualClock {
     state: watch::Sender<Result<Reading, ClockFault>>,
@@ -44,9 +38,7 @@ impl Clock for ManualClock {
             };
             match state.wait_for(done).await {
                 Ok(now) => now.map(|_| ()),
-                // Only a dropped sender fails the wait, and the sender
-                // lives as long as the clock the caller borrows.
-                Err(_) => Ok(()),
+                Err(_) => unreachable!("the sender lives as long as the clock"),
             }
         }
     }
