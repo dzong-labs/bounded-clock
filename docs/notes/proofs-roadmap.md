@@ -14,16 +14,14 @@ status: evolving
 `proofs/` is a Lean 4 project. CI builds it with `--wfail`, so a `sorry` fails, and audits each theorem's axioms, failing on any beyond `propext`, `Classical.choice` and `Quot.sound`.
 
 - `Span`: a reading `{ earliest, latest }` brackets actual time `t` when `earliest ≤ t ≤ latest`, the form G2 takes.
-- `ordering`: G11's core. A reading taken after a wait past `a.latest` has a later `latest`, on any clock that meets G2.
-- `behind_unsound`: G9's core. A stamp past an observer's `latest`, from a writer that waited past it, means the observer's reading misses actual time.
-- `wait_sound` and `wait_ends`: G4 and G5 over a list of readings, not yet over `wall::wait` itself.
+- `wait_sound` and `wait_ends`: a wait over a list of readings resolves only on one past its moment, and does resolve if any is. A step toward `Wait.Resolved` and G5.
 - `meet_brackets` and `meet_none_iff`: a step of G2. Ranges that each contain actual time meet, and where they meet contains it.
+- `Guarantees`: what a model of the code must prove, `Meets` (G1, G2, and waits that resolve as `wall::wait` does), and G7 as `KeepsEarliest`. From those, with no code in sight: G3 (`passed`, `not_yet`), G4 (`waited`), G8 (`passed_stays_passed`), G9 (`consistent`), G10 (`ordered`), G11 (`commit_wait`, and `behind`, the check on a stamp from another machine) and G12 (`lease_exclusive`). `ordered_calls_may_overlap` shows G10 can't order the calls themselves.
 - `measure_contains`: G2's first link. One NTP exchange's range contains the actual offset when the server is within the root distance and precision it claims (A2, A3), to any fraction of a nanosecond.
 
 ## Next, in order
 
-1. **G3, G10, G12: the guarantees that follow from G2 and G4.** Short lemmas in the style of `ordering`, and the quickest check that the doc's statements are the right shape. G12, lease exclusion, is new: a holder relies on `latest`, a grantor on `earliest` or a wait. Edge cases E2–E4, E33, E34.
-2. **G2: the bracket, end to end.** The chain from NTP answers to a reading, each step a lemma, chained into `ordering`:
+1. **G2: the bracket, end to end.** The chain from NTP answers to a reading, each step a lemma, ending in `Bracketed`, which `Meets` requires and every guarantee in `Guarantees` rests on:
    1. `select` and `agree` (`ntp/select.rs`, `ntp/mod.rs`): if the honest servers are a majority of the answers, the interval contains actual time, and no honest server is named a falseticker. A2; E11–E15, E19.
    2. `sample_between` (`ntp/select.rs`): the sample built from the interval contains every offset the interval does, `clamp_i64` included.
    3. `Answer::aged` (`ntp/packet.rs`): aging never moves actual time, and the bound grows only by drift. A5.
@@ -31,14 +29,14 @@ status: evolving
    5. Drift (`wall.rs`): the allowance never exceeds 500 ppm, `grown` never shrinks as elapsed time grows, and the rate range from each pair of samples contains the actual rate. A5; E35.
    6. Saturation (`spanning`, and `measure`'s bound at `u64::MAX`): no saturating add or clamp excludes actual time. E8, E9.
    7. `Carry` (`wall.rs`, the Linux path): `at(now)` never increases as `now` does, and a step isn't forgotten before the kernel's bound drops twice. A6.
-3. **G1: well-formed.** `spanning` gives `earliest ≤ latest`, or a fault.
-4. **G4 and G6 over `wall::wait`.** It resolves `Ok` only on a reading whose `earliest` is past `until`, strictly (E1), and `Err` on the first fault (E36).
-5. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
+2. **G1: well-formed.** `spanning` gives `earliest ≤ latest`, or a fault.
+3. **G4 and G6 over `wall::wait`.** It resolves `Ok` only on a reading whose `earliest` is past `until`, strictly (E1), and `Err` on the first fault (E36).
+4. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
    1. Calendar (`ntp/leap.rs`): the steps inlined in `end_of_month` give the next month's start, across year ends and in February of leap and common years, 2000 and 2100 included; `leap_at` guards an inserted leap at month end and a deleted one a second before.
    2. `Sampled::take` (`wall.rs`) past a leap: the window is replaced, and the result is `Drifted` exactly when the old ranges, widened by one second, don't overlap the new sample.
    3. The open question: does G11, commit-wait, hold across the repeated second of an inserted leap?
-6. **G7 and G8: `earliest` never steps back on one clock.** The code doesn't meet G7 yet: when an old, narrow sample leaves the window, `earliest` can step back. It needs a Rust change first, a floor kept with `fetch_max` and reset after a UTC leap, then the proof that the floor never breaks G2. E25, E31, E32.
-7. **G14 and G15.** No `Ok` reading before a sync, and the width cap: the Linux path faults when the kernel's bound exceeds `MAX_BOUND`.
+5. **G7 and G8: `earliest` never steps back on one clock.** The code doesn't meet G7 yet: when an old, narrow sample leaves the window, `earliest` can step back. It needs a Rust change first, a floor kept with `fetch_max` and reset after a UTC leap, then the proof that the floor never breaks G2. E25, E31, E32.
+6. **G14 and G15.** No `Ok` reading before a sync, and the width cap: the Linux path faults when the kernel's bound exceeds `MAX_BOUND`.
 
 ## Lower priority
 
