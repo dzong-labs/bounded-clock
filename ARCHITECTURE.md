@@ -1,0 +1,46 @@
+# Architecture
+
+bounded-clock is one Rust library crate. A service links it, picks a clock, and reads time as a range that contains true time. The [README](README.md) introduces the clocks, [the clock's spec](docs/specs/clock.md) says what each promises and how, and the [threat model](docs/notes/threat-model.md) says what each input may control.
+
+## The port
+
+`Clock` is the one interface a caller depends on: `now()` gives a `Reading { earliest, latest }` or a `ClockFault`, and `wait(until)` resolves once true time is certainly past `until`. Every clock implements it, so a service can run on `SystemClock` in production and on `DevClock` or `ManualClock` in its own tests.
+
+## Clocks and where their bounds come from
+
+- `LinuxClock` reads the kernel's error bound, `maxerror`, through `adjtimex`. chrony or another time service keeps that bound current; the clock adds the steps the kernel's bound doesn't cover.
+- `NtpClock` measures its own bound. It asks NTP servers directly, over NTS where they offer it, keeps the range where most of them agree, and holds the last eight samples in a window whose bounds grow by the drift it measures between syncs.
+- `SystemClock` picks one at startup: `LinuxClock` when the kernel reports a synchronized clock, and `NtpClock` otherwise, on Windows always.
+- `DevClock` and `ManualClock` are test clocks, the second behind the `test-util` feature.
+
+## Time sources
+
+A clock reads the system clock and a monotonic clock through a `TimeSource`. `OsTime` reads the operating system's: `clock_gettime(CLOCK_BOOTTIME)` on Linux, and `Instant` elsewhere. `ManualTime`, behind `test-util`, lets a test pass time, step the system clock, or pause it, so the tests drive every clock through steps, suspends and drift without waiting on real time.
+
+## Modules
+
+- `clock`: the port, `Reading`, `Nanos` and `ClockFault`.
+- `time`: `TimeSource`, `OsTime`, `ManualTime` and `Moment`, a system clock reading taken between two monotonic ones.
+- `wall`: the sampled window, its drift measure, and the `wait` every clock shares.
+- `ntp`: `NtpClock`, the NTP packet, an exchange's offset and bound, and the agreement between servers.
+- `nts`: NTS key exchange over TLS 1.3, cookies, and the authenticated extension fields of a query and its reply.
+- `servers`: the server list, its trust roots, and name lookups.
+- `linux`: `LinuxClock` and the kernel's status.
+- `system`, `refresher` and `status`: `SystemClock`, the background resync, and the status a service exports as metrics.
+- `dev` and `manual`: the test clocks.
+
+## Threads and blocking
+
+`now()` never touches the network: it reads the window or the kernel under a short lock. A sync blocks, so a caller runs it off the async runtime. `refresher` does that every 64 seconds with Tokio's `spawn_blocking`, and reports each result to a callback.
+
+A sync asks every server at once, each on a scoped thread of its own, and every query has a 1 s deadline. Name lookups run on threads of their own, since a system lookup can't be interrupted, at most three for a name. A thread that panics fails only its own query, as `ClockError::Panicked`.
+
+## Design decisions
+
+- **Refuse rather than guess.** A clock that can't bound true time faults, and a caller can't stamp until it recovers.
+- **Bounds that grow.** Between samples a bound grows by the measured drift, or by 500 ppm when the window can't measure it, so an old sample loosens rather than goes wrong.
+- **Agreement over trust.** A sync needs three answers, keeps the majority's range, and drops the servers outside it.
+- **Authenticated time.** `Servers::nts` checks each key exchange server against Mozilla's roots, or a private root with `trusting_only`, and the clock refuses a reply that doesn't verify. A production server list is all NTS.
+- **No panics.** Failures are values, `unsafe` is limited to the libc calls that read the kernel's clock, and lints deny `unwrap`, `expect`, `panic!` and indexing, tests included.
+- **Injected time.** Every reading comes from a `TimeSource`, so the tests control time.
+- **The system clock is never set.** The crate reads time; a time service sets it.

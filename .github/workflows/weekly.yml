@@ -1,0 +1,87 @@
+name: Weekly
+
+# Weekly and by hand, not on every change, because runner minutes are
+# limited.
+on:
+  schedule:
+    - cron: "17 8 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # libFuzzer and branch coverage need a nightly compiler; pinned like
+  # every other tool.
+  NIGHTLY: nightly-2026-10-01
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install nightly
+      run: rustup toolchain install $NIGHTLY --profile minimal
+    - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      with:
+        tool: cargo-fuzz@0.13.2
+    # The corpus main's fuzz runs grow, so the long run starts where they
+    # left off, and later runs start where it left off.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: fuzz/corpus
+        key: fuzz-corpus-${{ github.run_id }}
+        restore-keys: fuzz-corpus-
+    - name: Fuzz every target for ten minutes
+      run: scripts/fuzz.sh 600
+    - name: Keep crashing inputs
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: fuzz-artifacts
+        path: fuzz/artifacts
+
+  properties:
+    runs-on: ubuntu-latest
+    env:
+      PROPTEST_CASES: "100000"
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/setup-rust
+    - name: Property tests with 100,000 cases each
+      run: cargo test --locked --release --lib
+
+  reproducible:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/setup-rust
+    - name: Package twice and compare
+      run: scripts/reproducible.sh
+
+  # Branch coverage needs a nightly compiler, so it runs here rather than
+  # on every pull request; line coverage is enforced on every pull request.
+  branch-coverage:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install nightly
+      run: rustup toolchain install $NIGHTLY --profile minimal --component llvm-tools-preview
+    - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      with:
+        tool: cargo-llvm-cov@0.9.1
+    - name: Measure branch coverage
+      run: |
+        set -euo pipefail
+        cargo +$NIGHTLY llvm-cov --branch --locked --summary-only > coverage.txt
+        cat coverage.txt
+        { echo '```'; grep -E '^(Filename|TOTAL)' coverage.txt || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

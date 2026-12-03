@@ -1,0 +1,51 @@
+# cargo-deny checks the dependency graph: where crates come from, which
+# licenses they carry, and which crates and versions are banned. CI and the
+# pre-push hook leave advisories to cargo audit:
+#
+#   cargo deny check bans licenses sources
+
+# No targets in [graph]: the clock runs on Linux, Windows and anywhere else
+# std does, so every platform's dependencies count.
+[graph]
+all-features = true
+
+[licenses]
+# Permissive licenses only. A dependency under any other license fails the
+# check until someone reads it and adds it here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    # webpki-roots: Mozilla's root certificates, which NTS key exchange
+    # trusts.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+# A version requirement of "*" lets any release in, so none is allowed.
+wildcards = "deny"
+# Two versions of one crate build twice and audit twice. It isn't a fault
+# on its own, since it usually waits on an upstream release, so it warns.
+multiple-versions = "warn"
+# Duplicates that only an upstream release can remove, each the older
+# version. A new duplicate, or a newer version of one of these, still
+# warns.
+skip = [
+    { crate = "getrandom@0.2.17", reason = "ring uses it; the clock uses 0.4" },
+]
+# OpenSSL would be a second TLS and crypto stack beside rustls and ring;
+# native-tls is how it usually arrives.
+deny = [
+    { crate = "native-tls", reason = "rustls and ring are the clock's TLS and crypto" },
+    { crate = "openssl", reason = "rustls and ring are the clock's TLS and crypto" },
+    { crate = "openssl-sys", reason = "rustls and ring are the clock's TLS and crypto" },
+]
+
+[sources]
+# Every crate comes from crates.io: no other registry, no Git dependency.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
