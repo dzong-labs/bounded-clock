@@ -3,3 +3,4 @@ import BoundedClock.Wait
 import BoundedClock.Meet
 import BoundedClock.Ntp
 import BoundedClock.Guarantees
+import BoundedClock.Select
