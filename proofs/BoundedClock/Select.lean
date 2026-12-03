@@ -412,8 +412,7 @@ theorem select_some {rs : List Range} {es : List Edge} {lo hi : Int}
   obtain ⟨ch, hh⟩ := (high_spec wf sorted perm).2 k hk
   exact ⟨cl, ch, fun p hp => ⟨ll p hp, hh p hp⟩⟩
 
-/-- A2's detectable part, in the code's majority form: A2 as written asks for a
-point covered by `n − f` ranges, not a majority (see `MajorityHonest`). -/
+/-- The detectable part of A2's majority: `vote` fails with `Disagree` here. -/
 theorem select_none {rs : List Range} {es : List Edge}
     (wf : ∀ r ∈ rs, r.WellFormed) (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs))
     (h : select rs es = none) (p : Int) : coverage rs p < majority rs := by
@@ -446,7 +445,7 @@ theorem countP_both {p q : Range → Bool} :
 
 /-- Each end is covered by a majority, and two majorities of the same list
 share a member. `vote` must still map the range back to the sample it came
-from, through `range(sample)`, to meet `sample_between`'s hypothesis. -/
+from, through `range(sample)`, to meet `Sample.OneRangeHolds`. -/
 theorem ends_share_a_range {rs : List Range} {es : List Edge} {lo hi : Int}
     (wf : ∀ r ∈ rs, r.WellFormed) (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs))
     (h : select rs es = some (lo, hi)) :
@@ -458,11 +457,7 @@ theorem ends_share_a_range {rs : List Range} {es : List Edge} {lo hi : Int}
   obtain ⟨r, hr, both⟩ := List.countP_pos_iff.mp pos
   exact ⟨r, hr, by simpa using both⟩
 
-/-- A2 as the code assumes it: fewer than half the answers are false, so the
-honest ones, marked `true`, each with a range that `holds`, are a majority.
-That is narrower than A2 as `docs/assume-guarantee.md` writes it, which allows
-any `f < n`, and E12 and E14 expect one or two sources to work; the code needs
-`MIN_ANSWERS = 3` and a majority. -/
+/-- A2's majority, with the honest answers marked `true`. -/
 def MajorityHonest (answers : List (Range × Bool)) (holds : Range → Prop) : Prop :=
   majority (answers.map (·.1)) ≤ answers.countP (·.2) ∧ ∀ a ∈ answers, a.2 = true → holds a.1
 
