@@ -29,7 +29,7 @@ runs:
       esac
       changed=true
       if [ -n "$range" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] &&
-         files=$(git diff --name-only "$range") && ! grep -Eq "$PATTERN" <<< "$files"; then
+         ! git diff -z --name-only "$range" | grep -zEq "$PATTERN" && [ "${PIPESTATUS[*]}" = "0 1" ]; then
         changed=false
       fi
       echo "changed=$changed" >> "$GITHUB_OUTPUT"
