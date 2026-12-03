@@ -20,15 +20,14 @@ use crate::{
     ClockError, ClockStatus, Moment, NtsError, OsTime, Servers, TimeSource,
     nts::{self, Association},
     refresher,
-    servers::Lookups,
+    servers::{Lookups, Server},
     status::Faults,
-    wall::{self, Sample, Sampled, Taken},
+    wall::{self, SECOND, Sample, Sampled, Taken},
 };
 
 const UNIX_EPOCH_SECONDS: i128 = 2_208_988_800;
 const NANOS: i128 = SECOND as i128;
 pub(crate) const PACKET: usize = 48;
-const SECOND: u64 = 1_000_000_000;
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 const MIN_ANSWERS: usize = 3;
@@ -39,7 +38,7 @@ const MAX_HOLD: u64 = 1_024 * SECOND;
 
 const MAX_POLL: u64 = (1 << 17) * SECOND;
 
-const MAX_REPLY: usize = 2048;
+const MAX_REPLY: usize = u16::MAX as usize;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Leap {
@@ -155,7 +154,7 @@ impl NtpClock {
 
 impl<T: TimeSource> NtpClock<T> {
     pub fn sync_with(servers: Servers, time: T) -> Result<Self, ClockError> {
-        let mut peers: Vec<Peer> = servers.names.iter().map(|_| Peer::default()).collect();
+        let mut peers: Vec<Peer> = servers.list.iter().map(|_| Peer::default()).collect();
         let (taken, report) = sync(&servers, &mut peers, &time);
         let taken = taken?;
         let leap = leap_at(report.leap, taken);
@@ -208,9 +207,15 @@ impl<T: TimeSource> Clock for NtpClock<T> {
 }
 
 fn leap_at(announced: Option<Leap>, taken: Taken) -> Option<Nanos> {
-    announced.map(|_| {
-        let now = taken.at.wall.saturating_add_signed(taken.sample.offset);
-        Nanos(end_of_month(now))
+    let earliest = taken.earliest().0;
+    let end = end_of_month(earliest);
+    let just_past_a_month_end = end_of_month(earliest.saturating_sub(DAY)) != end;
+    if just_past_a_month_end {
+        return None;
+    }
+    announced.map(|leap| match leap {
+        Leap::Insert => Nanos(end),
+        Leap::Delete => Nanos(end - SECOND),
     })
 }
 
@@ -236,8 +241,7 @@ impl Reply {
 }
 
 struct Asked<'s> {
-    name: &'s str,
-    tls: Option<&'s Arc<ClientConfig>>,
+    server: &'s Server,
     peer: &'s mut Peer,
 }
 
@@ -250,13 +254,8 @@ fn sync(
     let mut report = SyncReport::default();
     let mut asked = Vec::new();
     let mut held = Vec::new();
-    let entries = servers.names.iter().zip(&servers.tls).zip(peers.iter_mut());
-    for ((name, tls), peer) in entries {
-        let entry = Asked {
-            name,
-            tls: tls.as_ref(),
-            peer,
-        };
+    for (server, peer) in servers.list.iter().zip(peers.iter_mut()) {
+        let entry = Asked { server, peer };
         let schedule = &entry.peer.schedule;
         match (schedule.askable(now), schedule.permanent) {
             (true, _) => asked.push(entry),
@@ -267,7 +266,7 @@ fn sync(
     let needed = MIN_ANSWERS.saturating_sub(asked.len());
     held.sort_by_key(|&(until, _)| until);
     for (_, entry) in held.into_iter().take(needed) {
-        report.overridden.push(entry.name.to_owned());
+        report.overridden.push(entry.server.name.clone());
         asked.push(entry);
     }
     let associations = asked
@@ -277,7 +276,7 @@ fn sync(
             entry.peer.association.take()
         })
         .collect();
-    let answered = query_all(servers, &asked, associations, time);
+    let answered = query_all(&asked, associations, time);
     let mut replies = Vec::new();
     for (entry, (reply, association)) in asked.iter_mut().zip(answered) {
         entry.peer.association = association;
@@ -286,7 +285,8 @@ fn sync(
     let at = time.moment();
     let sample =
         agree(&mut asked, replies, now, at, &mut report).map(|sample| Taken { sample, at });
-    for (name, peer) in servers.names.iter().zip(peers.iter()) {
+    for (server, peer) in servers.list.iter().zip(peers.iter()) {
+        let name = &server.name;
         if peer.schedule.denied {
             report.denied.push(name.clone());
         }
@@ -295,7 +295,6 @@ fn sync(
 }
 
 fn query_all(
-    servers: &Servers,
     asked: &[Asked],
     associations: Vec<Option<Association>>,
     time: &impl TimeSource,
@@ -304,12 +303,12 @@ fn query_all(
         let queries: Vec<_> = asked
             .iter()
             .zip(associations)
-            .map(|(&Asked { name, tls, .. }, association)| {
+            .map(|(&Asked { server, .. }, association)| {
                 scope.spawn(move || {
-                    if let Some(tls) = tls {
-                        query_nts(name, tls, association, servers, time)
+                    if let Some(tls) = &server.tls {
+                        query_nts(&server.name, tls, association, &server.lookups, time)
                     } else {
-                        let result = query(name, &servers.lookups, time);
+                        let result = query(&server.name, &server.lookups, time);
                         (Reply::unauthenticated(result), None)
                     }
                 })
@@ -340,7 +339,7 @@ fn agree(
     let mut answers = Vec::new();
     let mut error = ClockError::NoServers;
     for (entry, reply) in asked.iter_mut().zip(replies) {
-        let name = entry.name.to_owned();
+        let name = entry.server.name.clone();
         let schedule = &mut entry.peer.schedule;
         match reply.result {
             Ok(answer) => {
@@ -369,14 +368,18 @@ fn agree(
     let ranges: Vec<_> = answers.iter().map(|(_, sample, _)| range(sample)).collect();
     let agreeing = majority(&ranges).ok_or(ClockError::Disagree)?;
     let mut samples = Vec::new();
+    let mut leaps = Vec::new();
     for (at, (name, sample, leap)) in answers.into_iter().enumerate() {
         if agreeing.contains(&at) {
             samples.push(sample);
-            report.leap = report.leap.or(leap);
+            leaps.extend(leap);
         } else {
             report.falsetickers.push(name);
         }
     }
+    report.leap = [Leap::Insert, Leap::Delete]
+        .into_iter()
+        .find(|&kind| leaps.iter().filter(|&&leap| leap == kind).count() * 2 > samples.len());
     intersect(&samples)
 }
 
@@ -419,9 +422,7 @@ impl Answer {
             bound: self
                 .sample
                 .bound
-                .saturating_add(wall::drift(Duration::from_nanos(elapsed)))
-                .saturating_add(self.at.uncertainty)
-                .saturating_add(stamped.uncertainty),
+                .saturating_add(wall::drift(Duration::from_nanos(elapsed))),
         }
     }
 }
@@ -484,6 +485,7 @@ fn ask<S: Datagrams, R>(
     mut accept: impl FnMut(&[u8]) -> Option<Result<R, ClockError>>,
 ) -> Result<R, ClockError> {
     let mut failed = ClockError::NoServers;
+    let mut reply = vec![0; MAX_REPLY];
     'addresses: for (at, &address) in addresses.iter().enumerate() {
         let started = now();
         let until = started + share(left(deadline, started)?, addresses.len() - at);
@@ -506,7 +508,6 @@ fn ask<S: Datagrams, R>(
                     continue 'addresses;
                 }
             };
-            let mut reply = [0; MAX_REPLY];
             match socket.recv_within(&mut reply, wait) {
                 Ok(length) => {
                     if let Some(result) = reply.get(..length).and_then(&mut accept) {
@@ -549,18 +550,18 @@ fn query_nts(
     host: &str,
     tls: &Arc<ClientConfig>,
     association: Option<Association>,
-    servers: &Servers,
+    lookups: &Lookups,
     time: &impl TimeSource,
 ) -> (Reply, Option<Association>) {
     let association = match association.filter(|association| !association.cookies.is_empty()) {
         Some(association) => association,
-        None => match nts::exchange(host, &servers.lookups, tls) {
+        None => match nts::exchange(host, lookups, tls) {
             Ok(association) => association,
             Err(failed) => return (Reply::unauthenticated(Err(failed)), None),
         },
     };
     let mut association = association;
-    let reply = ask_nts(&mut association, &servers.lookups, time)
+    let reply = ask_nts(&mut association, lookups, time)
         .unwrap_or_else(|failed| Reply::unauthenticated(Err(failed)));
     (reply, Some(association))
 }
@@ -1264,14 +1265,14 @@ mod tests {
             answer.aged(moment(52_000_000_000, 3_000_000_000, 3)),
             Sample {
                 offset: -3,
-                bound: 7 + 1_000_000 + 2 + 3,
+                bound: 7 + 1_000_000,
             }
         );
         assert_eq!(
             answer.aged(moment(50_000_000_000, 1_000_000_000, 0)).bound,
-            9
+            7
         );
-        assert_eq!(answer.aged(moment(49_000_000_000, 0, 0)).bound, 9);
+        assert_eq!(answer.aged(moment(49_000_000_000, 0, 0)).bound, 7);
     }
 
     #[test]
@@ -1329,15 +1330,13 @@ mod tests {
             reply(0, moment(wall, 0, 0)),
             reply(-50 * ms as i64, moment(wall + 50 * ms, 0, 0)),
         ];
+        let servers = Servers::new(["a", "b", "c"]);
         let mut peers: Vec<Peer> = (0..3).map(|_| Peer::default()).collect();
-        let mut asked: Vec<_> = ["a", "b", "c"]
-            .into_iter()
+        let mut asked: Vec<_> = servers
+            .list
+            .iter()
             .zip(&mut peers)
-            .map(|(name, peer)| Asked {
-                name,
-                tls: None,
-                peer,
-            })
+            .map(|(server, peer)| Asked { server, peer })
             .collect();
         let mut report = SyncReport::default();
         let stamped = moment(wall + 50 * ms, 0, 0);
@@ -1393,18 +1392,27 @@ mod tests {
     }
 
     #[test]
-    fn a_leap_second_is_noted_for_the_end_of_the_month_true_time_is_in() {
-        let taken = Taken {
-            sample: Sample {
-                offset: 2_000_000_000,
-                bound: 0,
-            },
-            at: moment(unix(1_798_761_599), 0, 0),
+    fn a_leap_second_is_noted_where_unix_time_repeats_or_skips_a_second() {
+        let taken_at = |wall, offset, bound| Taken {
+            sample: Sample { offset, bound },
+            at: moment(unix(wall), 0, 0),
         };
+        let taken = taken_at(1_798_761_599, 2 * DAY as i64, 0);
         assert_eq!(leap_at(None, taken), None);
         assert_eq!(
             leap_at(Some(Leap::Insert), taken),
             Some(Nanos(unix(1_801_440_000)))
+        );
+        assert_eq!(
+            leap_at(Some(Leap::Delete), taken),
+            Some(Nanos(unix(1_801_439_999)))
+        );
+        let just_after = taken_at(1_798_761_599, 2 * SECOND as i64, 0);
+        assert_eq!(leap_at(Some(Leap::Insert), just_after), None);
+        let maybe_before = taken_at(1_798_761_599, 2 * SECOND as i64, 3 * SECOND);
+        assert_eq!(
+            leap_at(Some(Leap::Insert), maybe_before),
+            Some(Nanos(unix(1_798_761_600)))
         );
     }
 

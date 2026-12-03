@@ -638,6 +638,24 @@ fn a_leap_second_a_server_announces_is_noted() -> TestResult {
 }
 
 #[test]
+fn a_leap_second_needs_more_than_half_the_agreeing_servers() -> TestResult {
+    for (count, announcing, leap) in [(3, 1, None), (4, 2, None), (5, 3, Some(Leap::Insert))] {
+        let mut servers = Vec::new();
+        for at in 0..count {
+            let answer = if at < announcing {
+                Answer::Leap(1)
+            } else {
+                Answer::Ahead(0)
+            };
+            servers.push(counting(vec![answer])?.0);
+        }
+        let clock = NtpClock::sync(Servers::new(servers))?;
+        assert_eq!(clock.last_sync().leap, leap);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_refresh_takes_a_sample_from_the_servers() -> TestResult {
     let ntp = NtpClock::sync(Servers::new(trio("127.0.0.1:0", vec![0, 50])?))?;
     assert!(matches!(
@@ -890,15 +908,22 @@ const MONTH_END: u64 = 1_798_761_600 * SECOND;
 
 #[test]
 fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestResult {
-    for indicator in [1, 2] {
-        let time = Arc::new(ManualTime::new(MONTH_END - 2 * SECOND));
-        let servers = counting_trio(vec![Answer::Leap(indicator), Answer::Ahead(0)])?;
+    for (indicator, leap) in [(1, MONTH_END), (2, MONTH_END - SECOND)] {
+        let time = Arc::new(ManualTime::new(leap - 2 * SECOND));
+        let servers = counting_trio(vec![
+            Answer::Leap(indicator),
+            Answer::Ahead(0),
+            Answer::Ahead(0),
+        ])?;
         let clock = NtpClock::sync_with(Servers::new(servers), time.clone())?;
         time.advance(Duration::from_secs(1));
         assert!(clock.now().is_ok());
-        time.advance(Duration::from_secs(2));
+        time.advance(Duration::from_secs(1));
         assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
         assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
+        clock.resync()?;
+        assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
+        time.advance(Duration::from_secs(1));
         clock.resync()?;
         assert!(clock.now().is_ok());
     }

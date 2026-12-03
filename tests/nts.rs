@@ -62,6 +62,16 @@ enum Exchange {
     Stalls,
     StallsTls,
     Flood,
+    LargeCookies,
+}
+
+impl Exchange {
+    fn cookie(self) -> TestResult<Vec<u8>> {
+        Ok(match self {
+            Self::LargeCookies => random::<1_000>()?.to_vec(),
+            _ => random::<64>()?.to_vec(),
+        })
+    }
 }
 
 fn stall(until: &mpsc::Receiver<()>) {
@@ -258,7 +268,7 @@ fn serve_exchanging(
             };
             let keys = (export(0)?, export(1)?);
             let cookies = (0..8)
-                .map(|_| Ok(random::<64>()?.to_vec()))
+                .map(|_| exchange.cookie())
                 .collect::<TestResult<Vec<_>>>()?;
             {
                 let mut state = shared.lock();
@@ -296,8 +306,8 @@ fn serve_exchanging(
     });
     let shared = state.clone();
     background(move || {
+        let mut buffer = vec![0; usize::from(u16::MAX)];
         loop {
-            let mut buffer = [0; 2048];
             let (length, client) = ntp.recv_from(&mut buffer)?;
             let mut state = shared.lock();
             state.requests += 1;
@@ -370,7 +380,7 @@ fn serve_exchanging(
             packet.extend(field(UNIQUE_ID, unique)?);
             let mut plaintext = Vec::new();
             for _ in 0..=placeholders {
-                let cookie = random::<64>()?.to_vec();
+                let cookie = exchange.cookie()?;
                 plaintext.extend(field(COOKIE, &cookie)?);
                 state.issued.insert(cookie);
             }
@@ -398,8 +408,8 @@ fn serve_exchanging(
 }
 
 fn servers(nts: &[&NtsServer], certificate: &[u8]) -> TestResult<Servers> {
-    let refusing = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    servers_after(nts, certificate, Some(refusing), None)
+    let unconnectable = "127.0.0.1:0".parse()?;
+    servers_after(nts, certificate, Some(unconnectable), None)
 }
 
 fn servers_after(
@@ -430,15 +440,7 @@ fn wall() -> TestResult<u64> {
 }
 
 fn four(fourth: &[Behavior]) -> TestResult<([NtsServer; 4], Vec<u8>)> {
-    let certified = certificate()?;
-    let config = tls(&certified)?;
-    let servers = [
-        serve("a.test", config.clone(), &[])?,
-        serve("b.test", config.clone(), &[])?,
-        serve("c.test", config.clone(), &[])?,
-        serve("d.test", config, fourth)?,
-    ];
-    Ok((servers, certified.cert.der().to_vec()))
+    four_exchanging(fourth, Exchange::Honest)
 }
 
 fn all(nts: &[NtsServer]) -> Vec<&NtsServer> {
@@ -519,21 +521,24 @@ fn a_stray_packet_before_the_reply_is_skipped() -> TestResult {
     Ok(())
 }
 
-fn four_exchanging(exchange: Exchange) -> TestResult<([NtsServer; 4], Vec<u8>)> {
+fn four_exchanging(
+    fourth: &[Behavior],
+    exchange: Exchange,
+) -> TestResult<([NtsServer; 4], Vec<u8>)> {
     let certified = certificate()?;
     let config = tls(&certified)?;
     let servers = [
         serve("a.test", config.clone(), &[])?,
         serve("b.test", config.clone(), &[])?,
         serve("c.test", config.clone(), &[])?,
-        serve_exchanging("d.test", config, &[], exchange)?,
+        serve_exchanging("d.test", config, fourth, exchange)?,
     ];
     Ok((servers, certified.cert.der().to_vec()))
 }
 
 #[test]
 fn a_key_exchange_that_stalls_gives_up_at_its_deadline() -> TestResult {
-    let (nts, certificate) = four_exchanging(Exchange::Stalls)?;
+    let (nts, certificate) = four_exchanging(&[], Exchange::Stalls)?;
     let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     Ok(())
@@ -541,7 +546,7 @@ fn a_key_exchange_that_stalls_gives_up_at_its_deadline() -> TestResult {
 
 #[test]
 fn a_key_exchange_that_stalls_its_tls_handshake_gives_up_at_its_deadline() -> TestResult {
-    let (nts, certificate) = four_exchanging(Exchange::StallsTls)?;
+    let (nts, certificate) = four_exchanging(&[], Exchange::StallsTls)?;
     let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     Ok(())
@@ -549,9 +554,20 @@ fn a_key_exchange_that_stalls_its_tls_handshake_gives_up_at_its_deadline() -> Te
 
 #[test]
 fn a_key_exchange_that_floods_is_refused() -> TestResult {
-    let (nts, certificate) = four_exchanging(Exchange::Flood)?;
+    let (nts, certificate) = four_exchanging(&[], Exchange::Flood)?;
     let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn a_reply_refilling_large_cookies_is_heard() -> TestResult {
+    let (nts, certificate) = four_exchanging(&[Behavior::Tamper], Exchange::LargeCookies)?;
+    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
+    clock.resync()?;
+    assert!(clock.last_sync().unanswered.is_empty());
+    assert_eq!(nts[3].state().exchanges, 1);
     Ok(())
 }
 

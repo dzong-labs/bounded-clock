@@ -43,6 +43,7 @@ pub(crate) const PLACEHOLDER: u16 = 0x0304;
 pub(crate) const AUTHENTICATOR: u16 = 0x0404;
 
 const COOKIES: usize = 8;
+const MOST_COOKIE_FIELD: usize = 1_024;
 
 pub(crate) fn tls(roots: RootCertStore) -> Result<Arc<ClientConfig>, NtsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -84,7 +85,8 @@ pub(crate) struct Cookie {
 
 impl Cookie {
     pub(crate) fn new(bytes: Vec<u8>) -> Option<Self> {
-        let length = length(bytes.len())?;
+        let length =
+            length(bytes.len()).filter(|&length| usize::from(length) <= MOST_COOKIE_FIELD)?;
         Some(Self { bytes, length })
     }
 }
@@ -780,6 +782,18 @@ mod tests {
         );
         let short_nonce = [0, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
         assert_eq!(open(&cipher(1), &short_nonce, b""), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_asking_for_seven_of_the_largest_cookies_fits_a_macos_datagram() -> TestResult {
+        assert!(Cookie::new(vec![0; MOST_COOKIE_FIELD - 4]).is_some());
+        assert!(Cookie::new(vec![0; MOST_COOKIE_FIELD - 3]).is_none());
+        let mut association = association()?;
+        let largest = Cookie::new(vec![0; MOST_COOKIE_FIELD - 4]).ok_or("the largest cookie")?;
+        association.cookies = vec![largest];
+        let packet = association.request([0; PACKET], [4; 32], random()?)?;
+        assert!(packet.len() <= 9_216, "{}", packet.len());
         Ok(())
     }
 

@@ -107,39 +107,38 @@ impl Lookups {
 
     fn start(&self, server: &str) -> io::Result<Arc<Lookup>> {
         let now = (self.now)();
-        let mut running = self.running.lock();
-        if let Some(entry) = running.get(server)
-            && let Some(lookup) = &entry.current
-            && (now.saturating_duration_since(lookup.started) < STALE || entry.threads >= MOST)
-        {
-            return Ok(lookup.clone());
-        }
-        let lookup = Arc::new(Lookup {
-            started: now,
-            found: Mutex::new(None),
-            finished: Condvar::new(),
-        });
-        let (resolver, names, name, mine) = (
-            self.resolver.clone(),
-            self.running.clone(),
-            server.to_owned(),
-            lookup.clone(),
-        );
+        let lookup = {
+            let mut running = self.running.lock();
+            if let Some(entry) = running.get(server)
+                && let Some(lookup) = &entry.current
+                && (now.saturating_duration_since(lookup.started) < STALE || entry.threads >= MOST)
+            {
+                return Ok(lookup.clone());
+            }
+            let lookup = Arc::new(Lookup {
+                started: now,
+                found: Mutex::new(None),
+                finished: Condvar::new(),
+            });
+            let entry = running.entry(server.to_owned()).or_default();
+            entry.current = Some(lookup.clone());
+            entry.threads += 1;
+            lookup
+        };
+        let finish = Finish {
+            lookup: lookup.clone(),
+            names: self.running.clone(),
+            name: server.to_owned(),
+            found: None,
+        };
+        let resolver = self.resolver.clone();
         thread::Builder::new()
             .name("clock-dns".to_owned())
             .spawn(move || {
-                let mut finish = Finish {
-                    lookup: mine,
-                    names,
-                    name,
-                    found: None,
-                };
+                let mut finish = finish;
                 let found = resolver.resolve(&finish.name);
                 finish.found = Some(found.map_err(|failed| (failed.kind(), failed.to_string())));
             })?;
-        let entry = running.entry(server.to_owned()).or_default();
-        entry.current = Some(lookup.clone());
-        entry.threads += 1;
         Ok(lookup)
     }
 }
@@ -154,10 +153,12 @@ struct Finish {
 impl Drop for Finish {
     fn drop(&mut self) {
         let found = self.found.take().unwrap_or_else(|| {
-            Err((
-                io::ErrorKind::Other,
-                "the resolver stopped without an answer".to_owned(),
-            ))
+            let reason = if thread::panicking() {
+                "the resolver stopped without an answer"
+            } else {
+                "no thread could be started for the lookup"
+            };
+            Err((io::ErrorKind::Other, reason.to_owned()))
         });
         *self.lookup.found.lock() = Some(found);
         self.lookup.finished.notify_all();
@@ -179,32 +180,43 @@ impl Drop for Finish {
 }
 
 #[derive(Clone)]
-pub struct Servers {
-    pub(crate) names: Vec<String>,
-    pub(crate) tls: Vec<Option<Arc<ClientConfig>>>,
+pub(crate) struct Server {
+    pub(crate) name: String,
+    pub(crate) tls: Option<Arc<ClientConfig>>,
     pub(crate) lookups: Lookups,
+}
+
+#[derive(Clone)]
+pub struct Servers {
+    pub(crate) list: Vec<Server>,
 }
 
 impl Servers {
     pub fn new<S: ToString>(names: impl IntoIterator<Item = S>) -> Self {
-        let names: Vec<String> = names.into_iter().map(|name| name.to_string()).collect();
-        Self {
-            tls: vec![None; names.len()],
-            names,
-            lookups: Lookups::new(Dns),
-        }
+        let lookups = Lookups::new(Dns);
+        let list = names
+            .into_iter()
+            .map(|name| Server {
+                name: name.to_string(),
+                tls: None,
+                lookups: lookups.clone(),
+            })
+            .collect();
+        Self { list }
     }
 
     pub fn nts<S: ToString>(hosts: impl IntoIterator<Item = S>) -> Result<Self, ClockError> {
         let mut servers = Self::new(hosts);
-        servers.tls.fill(Some(nts::tls(nts::public_roots())?));
+        let tls = nts::tls(nts::public_roots())?;
+        for server in &mut servers.list {
+            server.tls = Some(tls.clone());
+        }
         Ok(servers)
     }
 
     #[must_use]
     pub fn and(mut self, others: Self) -> Self {
-        self.names.extend(others.names);
-        self.tls.extend(others.tls);
+        self.list.extend(others.list);
         self
     }
 
@@ -214,26 +226,36 @@ impl Servers {
             .add(CertificateDer::from(certificate.to_vec()))
             .map_err(NtsError::Certificate)?;
         let pinned = nts::tls(roots)?;
-        for tls in self.tls.iter_mut().flatten() {
+        for tls in self
+            .list
+            .iter_mut()
+            .filter_map(|server| server.tls.as_mut())
+        {
             *tls = pinned.clone();
         }
         Ok(self)
     }
 
     #[must_use]
-    pub fn resolving_with(self, resolver: impl Resolve + 'static) -> Self {
-        Self {
-            lookups: Lookups::new(resolver),
-            ..self
+    pub fn resolving_with(mut self, resolver: impl Resolve + 'static) -> Self {
+        let lookups = Lookups::new(resolver);
+        for server in &mut self.list {
+            server.lookups = lookups.clone();
         }
+        self
     }
 }
 
 impl fmt::Debug for Servers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let nts: Vec<bool> = self.tls.iter().map(Option::is_some).collect();
+        let names: Vec<&String> = self.list.iter().map(|server| &server.name).collect();
+        let nts: Vec<bool> = self
+            .list
+            .iter()
+            .map(|server| server.tls.is_some())
+            .collect();
         f.debug_struct("Servers")
-            .field("names", &self.names)
+            .field("names", &names)
             .field("nts", &nts)
             .finish_non_exhaustive()
     }
@@ -387,11 +409,30 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_list_keeps_each_lists_resolver() -> TestResult {
+        let elsewhere: SocketAddr = "10.0.0.1:123".parse()?;
+        let injected =
+            Servers::new(["b.test:123"]).resolving_with(move |_: &str| Ok(vec![elsewhere]));
+        let servers = Servers::new(["a.test:123"]).and(injected);
+        let local: SocketAddr = "127.0.0.1:123".parse()?;
+        for (server, resolved) in servers.list.iter().zip([local, elsewhere]) {
+            assert_eq!(
+                server.lookups.resolver.resolve("127.0.0.1:123")?,
+                [resolved]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_resolver_can_be_injected() -> TestResult {
         let elsewhere: SocketAddr = "10.0.0.1:123".parse()?;
         let servers =
             Servers::new(["a.test:123"]).resolving_with(move |_: &str| Ok(vec![elsewhere]));
-        assert_eq!(servers.lookups.resolver.resolve("a.test:123")?, [elsewhere]);
+        let [server] = servers.list.as_slice() else {
+            return Err("one server".into());
+        };
+        assert_eq!(server.lookups.resolver.resolve("a.test:123")?, [elsewhere]);
         assert_eq!(
             format!("{servers:?}"),
             r#"Servers { names: ["a.test:123"], nts: [false], .. }"#
@@ -409,7 +450,12 @@ mod tests {
         let servers = Servers::new(["a:123"])
             .and(private)
             .and(Servers::nts(["q.test"])?);
-        let [plain, Some(pinned), Some(public)] = servers.tls.as_slice() else {
+        let tls: Vec<_> = servers
+            .list
+            .iter()
+            .map(|server| server.tls.as_ref())
+            .collect();
+        let [plain, Some(pinned), Some(public)] = tls.as_slice() else {
             return Err("a plain server, then two NTS servers".into());
         };
         assert!(plain.is_none());
@@ -417,7 +463,12 @@ mod tests {
         let pinned = Servers::new(["a:123"])
             .and(Servers::nts(["q.test"])?)
             .trusting_only(&certificate)?;
-        let [plain, Some(nts)] = pinned.tls.as_slice() else {
+        let tls: Vec<_> = pinned
+            .list
+            .iter()
+            .map(|server| server.tls.as_ref())
+            .collect();
+        let [plain, Some(nts)] = tls.as_slice() else {
             return Err("a plain server, then an NTS server".into());
         };
         assert!(plain.is_none());
@@ -428,10 +479,24 @@ mod tests {
     #[test]
     fn nts_servers_join_plain_ones_and_bring_their_tls() -> TestResult {
         let servers = Servers::new(["a:123"]).and(Servers::nts(["b", "c"])?);
-        assert_eq!(servers.names, ["a:123", "b", "c"]);
-        let nts: Vec<bool> = servers.tls.iter().map(Option::is_some).collect();
+        let names: Vec<&str> = servers
+            .list
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(names, ["a:123", "b", "c"]);
+        let nts: Vec<bool> = servers
+            .list
+            .iter()
+            .map(|server| server.tls.is_some())
+            .collect();
         assert_eq!(nts, [false, true, true]);
-        assert!(Servers::new(["a:123"]).tls.iter().all(Option::is_none));
+        assert!(
+            Servers::new(["a:123"])
+                .list
+                .iter()
+                .all(|server| server.tls.is_none())
+        );
         assert!(
             Servers::nts(["b"])?
                 .trusting_only(b"not a certificate")

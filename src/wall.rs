@@ -24,6 +24,7 @@ pub(crate) const MAX_BOUND: u64 = 1_000_000_000;
 const MAX_STEP: u64 = 10_000_000;
 
 const WINDOW: usize = 8;
+pub(crate) const SECOND: u64 = 1_000_000_000;
 
 pub(crate) fn wall_nanos() -> u64 {
     since_epoch(SystemTime::now())
@@ -225,6 +226,18 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    pub(crate) fn earliest(&self) -> Nanos {
+        Nanos(self.middle().saturating_sub(self.sample.bound))
+    }
+
+    pub(crate) fn latest(&self) -> Nanos {
+        Nanos(self.middle().saturating_add(self.sample.bound))
+    }
+
+    fn middle(&self) -> u64 {
+        self.at.wall.saturating_add_signed(self.sample.offset)
+    }
+
     fn range(&self, now: Moment, drifting: Drift) -> Result<(i128, i128), ClockFault> {
         let elapsed = Duration::from_nanos(now.monotonic.saturating_sub(self.at.monotonic));
         let elapsed_nanos = nanos(elapsed);
@@ -322,23 +335,25 @@ impl<T: TimeSource> Sampled<T> {
 
     pub(crate) fn take(&self, fresh: Taken, leap: Option<Nanos>) -> Result<(), ClockFault> {
         let mut window = self.window.lock();
-        let true_time = Nanos(fresh.at.wall.saturating_add_signed(fresh.sample.offset));
-        let leap = leap.or(window.leap.filter(|&leap| true_time < leap));
+        let maybe_past_leap = window.leap.is_some_and(|leap| fresh.latest() >= leap);
+        let certainly_past_leap = window.leap.is_some_and(|leap| fresh.earliest() >= leap);
+        let leap = leap.or(window.leap.filter(|_| !certainly_past_leap));
         let drift = window.drift;
-        let ranges: Vec<_> = window
+        let leap_slack = if maybe_past_leap {
+            i128::from(SECOND)
+        } else {
+            0
+        };
+        let (mut samples, earlier): (VecDeque<Taken>, Vec<_>) = window
             .samples()
-            .map(|taken| taken.range(fresh.at, drift))
-            .collect();
-        let mut samples: VecDeque<_> = window
-            .samples()
-            .zip(&ranges)
-            .filter(|(_, range)| range.is_ok())
-            .map(|(taken, _)| *taken)
-            .collect();
-        let earlier = ranges.into_iter().filter_map(Result::ok);
+            .filter_map(|taken| {
+                let (low, high) = taken.range(fresh.at, drift).ok()?;
+                Some((*taken, (low - leap_slack, high + leap_slack)))
+            })
+            .unzip();
         let ours = fresh.range(fresh.at, drift)?;
-        let agrees = samples.is_empty() || meet(earlier.chain([ours])).is_some();
-        if !agrees {
+        let agrees = samples.is_empty() || meet(earlier.into_iter().chain([ours])).is_some();
+        if !agrees || maybe_past_leap {
             samples.clear();
         }
         if samples.len() == WINDOW {
@@ -806,7 +821,55 @@ mod tests {
         assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
         time.advance(Duration::from_millis(1));
         sampled.take(taken(time.moment()), None)?;
+        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
+        time.advance(Duration::from_millis(1));
+        sampled.take(taken(time.moment()), None)?;
         assert!(sampled.now().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sample_past_a_leap_second_replaces_the_window_excusing_only_the_leap() -> TestResult {
+        let time = std::sync::Arc::new(crate::ManualTime::new(5_000 * MS));
+        let taken = |offset, at| Taken {
+            sample: sample(offset, MS),
+            at,
+        };
+        let sampled = Sampled::taking(
+            taken(0, time.moment()),
+            Some(Nanos(6_000 * MS)),
+            time.clone(),
+        );
+        time.advance(Duration::from_secs(3));
+        let slewing = -1_000 * MS as i64;
+        sampled.take(taken(slewing, time.moment()), None)?;
+        let now = sampled.now()?;
+        assert!(
+            now.earliest.0 <= 7_000 * MS && 7_000 * MS <= now.latest.0,
+            "{now:?}"
+        );
+        let sampled = Sampled::taking(
+            taken(0, time.moment()),
+            Some(Nanos(9_000 * MS)),
+            time.clone(),
+        );
+        time.advance(Duration::from_secs(2));
+        let straddling = Taken {
+            sample: sample(-999 * MS as i64, 2 * MS),
+            at: time.moment(),
+        };
+        sampled.take(straddling, None)?;
+        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
+        let sampled = Sampled::taking(
+            taken(0, time.moment()),
+            Some(Nanos(9_000 * MS)),
+            time.clone(),
+        );
+        time.advance(Duration::from_secs(3));
+        assert_eq!(
+            sampled.take(taken(-30_000 * MS as i64, time.moment()), None),
+            Err(ClockFault::Drifted)
+        );
         Ok(())
     }
 
