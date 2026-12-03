@@ -41,13 +41,13 @@ The design applies Saltzer and Schroeder's principles, and the requirements foll
 
 | Weakness | Countermeasure | Evidence |
 | --- | --- | --- |
-| Forged or altered time (CWE-345) | NTS authentication with AES-SIV; a reply must echo the request's identifier or origin time; the majority outvotes a lying server | NTS tests refuse an altered byte and a wrong tag: `src/nts.rs`, `tests/nts.rs`; agreement tests and properties: `src/ntp.rs` |
+| Forged or altered time (CWE-345) | NTS authentication with AES-SIV; a reply must echo the request's identifier or origin time; the majority outvotes a lying server | NTS tests refuse an altered byte and a wrong tag: `src/nts.rs`, `tests/nts.rs`; agreement tests and properties: `src/ntp/mod.rs`, `src/ntp/select.rs` |
 | Improper certificate validation (CWE-295) | rustls checks the key exchange server's certificate against Mozilla's roots or a private root; no option turns it off | `tests/nts.rs`: a local NTS server is trusted through its own root, and refused under another |
 | Unauthenticated denial of service, spoofed Kiss-o'-Death | Holds capped at 1024 s, raised polls halved back, held servers asked when fewer than three are askable | Kiss-o'-Death tests: `tests/clocks.rs` |
 | Uncontrolled resource consumption (CWE-400, CWE-770) | Key exchange responses capped at 64 KiB, at most eight cookies, a 1 s query deadline and 5 s key exchange deadline, at most three lookup threads a name in a server list | Unit tests in `src/nts.rs` and `src/servers.rs`; the fuzz targets assert the cookie cap |
 | Crashes on malformed input (CWE-20, CWE-248) | Panics and unchecked indexing denied by lint, tests included; a panicking query or lookup fails its server alone | Four fuzz targets with AddressSanitizer, debug assertions and overflow checks: `fuzz/`; a property test of the NTP reply parser |
 | Memory corruption (CWE-787, CWE-416) | Safe Rust, with `unsafe` denied except the two libc calls that read the kernel's clock, each documented | The crate's lints in `Cargo.toml`, enforced by clippy in CI |
-| Integer overflow in time arithmetic (CWE-190) | Saturating and checked arithmetic on `u64` nanoseconds and `i128` intermediates | Saturation tests and properties: `src/wall.rs`, `src/ntp.rs`; mutation testing |
+| Integer overflow in time arithmetic (CWE-190) | Saturating and checked arithmetic on `u64` nanoseconds and `i128` intermediates | Saturation tests and properties: `src/wall.rs`, `src/ntp/select.rs`, `src/ntp/packet.rs`; mutation testing |
 | Weak randomness (CWE-330) | Unique identifiers and nonces from the operating system's CSPRNG, through `getrandom` | `src/nts.rs` |
 | Vulnerable or untrusted dependencies (CWE-1104) | cargo audit of both lockfiles, cargo-deny, Dependabot, actions pinned by SHA | CI's `audit` and `deny` jobs |
 

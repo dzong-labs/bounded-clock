@@ -22,7 +22,12 @@ A clock reads the system clock and a monotonic clock through a `TimeSource`. `Os
 - `clock`: the port, `Reading`, `Nanos` and `ClockFault`.
 - `time`: `TimeSource`, `OsTime`, `ManualTime` and `Moment`, a system clock reading taken between two monotonic ones.
 - `wall`: the sampled window, its drift measure, and the `wait` every clock shares.
-- `ntp`: `NtpClock`, the NTP packet, an exchange's offset and bound, and the agreement between servers.
+- `ntp`: `NtpClock` and a sync across its servers.
+  - `ntp::packet`: the NTP packet, and an answer's offset and bound.
+  - `ntp::exchange`: asking a server's addresses in turn, plain or over NTS.
+  - `ntp::select`: the interval a majority of servers cover, and the falsetickers.
+  - `ntp::schedule`: polling and Kiss-o'-Death holds.
+  - `ntp::leap`: the month's end and the last-day rule for leap seconds.
 - `nts`: NTS key exchange over TLS 1.3, cookies, and the authenticated extension fields of a query and its reply.
 - `servers`: the server list, its trust roots, and name lookups.
 - `linux`: `LinuxClock` and the kernel's status.
