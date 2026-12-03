@@ -1,0 +1,32 @@
+name: Proofs
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Builds the Lean proofs, and fails if any proof rests on an axiom beyond
+  # Lean's standard three, which catches `sorry`. It runs on every change:
+  # the build takes under a minute, and a path filter could skip it.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1.7.1
+      with:
+        lake-package-directory: proofs
+        auto-config: false
+        build: true
+        build-args: --wfail
+        axiom-audit: true

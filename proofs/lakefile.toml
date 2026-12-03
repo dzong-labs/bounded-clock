@@ -1,0 +1,6 @@
+name = "bounded-clock-proofs"
+defaultTargets = ["BoundedClock"]
+
+[[lean_lib]]
+name = "BoundedClock"
+globs = ["BoundedClock", "BoundedClock.+"]
