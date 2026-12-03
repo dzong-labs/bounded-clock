@@ -235,6 +235,12 @@ impl Reply {
     }
 }
 
+struct Asked<'s> {
+    name: &'s str,
+    tls: Option<&'s Arc<ClientConfig>>,
+    peer: &'s mut Peer,
+}
+
 fn sync(
     servers: &Servers,
     peers: &mut [Peer],
@@ -242,37 +248,44 @@ fn sync(
 ) -> (Result<Taken, ClockError>, SyncReport) {
     let now = time.monotonic();
     let mut report = SyncReport::default();
-    let mut asked: Vec<usize> = (0..servers.names.len())
-        .filter(|&at| peers[at].schedule.askable(now))
-        .collect();
-    let needed = MIN_ANSWERS.saturating_sub(asked.len());
-    let mut held: Vec<usize> = (0..servers.names.len())
-        .filter(|at| !asked.contains(at) && !peers[*at].schedule.permanent)
-        .collect();
-    held.sort_by_key(|&at| (peers[at].schedule.held_until, at));
-    for at in held.into_iter().take(needed) {
-        report.overridden.push(servers.names[at].clone());
-        asked.push(at);
+    let mut asked = Vec::new();
+    let mut held = Vec::new();
+    let entries = servers.names.iter().zip(&servers.tls).zip(peers.iter_mut());
+    for ((name, tls), peer) in entries {
+        let entry = Asked {
+            name,
+            tls: tls.as_ref(),
+            peer,
+        };
+        let schedule = &entry.peer.schedule;
+        match (schedule.askable(now), schedule.permanent) {
+            (true, _) => asked.push(entry),
+            (false, false) => held.push((schedule.held_until, entry)),
+            (false, true) => {}
+        }
     }
-    for &at in &asked {
-        peers[at].schedule.asked(now);
+    let needed = MIN_ANSWERS.saturating_sub(asked.len());
+    held.sort_by_key(|&(until, _)| until);
+    for (_, entry) in held.into_iter().take(needed) {
+        report.overridden.push(entry.name.to_owned());
+        asked.push(entry);
     }
     let associations = asked
-        .iter()
-        .map(|&at| peers[at].association.take())
+        .iter_mut()
+        .map(|entry| {
+            entry.peer.schedule.asked(now);
+            entry.peer.association.take()
+        })
         .collect();
+    let answered = query_all(servers, &asked, associations, time);
     let mut replies = Vec::new();
-    for (&at, (reply, association)) in
-        asked
-            .iter()
-            .zip(query_all(servers, &asked, associations, time))
-    {
-        peers[at].association = association;
+    for (entry, (reply, association)) in asked.iter_mut().zip(answered) {
+        entry.peer.association = association;
         replies.push(reply);
     }
     let at = time.moment();
-    let sample = agree(servers, peers, &asked, replies, now, at, &mut report)
-        .map(|sample| Taken { sample, at });
+    let sample =
+        agree(&mut asked, replies, now, at, &mut report).map(|sample| Taken { sample, at });
     for (name, peer) in servers.names.iter().zip(peers.iter()) {
         if peer.schedule.denied {
             report.denied.push(name.clone());
@@ -283,7 +296,7 @@ fn sync(
 
 fn query_all(
     servers: &Servers,
-    asked: &[usize],
+    asked: &[Asked],
     associations: Vec<Option<Association>>,
     time: &impl TimeSource,
 ) -> Vec<(Reply, Option<Association>)> {
@@ -291,10 +304,9 @@ fn query_all(
         let queries: Vec<_> = asked
             .iter()
             .zip(associations)
-            .map(|(&at, association)| {
-                let name = &servers.names[at];
+            .map(|(&Asked { name, tls, .. }, association)| {
                 scope.spawn(move || {
-                    if let Some(tls) = &servers.tls[at] {
+                    if let Some(tls) = tls {
                         query_nts(name, tls, association, servers, time)
                     } else {
                         let result = query(name, &servers.lookups, time);
@@ -319,9 +331,7 @@ fn query_all(
 }
 
 fn agree(
-    servers: &Servers,
-    peers: &mut [Peer],
-    asked: &[usize],
+    asked: &mut [Asked],
     replies: Vec<Reply>,
     now: u64,
     stamped: Moment,
@@ -329,15 +339,16 @@ fn agree(
 ) -> Result<Sample, ClockError> {
     let mut answers = Vec::new();
     let mut error = ClockError::NoServers;
-    for (&at, reply) in asked.iter().zip(replies) {
-        let name = servers.names[at].clone();
+    for (entry, reply) in asked.iter_mut().zip(replies) {
+        let name = entry.name.to_owned();
+        let schedule = &mut entry.peer.schedule;
         match reply.result {
             Ok(answer) => {
-                peers[at].schedule.answered(reply.authenticated);
+                schedule.answered(reply.authenticated);
                 answers.push((name, answer.aged(stamped), answer.leap));
             }
             Err(ClockError::Kiss(code)) => {
-                peers[at].schedule.kissed(code, now, reply.authenticated);
+                schedule.kissed(code, now, reply.authenticated);
                 report.kissed.push((name, code));
                 error = ClockError::Kiss(code);
             }
@@ -377,8 +388,11 @@ fn range(sample: &Sample) -> (i128, i128) {
 
 fn majority(ranges: &[(i128, i128)]) -> Option<Vec<usize>> {
     let covering = |point: i128| {
-        (0..ranges.len())
-            .filter(|&at| ranges[at].0 <= point && point <= ranges[at].1)
+        ranges
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(low, high))| low <= point && point <= high)
+            .map(|(at, _)| at)
             .collect::<Vec<_>>()
     };
     let (point, count) = ranges
@@ -495,7 +509,7 @@ fn ask<S: Datagrams, R>(
             let mut reply = [0; MAX_REPLY];
             match socket.recv_within(&mut reply, wait) {
                 Ok(length) => {
-                    if let Some(result) = accept(&reply[..length]) {
+                    if let Some(result) = reply.get(..length).and_then(&mut accept) {
                         return result;
                     }
                 }
@@ -631,7 +645,7 @@ impl<'a> Header<'a> {
 
     fn replying(reply: &'a [u8], sent: u64) -> Option<Self> {
         let header = Self(reply.try_into().ok()?);
-        (header.mode() == Self::SERVER_MODE && header.stamp(Self::ORIGIN) == to_ntp(sent))
+        (header.mode() == Self::SERVER_MODE && header.stamp::<{ Header::ORIGIN }>() == to_ntp(sent))
             .then_some(header)
     }
 
@@ -656,31 +670,39 @@ impl<'a> Header<'a> {
     }
 
     fn root_delay(&self) -> u32 {
-        self.word(Self::ROOT_DELAY)
+        self.word::<{ Header::ROOT_DELAY }>()
     }
 
     fn root_dispersion(&self) -> u32 {
-        self.word(Self::ROOT_DISPERSION)
+        self.word::<{ Header::ROOT_DISPERSION }>()
     }
 
     fn reference_id(&self) -> [u8; 4] {
-        self.word(Self::REFERENCE_ID).to_be_bytes()
+        self.word::<{ Header::REFERENCE_ID }>().to_be_bytes()
     }
 
     fn receive(&self) -> u64 {
-        self.stamp(Self::RECEIVE)
+        self.stamp::<{ Header::RECEIVE }>()
     }
 
     fn transmit(&self) -> u64 {
-        self.stamp(Self::TRANSMIT)
+        self.stamp::<{ Header::TRANSMIT }>()
     }
 
-    fn word(&self, at: usize) -> u32 {
-        u32::from_be_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
+    fn word<const AT: usize>(&self) -> u32 {
+        const { assert!(AT + 4 <= PACKET) };
+        self.0
+            .get(AT..)
+            .and_then(<[u8]>::first_chunk)
+            .map_or(0, |word| u32::from_be_bytes(*word))
     }
 
-    fn stamp(&self, at: usize) -> u64 {
-        (u64::from(self.word(at)) << 32) + u64::from(self.word(at + 4))
+    fn stamp<const AT: usize>(&self) -> u64 {
+        const { assert!(AT + 8 <= PACKET) };
+        self.0
+            .get(AT..)
+            .and_then(<[u8]>::first_chunk)
+            .map_or(0, |stamp| u64::from_be_bytes(*stamp))
     }
 }
 
@@ -738,9 +760,10 @@ pub fn fuzz_answer(data: &[u8]) {
     sent_at.wall = u64::from_le_bytes(*sent);
     let received = u64::from_le_bytes(*received);
     let mut reply = reply.to_vec();
-    let origin = Header::ORIGIN..Header::ORIGIN + 8;
-    if sent_at.wall % 2 == 1 && reply.len() >= origin.end {
-        reply[origin].copy_from_slice(&to_ntp(sent_at.wall).to_be_bytes());
+    if sent_at.wall % 2 == 1
+        && let Some(origin) = reply.get_mut(Header::ORIGIN..Header::ORIGIN + 8)
+    {
+        origin.copy_from_slice(&to_ntp(sent_at.wall).to_be_bytes());
     }
     let _ = answer(&reply, sent_at, received);
 }
@@ -784,6 +807,8 @@ mod tests {
 
     use super::*;
 
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
     const NOW: u64 = 1_791_417_600_000_000_000;
 
     const LATER: u64 = 4_102_444_800_000_000_000;
@@ -807,7 +832,7 @@ mod tests {
             reversed.reverse();
             let kept = |ranges: &[(i128, i128)], indices: Option<Vec<usize>>| {
                 indices.map(|indices| {
-                    let mut kept: Vec<_> = indices.into_iter().map(|at| ranges[at]).collect();
+                    let mut kept: Vec<_> = indices.into_iter().filter_map(|at| ranges.get(at).copied()).collect();
                     kept.sort_unstable();
                     kept
                 })
@@ -818,14 +843,14 @@ mod tests {
                 .iter()
                 .map(|&(low, _)| ranges.iter().filter(|r| r.0 <= low && low <= r.1).count())
                 .max()
-                .unwrap();
+                .unwrap_or_default();
             match forward {
                 Some(kept) => {
                     prop_assert_eq!(kept.len(), most);
                     prop_assert!(most * 2 > ranges.len());
-                    let low = kept.iter().map(|r| r.0).max().unwrap();
-                    let high = kept.iter().map(|r| r.1).min().unwrap();
-                    prop_assert!(low <= high);
+                    let low = kept.iter().map(|r| r.0).max();
+                    let high = kept.iter().map(|r| r.1).min();
+                    prop_assert!(low.is_some() && low <= high);
                 }
                 None => prop_assert!(most * 2 <= ranges.len()),
             }
@@ -849,8 +874,11 @@ mod tests {
 
         #[test]
         fn the_intersection_is_inside_every_range(samples in samples()) {
-            let low = samples.iter().map(|s| range(s).0).max().unwrap();
-            let high = samples.iter().map(|s| range(s).1).min().unwrap();
+            let lows = samples.iter().map(|s| range(s).0);
+            let highs = samples.iter().map(|s| range(s).1);
+            let (Some(low), Some(high)) = (lows.max(), highs.min()) else {
+                return Err(TestCaseError::fail("no samples"));
+            };
             match intersect(&samples) {
                 Ok(met) => {
                     prop_assert!(low <= high);
@@ -881,8 +909,8 @@ mod tests {
             origin_matches: bool,
         ) {
             let mut bytes = bytes;
-            if origin_matches && bytes.len() >= 32 {
-                bytes[24..32].copy_from_slice(&to_ntp(sent).to_be_bytes());
+            if origin_matches && let Some(origin) = bytes.get_mut(24..32) {
+                origin.copy_from_slice(&to_ntp(sent).to_be_bytes());
             }
             let _ = measured(&bytes, sent, received);
         }
@@ -942,23 +970,26 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_gives_the_offset_and_the_root_distance() {
+    fn a_reply_gives_the_offset_and_the_root_distance() -> TestResult {
         let ms = 1_000_000;
         let server = 5_000 * ms;
         let packet = reply(NOW, NOW + server + 10 * ms, NOW + server + 12 * ms);
         let sample = measured(&packet, NOW, NOW + 42 * ms)
-            .unwrap()
-            .unwrap()
+            .ok_or("not a reply")??
             .sample;
         assert!((sample.offset - 4_990 * ms as i64).abs() <= 1);
         assert!(sample.bound.abs_diff(20 * ms + 250 * ms + 1_000 * ms) <= 1);
+        Ok(())
     }
 
     #[test]
-    fn a_reply_whose_clock_ran_backwards_has_no_negative_round_trip() {
+    fn a_reply_whose_clock_ran_backwards_has_no_negative_round_trip() -> TestResult {
         let packet = reply(NOW, NOW + 50, NOW + 100);
-        let sample = measured(&packet, NOW, NOW + 10).unwrap().unwrap().sample;
+        let sample = measured(&packet, NOW, NOW + 10)
+            .ok_or("not a reply")??
+            .sample;
         assert_eq!(sample.bound, 250_000_000 + 1_000_000_000);
+        Ok(())
     }
 
     #[test]
@@ -977,15 +1008,16 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_carries_the_leap_second_it_announces() {
-        let leap = |indicator: u8| {
+    fn a_reply_carries_the_leap_second_it_announces() -> TestResult {
+        let leap = |indicator: u8| -> TestResult<Option<Leap>> {
             let mut packet = reply(NOW, NOW, NOW);
             packet[0] = indicator << 6 | 0x24;
-            measured(&packet, NOW, NOW).unwrap().unwrap().leap
+            Ok(measured(&packet, NOW, NOW).ok_or("not a reply")??.leap)
         };
-        assert_eq!(leap(0), None);
-        assert_eq!(leap(1), Some(Leap::Insert));
-        assert_eq!(leap(2), Some(Leap::Delete));
+        assert_eq!(leap(0)?, None);
+        assert_eq!(leap(1)?, Some(Leap::Insert));
+        assert_eq!(leap(2)?, Some(Leap::Delete));
+        Ok(())
     }
 
     #[test]
@@ -1096,8 +1128,11 @@ mod tests {
             match self.port {
                 ANSWERS => {
                     self.simulation.pass(Duration::from_millis(100));
-                    reply[0] = self.replies.get();
-                    self.replies.set(reply[0] + 1);
+                    let Some(byte) = reply.first_mut() else {
+                        return Ok(0);
+                    };
+                    *byte = self.replies.get();
+                    self.replies.set(*byte + 1);
                     Ok(1)
                 }
                 REFUSES => Err(io::ErrorKind::ConnectionRefused.into()),
@@ -1110,7 +1145,7 @@ mod tests {
     }
 
     fn first(reply: &[u8]) -> Option<Result<u8, ClockError>> {
-        Some(Ok(reply[0]))
+        reply.first().map(|&byte| Ok(byte))
     }
 
     fn timed_out(asked: Result<u8, ClockError>) -> bool {
@@ -1122,10 +1157,11 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_address_gives_the_next_its_share_of_the_time() {
+    fn a_silent_address_gives_the_next_its_share_of_the_time() -> TestResult {
         let simulation = Simulation::new();
-        assert_eq!(simulation.ask(&[SILENT, ANSWERS], first).unwrap(), 0);
+        assert_eq!(simulation.ask(&[SILENT, ANSWERS], first)?, 0);
         assert_eq!(simulation.waits(), [(SILENT, ms(500)), (ANSWERS, ms(500))]);
+        Ok(())
     }
 
     #[test]
@@ -1141,36 +1177,44 @@ mod tests {
     }
 
     #[test]
-    fn an_address_that_refuses_gives_way_at_once() {
+    fn an_address_that_refuses_gives_way_at_once() -> TestResult {
         let simulation = Simulation::new();
-        assert_eq!(simulation.ask(&[REFUSES, ANSWERS], first).unwrap(), 0);
+        assert_eq!(simulation.ask(&[REFUSES, ANSWERS], first)?, 0);
         assert_eq!(
             simulation.waits(),
             [(REFUSES, ms(500)), (ANSWERS, ms(1_000))]
         );
+        Ok(())
     }
 
     #[test]
-    fn an_address_that_cant_be_reached_or_sent_to_gives_way() {
+    fn an_address_that_cant_be_reached_or_sent_to_gives_way() -> TestResult {
         let simulation = Simulation::new();
         let ports = [UNREACHABLE, UNSENDABLE, ANSWERS];
-        assert_eq!(simulation.ask(&ports, first).unwrap(), 0);
+        assert_eq!(simulation.ask(&ports, first)?, 0);
         assert_eq!(simulation.waits(), [(ANSWERS, ms(1_000))]);
         let failed = Simulation::new().ask(&[UNSENDABLE], first);
         assert!(
             matches!(failed, Err(ClockError::Io(failed)) if failed.kind() == io::ErrorKind::BrokenPipe)
         );
+        Ok(())
     }
 
     #[test]
-    fn a_reply_passed_over_leaves_the_time_left_for_the_next() {
+    fn a_reply_passed_over_leaves_the_time_left_for_the_next() -> TestResult {
         let simulation = Simulation::new();
-        let after_the_first = |reply: &[u8]| (reply[0] > 0).then_some(Ok(reply[0]));
-        assert_eq!(simulation.ask(&[ANSWERS], after_the_first).unwrap(), 1);
+        let after_the_first = |reply: &[u8]| {
+            reply
+                .first()
+                .filter(|&&byte| byte > 0)
+                .map(|&byte| Ok(byte))
+        };
+        assert_eq!(simulation.ask(&[ANSWERS], after_the_first)?, 1);
         assert_eq!(
             simulation.waits(),
             [(ANSWERS, ms(1_000)), (ANSWERS, ms(900))]
         );
+        Ok(())
     }
 
     #[test]
@@ -1266,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn servers_vote_on_their_answers_moved_to_one_moment() {
+    fn servers_vote_on_their_answers_moved_to_one_moment() -> TestResult {
         let ms = 1_000_000;
         let wall = 50_000_000_000;
         let reply = |offset: i64, sent: Moment| Reply {
@@ -1285,21 +1329,22 @@ mod tests {
             reply(0, moment(wall, 0, 0)),
             reply(-50 * ms as i64, moment(wall + 50 * ms, 0, 0)),
         ];
-        let servers = Servers::new(["a", "b", "c"]);
         let mut peers: Vec<Peer> = (0..3).map(|_| Peer::default()).collect();
+        let mut asked: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .zip(&mut peers)
+            .map(|(name, peer)| Asked {
+                name,
+                tls: None,
+                peer,
+            })
+            .collect();
         let mut report = SyncReport::default();
         let stamped = moment(wall + 50 * ms, 0, 0);
-        let sample = agree(
-            &servers,
-            &mut peers,
-            &[0, 1, 2],
-            replies,
-            0,
-            stamped,
-            &mut report,
-        );
+        let sample = agree(&mut asked, replies, 0, stamped, &mut report);
         assert!(report.falsetickers.is_empty(), "{report:?}");
-        assert_eq!(sample.unwrap().offset, -50 * ms as i64);
+        assert_eq!(sample?.offset, -50 * ms as i64);
+        Ok(())
     }
 
     #[test]
@@ -1444,23 +1489,28 @@ mod tests {
         assert!(!nak(&with([5; 32]), NOW, &[4; 32]));
         assert!(!nak(&header, NOW, &[4; 32]));
         assert!(!nak(&with([4; 32]), NOW + 1_000, &[4; 32]));
-        assert!(!nak(&with([4; 32])[..47], NOW, &[4; 32]));
+        assert!(!nak(&header[..47], NOW, &[4; 32]));
         let mut malformed = header.to_vec();
         malformed.extend([0, 1, 0, 3]);
         assert!(!nak(&malformed, NOW, &[4; 32]));
         for (at, byte) in [(0, 0xe3), (1, 2), (12, b'X')] {
             let mut other = with([4; 32]);
-            other[at] = byte;
+            if let Some(changed) = other.get_mut(at) {
+                *changed = byte;
+            }
             assert!(!nak(&other, NOW, &[4; 32]), "{at}");
         }
     }
 
     #[test]
-    fn a_bad_reply_is_refused() {
+    fn a_bad_reply_is_refused() -> TestResult {
         let good = reply(NOW, NOW, NOW);
-        let refused = |packet: &[u8], why: &str| match measured(packet, NOW, NOW) {
-            Some(Err(ClockError::Reply(reason))) => assert_eq!(reason, why),
-            other => panic!("{other:?}"),
+        let refused = |packet: &[u8], why: &str| {
+            let measured = measured(packet, NOW, NOW);
+            assert!(
+                matches!(measured, Some(Err(ClockError::Reply(reason))) if reason == why),
+                "{measured:?}"
+            );
         };
         let mut alarm = good;
         alarm[0] = 0xe4;
@@ -1470,11 +1520,13 @@ mod tests {
         refused(&unsynced, "the server isn't synchronized");
         let mut stratum_15 = good;
         stratum_15[1] = 15;
-        assert!(measured(&stratum_15, NOW, NOW).unwrap().is_ok());
-        match measured(&reply(NOW, 0, 0), NOW, u64::MAX) {
-            Some(Err(ClockError::Reply(reason))) => assert_eq!(reason, "offset out of range"),
-            other => panic!("{other:?}"),
-        }
+        assert!(measured(&stratum_15, NOW, NOW).is_some_and(|answer| answer.is_ok()));
+        let far = measured(&reply(NOW, 0, 0), NOW, u64::MAX);
+        assert!(
+            matches!(far, Some(Err(ClockError::Reply("offset out of range")))),
+            "{far:?}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1504,17 +1556,14 @@ mod tests {
     }
 
     #[test]
-    fn samples_meet_in_their_intersection() {
+    fn samples_meet_in_their_intersection() -> TestResult {
         let sample = |offset, bound| Sample { offset, bound };
         assert_eq!(
-            intersect(&[sample(100, 50), sample(130, 40)]).unwrap(),
+            intersect(&[sample(100, 50), sample(130, 40)])?,
             sample(120, 30)
         );
-        assert_eq!(intersect(&[sample(-7, 2)]).unwrap(), sample(-7, 2));
-        assert_eq!(
-            intersect(&[sample(0, 5), sample(10, 5)]).unwrap(),
-            sample(5, 0)
-        );
+        assert_eq!(intersect(&[sample(-7, 2)])?, sample(-7, 2));
+        assert_eq!(intersect(&[sample(0, 5), sample(10, 5)])?, sample(5, 0));
         assert_eq!(
             intersect(&[sample(0, 1), sample(3, 1), sample(1, 1)]).ok(),
             None
@@ -1524,14 +1573,13 @@ mod tests {
             intersect(&[sample(0, 4), sample(9, 4)]),
             Err(ClockError::Disagree)
         ));
+        Ok(())
     }
 
     #[test]
-    fn an_odd_width_rounds_the_bound_up() {
+    fn an_odd_width_rounds_the_bound_up() -> TestResult {
         let sample = |offset, bound| Sample { offset, bound };
-        assert_eq!(
-            intersect(&[sample(-1, 2), sample(-2, 2)]).unwrap(),
-            sample(-2, 2)
-        );
+        assert_eq!(intersect(&[sample(-1, 2), sample(-2, 2)])?, sample(-2, 2));
+        Ok(())
     }
 }

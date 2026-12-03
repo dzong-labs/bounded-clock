@@ -251,11 +251,14 @@ mod tests {
 
     use super::*;
 
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
     #[test]
-    fn a_name_resolves_to_its_addresses() {
-        let addresses = Dns.resolve("127.0.0.1:123").unwrap();
-        assert_eq!(addresses, ["127.0.0.1:123".parse().unwrap()]);
+    fn a_name_resolves_to_its_addresses() -> TestResult {
+        let addresses = Dns.resolve("127.0.0.1:123")?;
+        assert_eq!(addresses, ["127.0.0.1:123".parse()?]);
         assert!(Dns.resolve("no port").is_err());
+        Ok(())
     }
 
     fn timed_out(resolved: Result<Vec<SocketAddr>, ClockError>) -> bool {
@@ -292,81 +295,85 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_resolver_is_given_up_at_the_deadline() {
-        let (slow, _, release) = hanging("10.0.0.4:123".parse().unwrap());
+    fn a_slow_resolver_is_given_up_at_the_deadline() -> TestResult {
+        let (slow, _, release) = hanging("10.0.0.4:123".parse()?);
         assert!(timed_out(slow.resolve_by("slow.test:123", Instant::now())));
         drop(release);
         assert!(settled(&slow));
         let fine = Lookups::new(Dns);
         let later = Instant::now() + Duration::from_secs(5);
-        assert_eq!(fine.resolve_by("127.0.0.1:9", later).unwrap().len(), 1);
+        assert_eq!(fine.resolve_by("127.0.0.1:9", later)?.len(), 1);
         assert!(matches!(
             fine.resolve_by("no port", later),
             Err(ClockError::Io(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn a_name_has_one_lookup_at_a_time() {
-        let address: SocketAddr = "10.0.0.1:123".parse().unwrap();
+    fn a_name_has_one_lookup_at_a_time() -> TestResult {
+        let address: SocketAddr = "10.0.0.1:123".parse()?;
         let (hung, calls, release) = hanging(address);
-        let first = hung.start("hung.test:123").unwrap();
+        let first = hung.start("hung.test:123")?;
         for _ in 0..3 {
-            assert!(Arc::ptr_eq(&first, &hung.start("hung.test:123").unwrap()));
+            assert!(Arc::ptr_eq(&first, &hung.start("hung.test:123")?));
         }
         assert_eq!(threads(&hung, "hung.test:123"), 1);
-        assert!(!Arc::ptr_eq(&first, &hung.start("other.test:123").unwrap()));
+        assert!(!Arc::ptr_eq(&first, &hung.start("other.test:123")?));
         assert_eq!(threads(&hung, "other.test:123"), 1);
         drop(release);
         let later = Instant::now() + Duration::from_secs(10);
-        assert_eq!(
-            Lookups::wait(&first, "hung.test:123", later).unwrap(),
-            [address]
-        );
+        assert_eq!(Lookups::wait(&first, "hung.test:123", later)?, [address]);
         assert!(settled(&hung));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
     }
 
     #[test]
-    fn a_stuck_lookup_makes_way_for_another_up_to_three() {
-        let address: SocketAddr = "10.0.0.3:123".parse().unwrap();
+    fn a_stuck_lookup_makes_way_for_another_up_to_three() -> TestResult {
+        let address: SocketAddr = "10.0.0.3:123".parse()?;
         let (mut hung, calls, release) = hanging(address);
         let time = Arc::new(Mutex::new(Instant::now()));
         let read = time.clone();
         hung.now = Arc::new(move || *read.lock());
         let pass = |by: Duration| *time.lock() += by;
         let name = "hung.test:123";
-        let first = hung.start(name).unwrap();
+        let first = hung.start(name)?;
         pass(STALE - Duration::from_nanos(1));
-        assert!(Arc::ptr_eq(&first, &hung.start(name).unwrap()));
+        assert!(Arc::ptr_eq(&first, &hung.start(name)?));
         assert_eq!(threads(&hung, name), 1);
         pass(Duration::from_nanos(1));
-        let second = hung.start(name).unwrap();
+        let second = hung.start(name)?;
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(threads(&hung, name), 2);
         pass(STALE);
-        let third = hung.start(name).unwrap();
+        let third = hung.start(name)?;
         assert!(!Arc::ptr_eq(&second, &third));
         assert_eq!(threads(&hung, name), 3);
         pass(STALE);
-        assert!(Arc::ptr_eq(&third, &hung.start(name).unwrap()));
+        assert!(Arc::ptr_eq(&third, &hung.start(name)?));
         assert_eq!(threads(&hung, name), 3);
         drop(release);
         let later = Instant::now() + Duration::from_secs(10);
-        assert_eq!(Lookups::wait(&third, name, later).unwrap(), [address]);
+        assert_eq!(Lookups::wait(&third, name, later)?, [address]);
         assert!(settled(&hung));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
     }
 
     #[test]
-    fn a_finished_lookup_makes_way_for_a_fresh_one() {
+    #[expect(
+        clippy::panic,
+        reason = "a resolver that panics must not poison later lookups"
+    )]
+    fn a_finished_lookup_makes_way_for_a_fresh_one() -> TestResult {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
         let lookups = Lookups::new(move |_: &str| {
             if counted.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("the first lookup");
             }
-            Ok(vec!["10.0.0.2:123".parse().unwrap()])
+            Ok(vec![SocketAddr::from(([10, 0, 0, 2], 123))])
         });
         let later = || Instant::now() + Duration::from_secs(5);
         let panicked = lookups.resolve_by("a.test:123", later());
@@ -374,63 +381,62 @@ mod tests {
             matches!(panicked, Err(ClockError::Io(failed)) if failed.to_string() == "the resolver stopped without an answer")
         );
         assert!(settled(&lookups));
-        assert_eq!(lookups.resolve_by("a.test:123", later()).unwrap().len(), 1);
+        assert_eq!(lookups.resolve_by("a.test:123", later())?.len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
     }
 
     #[test]
-    fn a_resolver_can_be_injected() {
-        let elsewhere: SocketAddr = "10.0.0.1:123".parse().unwrap();
+    fn a_resolver_can_be_injected() -> TestResult {
+        let elsewhere: SocketAddr = "10.0.0.1:123".parse()?;
         let servers =
             Servers::new(["a.test:123"]).resolving_with(move |_: &str| Ok(vec![elsewhere]));
-        assert_eq!(
-            servers.lookups.resolver.resolve("a.test:123").unwrap(),
-            [elsewhere]
-        );
+        assert_eq!(servers.lookups.resolver.resolve("a.test:123")?, [elsewhere]);
         assert_eq!(
             format!("{servers:?}"),
             r#"Servers { names: ["a.test:123"], nts: [false], .. }"#
         );
+        Ok(())
     }
 
     #[test]
-    fn each_list_keeps_its_own_trust_when_joined() {
-        let certificate = rcgen::generate_simple_self_signed(vec!["p.test".to_owned()])
-            .unwrap()
+    fn each_list_keeps_its_own_trust_when_joined() -> TestResult {
+        let certificate = rcgen::generate_simple_self_signed(vec!["p.test".to_owned()])?
             .cert
             .der()
             .to_vec();
-        let private = Servers::nts(["p.test"])
-            .unwrap()
-            .trusting_only(&certificate)
-            .unwrap();
+        let private = Servers::nts(["p.test"])?.trusting_only(&certificate)?;
         let servers = Servers::new(["a:123"])
             .and(private)
-            .and(Servers::nts(["q.test"]).unwrap());
-        let tls: Vec<_> = servers.tls.iter().map(Option::as_ref).collect();
-        assert!(tls[0].is_none());
-        let (pinned, public) = (tls[1].unwrap(), tls[2].unwrap());
+            .and(Servers::nts(["q.test"])?);
+        let [plain, Some(pinned), Some(public)] = servers.tls.as_slice() else {
+            return Err("a plain server, then two NTS servers".into());
+        };
+        assert!(plain.is_none());
         assert!(!Arc::ptr_eq(pinned, public));
         let pinned = Servers::new(["a:123"])
-            .and(Servers::nts(["q.test"]).unwrap())
-            .trusting_only(&certificate)
-            .unwrap();
-        assert!(pinned.tls[0].is_none());
-        assert!(!Arc::ptr_eq(pinned.tls[1].as_ref().unwrap(), public));
+            .and(Servers::nts(["q.test"])?)
+            .trusting_only(&certificate)?;
+        let [plain, Some(nts)] = pinned.tls.as_slice() else {
+            return Err("a plain server, then an NTS server".into());
+        };
+        assert!(plain.is_none());
+        assert!(!Arc::ptr_eq(nts, public));
+        Ok(())
     }
 
     #[test]
-    fn nts_servers_join_plain_ones_and_bring_their_tls() {
-        let servers = Servers::new(["a:123"]).and(Servers::nts(["b", "c"]).unwrap());
+    fn nts_servers_join_plain_ones_and_bring_their_tls() -> TestResult {
+        let servers = Servers::new(["a:123"]).and(Servers::nts(["b", "c"])?);
         assert_eq!(servers.names, ["a:123", "b", "c"]);
         let nts: Vec<bool> = servers.tls.iter().map(Option::is_some).collect();
         assert_eq!(nts, [false, true, true]);
         assert!(Servers::new(["a:123"]).tls.iter().all(Option::is_none));
         assert!(
-            Servers::nts(["b"])
-                .unwrap()
+            Servers::nts(["b"])?
                 .trusting_only(b"not a certificate")
                 .is_err()
         );
+        Ok(())
     }
 }
