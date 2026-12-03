@@ -124,6 +124,8 @@ The kernel's bound doesn't cover a step it wasn't told of, so each reading compa
 
 ## Deployment
 
+Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Each of these has `CLOCK_BOOTTIME`, added in 2.6.39. Other platforms are for development, where `SystemClock` is an `NtpClock`.
+
 On a host whose kernel doesn't report a synchronized clock, as on ECS on Fargate, `SystemClock` takes `NtpClock`.
 
 - The host reaches at least three servers from independent operators: outbound UDP 123 for queries and TCP 4460 for NTS key exchange.
@@ -148,7 +150,7 @@ A clock whose reading misses true time reverses the order of stamps without an e
 12. **Platform bounds.** Linux's bound is the kernel's `maxerror`, and an unsynchronized kernel faults.
 13. **Choosing the clock.** `SystemClock` takes the Linux kernel's clock when it reports a bound and NTP otherwise, and `refresh` takes a new sample for a clock that samples.
 14. **Test clocks.** `DevClock` counts one past its last reading, never waits, and starts after a given time. `ManualClock` holds a wait until it is set past `until`, and a fault ends it.
-15. **Platforms.** A workflow, run weekly and by hand, runs the clocks against real time services: `LinuxClock` under chrony, and NTS from the public servers on Linux and Windows.
+15. **Platforms.** A workflow, run weekly and by hand, runs the clocks against real time services: `LinuxClock` under chrony, and NTS from the public servers, both on Linux.
 16. **Fuzzing.** `cargo-fuzz` targets, and a property test in CI, assert the NTP reply parser and the NTS parsers never panic on arbitrary input.
 17. **Mutation testing.** `cargo mutants` leaves no surviving mutant in the clock arithmetic.
 
@@ -273,7 +275,7 @@ The cases each class covers, at minimum.
 #### Platforms
 
 1. Linux, with chrony synchronized, detects a `LinuxClock` whose reading contains the system time, and prints the kernel's `maxerror`. The fallback when chrony stops is covered by the unit tests on the kernel's status.
-2. Linux and Windows sync an `NtpClock` from the public NTS servers and read within its bound.
+2. Linux syncs an `NtpClock` from the public NTS servers and reads within its bound.
 
 #### Fuzzing
 

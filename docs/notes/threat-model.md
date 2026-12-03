@@ -8,7 +8,7 @@ created: 2026-12-02
 
 # Each input to the clock is trusted only as far as its source
 
-A reading promises that true time lies between `earliest` and `latest`. The clock takes input from six sources, and each is trusted only as far as the table says. The [assurance case](assurance-case.md) argues from this model that the clock's security requirements hold. A review asks of each change whether it lets a source control more than its row allows.
+A reading promises that actual time lies between `earliest` and `latest`. The clock takes input from six sources, and each is trusted only as far as the table says. The [assurance case](assurance-case.md) argues from this model that the clock's security requirements hold. A review asks of each change whether it lets a source control more than its row allows.
 
 | Source | Trust | What it may control |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ A reading promises that true time lies between `earliest` and `latest`. The cloc
 
 An attacker on the path can delay, drop or replay packets, and over plain NTP can forge replies.
 
-- A delayed reply has a longer round trip, and the bound counts half the round trip, so delay widens a reading rather than moves it off true time.
+- A delayed reply has a longer round trip, and the bound counts half the round trip, so delay widens a reading rather than moves it off actual time.
 - A reply must answer the request: over plain NTP its origin time must match the request's transmit time, and over NTS it must echo the request's unique identifier and verify under the association's key. A datagram that doesn't is skipped.
 - Over NTS, a forged or altered reply fails AES-SIV verification and is skipped. Over plain NTP, a forged reply is one server's answer, which the majority outvotes.
 - A Kiss-o'-Death over plain NTP isn't authenticated, so it holds a server for at most 1024 s, and the sync asks held servers anyway when fewer than three are askable. An `NTSN` kiss is honored only when it echoes the request's unique identifier.

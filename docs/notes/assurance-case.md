@@ -12,8 +12,8 @@ The clock's assurance case sets out what bounded-clock guarantees, the threats i
 
 ## Security requirements
 
-1. A reading contains true time, or the clock faults instead, as long as the host's clocks are sound and most of the answering servers tell the truth.
-2. An attacker on the network path can widen a reading or stop syncs, but over NTS can't move a reading off true time.
+1. A reading contains actual time, or the clock faults instead, as long as the host's clocks are sound and most of the answering servers tell the truth.
+2. An attacker on the network path can widen a reading or stop syncs, but over NTS can't move a reading off actual time.
 3. An NTS reply that doesn't verify under the association's key is never used, and an unauthenticated packet can't end an association or hold a server for more than 1024 s.
 4. A key exchange server is accepted only with a certificate for its name, from the roots the service chose.
 5. Malformed input from the network is refused, never a crash, and never takes unbounded memory, time or threads.
@@ -27,7 +27,7 @@ The [threat model](threat-model.md) names the six sources of input, how far each
 
 The design applies Saltzer and Schroeder's principles, and the requirements follow from them:
 
-- **Fail-safe defaults** (requirements 1, 5): a clock that can't bound true time faults rather than guess; a sync with fewer than three answers, or no majority, fails and keeps the window; a bound past 1 s faults `Unsynchronized`.
+- **Fail-safe defaults** (requirements 1, 5): a clock that can't bound actual time faults rather than guess; a sync with fewer than three answers, or no majority, fails and keeps the window; a bound past 1 s faults `Unsynchronized`.
 - **Complete mediation** (2, 3): every reply is checked against its request, every NTS reply verified, and every answer joins the agreement before it moves a reading.
 - **Separation of privilege** (1, 2): moving a reading needs a majority of servers, so one compromised server, operator or path isn't enough.
 - **Least privilege** (3): an unauthenticated Kiss-o'-Death can only slow a server's polling, within limits, and an `NTSN` kiss counts only when it echoes the request's identifier. CI workflow tokens are read-only by default.

@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_is_of_true_time_against_the_monotonic_clock() {
+    fn the_rate_is_of_actual_time_against_the_monotonic_clock() {
         let second = 1_000_000_000;
         let samples: VecDeque<_> = [
             taken(0, 0, 0, MS / 10),
@@ -978,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_wont_read_once_true_time_may_be_past_a_leap_second() -> TestResult {
+    fn a_window_wont_read_once_actual_time_may_be_past_a_leap_second() -> TestResult {
         let leaping = Leaping::before(leap(6_001 * MS + 1, INSERT)?);
         assert!(leaping.sampled.now().is_ok());
         let leaping = Leaping::before(leap(6_001 * MS, INSERT)?);
@@ -1224,7 +1224,7 @@ mod simulation {
         #![proptest_config(config())]
 
         #[test]
-        fn a_reading_contains_true_time(
+        fn a_reading_contains_actual_time(
             offset in -10_000 * MS..10_000 * MS,
             bound in 1_000u64..100_000_000,
             error in -1.0..1.0f64,
@@ -1383,7 +1383,7 @@ mod simulation {
         #![proptest_config(config())]
 
         #[test]
-        fn a_reading_contains_true_time_while_the_rate_wanders(
+        fn a_reading_contains_actual_time_while_the_rate_wanders(
             rate in -400_000i64..400_000,
             steps in vec((-1.0..1.0f64, -1.0..1.0f64, 0u32..6), 10..40),
         ) {

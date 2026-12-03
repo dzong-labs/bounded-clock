@@ -8,6 +8,7 @@ What bounded-clock has built and what comes next. The open items are the plan fo
 4. Container platforms: find out whether a container's kernel, as on ECS on Fargate, reports a synchronized clock, and whether a container can reach Amazon Time Sync at `169.254.169.123`.
 5. A ClockBound clock: a `SystemClock` variant that reads AWS ClockBound's shared memory behind an opt-in feature, for a bound of microseconds. It needs a host that runs the ClockBound daemon.
 6. A soak test: a long run that compares readings against a reference clock, such as ClockBound or a PTP hardware clock, and counts readings whose range misses it. It needs a host with a reference clock.
+7. AES-128-GCM-SIV for NTS: offer AEAD 30 as a second choice after the required AES-SIV-CMAC-256. It waits until a server we use prefers AEAD 30.
 
 ## Not planned
 

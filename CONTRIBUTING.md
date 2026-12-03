@@ -48,7 +48,7 @@ Tests come with the change, written first where you can. New behaviour gets test
 
 - No `unsafe` beyond the libc calls that read the kernel's clock. A new one needs a reason in the pull request, and a `SAFETY` comment that says why it holds.
 - A reading's time comes from the injected `TimeSource`, never `SystemTime` directly, so tests can step, pause and drift the clocks with `ManualTime`.
-- A clock faults rather than give a reading that may miss true time.
+- A clock faults rather than give a reading that may miss actual time.
 - Cryptography goes through the existing libraries: `rustls` for TLS, `aes-siv` for NTS's authentication, and `getrandom` for random bytes. Don't implement a primitive.
 - A new dependency needs a reason in the pull request. Prefer well-maintained crates with few dependencies of their own.
 - A change a user can see updates the [README](README.md) and the spec. Its pull request title becomes its line in the release notes on [GitHub Releases](https://github.com/dzong-labs/bounded-clock/releases), so write the title for a user. [CHANGELOG.md](CHANGELOG.md) holds the notes for 0.1.0 only.
