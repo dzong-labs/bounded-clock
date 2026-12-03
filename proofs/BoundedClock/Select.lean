@@ -59,8 +59,6 @@ def holdsAMajorityPoint (rs : List Range) (r : Range) : Bool :=
   ((rs.map (·.lo)).filter (fun x => decide (r.lo ≤ x ∧ x ≤ r.hi)) ++ [r.lo]).any
     fun p => decide (majority rs ≤ coverage rs p)
 
-/-! ## Tallies -/
-
 theorem tally_append (o : Bool) (a b : List Edge) :
     tally o (a ++ b) = tally o a + tally o b := by
   induction a with
@@ -100,8 +98,6 @@ theorem tally_filter_le {c : Edge → Bool} :
       omega
     · simp only [List.filter_cons, hc, ite_true, tally]
       omega
-
-/-! ## The sweep -/
 
 theorem reached_some {o : Bool} {maj : Nat} :
     ∀ {es : List Edge} {count : Int} {v : Int}, count < maj → reached o maj es count = some v →
@@ -143,8 +139,6 @@ theorem reached_none {o : Bool} {maj : Nat} :
         have := reached_none (by omega) h j (by simp at hj; omega)
         simp only [List.take_succ_cons, tally]
         omega
-
-/-! ## Cutting the sorted edges at a point -/
 
 def before (p : Int) (e : Edge) : Bool :=
   decide (e.pos < p) || (decide (e.pos = p) && !e.high)
@@ -196,8 +190,6 @@ theorem coverage_take {rs : List Range} {es : List Edge} (wf : ∀ r ∈ rs, r.W
     (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs)) (p : Int) :
     tally false (es.take (es.filter (before p)).length) = coverage rs p := by
   rw [← filter_take sorted, coverage_filter wf perm]
-
-/-! ## The low end -/
 
 theorem low_none {rs : List Range} {es : List Edge} (wf : ∀ r ∈ rs, r.WellFormed)
     (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs))
@@ -253,8 +245,6 @@ theorem low_some {rs : List Range} {es : List Edge} {v : Int} (wf : ∀ r ∈ rs
     have := hpre _ hlen
     rw [← List.take_append_of_le_length hlen, coverage_take wf sorted perm p] at this
     omega
-
-/-! ## The running count -/
 
 theorem tally_cut_range {c : Int → Bool} (down : ∀ a b, a ≤ b → c b = true → c a = true)
     {r : Range} (wf : r.WellFormed) :
@@ -325,8 +315,6 @@ theorem low_count_nonneg {rs : List Range} {es : List Edge} (wf : ∀ r ∈ rs, 
         have := hy e h
         unfold Edge.Le at this
         cases hyh : y.high <;> simp [hyh, hl] at this ⊢ <;> omega
-
-/-! ## The high end, as the low end of the mirrored ranges -/
 
 def Edge.mirror (e : Edge) : Edge := ⟨-e.pos, !e.high⟩
 
@@ -405,15 +393,12 @@ theorem high_spec {rs : List Range} {es : List Edge} (wf : ∀ r ∈ rs, r.WellF
     have := least (-p) (by rwa [coverage_mirror])
     omega
 
-/-- As `low_count_nonneg`, for the sweep down from the top. -/
 theorem high_count_nonneg {rs : List Range} {es : List Edge} (wf : ∀ r ∈ rs, r.WellFormed)
     (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs)) (j : Nat) :
     0 ≤ tally true (es.reverse.take j) := by
   obtain ⟨wf', sorted', perm'⟩ := mirrored wf sorted perm
   rw [tally_mirror, List.map_take]
   exact low_count_nonneg wf' sorted' perm' j
-
-/-! ## What `select` gives -/
 
 theorem select_some {rs : List Range} {es : List Edge} {lo hi : Int}
     (wf : ∀ r ∈ rs, r.WellFormed) (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs))
@@ -427,7 +412,8 @@ theorem select_some {rs : List Range} {es : List Edge} {lo hi : Int}
   obtain ⟨ch, hh⟩ := (high_spec wf sorted perm).2 k hk
   exact ⟨cl, ch, fun p hp => ⟨ll p hp, hh p hp⟩⟩
 
-/-- A2's detectable part. -/
+/-- A2's detectable part, in the code's majority form: A2 as written asks for a
+point covered by `n − f` ranges, not a majority (see `MajorityHonest`). -/
 theorem select_none {rs : List Range} {es : List Edge}
     (wf : ∀ r ∈ rs, r.WellFormed) (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs))
     (h : select rs es = none) (p : Int) : coverage rs p < majority rs := by
@@ -459,7 +445,8 @@ theorem countP_both {p q : Range → Bool} :
     cases hp : p x <;> cases hq : q x <;> simp <;> omega
 
 /-- Each end is covered by a majority, and two majorities of the same list
-share a member: what `Sample.OneRangeHolds` asks of `sample_between`. -/
+share a member. `vote` must still map the range back to the sample it came
+from, through `range(sample)`, to meet `sample_between`'s hypothesis. -/
 theorem ends_share_a_range {rs : List Range} {es : List Edge} {lo hi : Int}
     (wf : ∀ r ∈ rs, r.WellFormed) (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs))
     (h : select rs es = some (lo, hi)) :
@@ -476,21 +463,21 @@ honest ones, marked `true`, each with a range that `holds`, are a majority.
 That is narrower than A2 as `docs/assume-guarantee.md` writes it, which allows
 any `f < n`, and E12 and E14 expect one or two sources to work; the code needs
 `MIN_ANSWERS = 3` and a majority. -/
-def Honest (answers : List (Range × Bool)) (holds : Range → Prop) : Prop :=
+def MajorityHonest (answers : List (Range × Bool)) (holds : Range → Prop) : Prop :=
   majority (answers.map (·.1)) ≤ answers.countP (·.2) ∧ ∀ a ∈ answers, a.2 = true → holds a.1
 
 theorem honest_majority {answers : List (Range × Bool)} {holds : Range → Prop} {p : Int}
-    (h : Honest answers holds) (covers : ∀ r, holds r → r.Covers p = true) :
+    (h : MajorityHonest answers holds) (covers : ∀ r, holds r → r.Covers p = true) :
     majority (answers.map (·.1)) ≤ coverage (answers.map (·.1)) p := by
   refine Nat.le_trans h.1 ?_
   unfold coverage
   rw [List.countP_map]
   exact List.countP_mono_left fun a ha hh => covers a.1 (h.2 a ha hh)
 
-/-- G2 (roadmap 1.1). -/
+/-- G2. -/
 theorem select_contains {answers : List (Range × Bool)} {es : List Edge} {θ : Int}
     (wf : ∀ r ∈ answers.map (·.1), r.WellFormed) (sorted : es.Pairwise Edge.Le)
-    (perm : es.Perm (edges (answers.map (·.1)))) (h : Honest answers (·.Covers θ)) :
+    (perm : es.Perm (edges (answers.map (·.1)))) (h : MajorityHonest answers (·.Covers θ)) :
     ∃ lo hi, select (answers.map (·.1)) es = some (lo, hi) ∧ lo ≤ θ ∧ θ ≤ hi := by
   have hθ := honest_majority h fun _ hr => hr
   obtain ⟨lo, hi, hs, between⟩ := select_holds wf sorted perm hθ
@@ -514,12 +501,12 @@ theorem ediv_between {q x lo hi : Int} (hq : 0 < q) (hlo : q * lo ≤ x) (hhi : 
     rw [Int.mul_add] at this
     omega
 
-/-- G2 (roadmap 1.1) on `Ntp`'s scale, where `measure_contains` bounds the
+/-- G2 on `Ntp`'s scale, where `measure_contains` bounds the
 actual offset `Θ` in units of `1/q` ns. -/
 theorem select_contains_scaled {answers : List (Range × Bool)} {es : List Edge} {q Θ : Int}
     (hq : 0 < q) (wf : ∀ r ∈ answers.map (·.1), r.WellFormed) (sorted : es.Pairwise Edge.Le)
     (perm : es.Perm (edges (answers.map (·.1))))
-    (h : Honest answers fun r => q * r.lo ≤ Θ ∧ Θ ≤ q * r.hi) :
+    (h : MajorityHonest answers fun r => q * r.lo ≤ Θ ∧ Θ ≤ q * r.hi) :
     ∃ lo hi, select (answers.map (·.1)) es = some (lo, hi) ∧ q * lo ≤ Θ ∧ Θ ≤ q * hi := by
   have floor := honest_majority (p := Θ / q) h fun r ⟨hl, hh⟩ => by
     have := ediv_between hq hl hh
@@ -538,10 +525,6 @@ theorem select_contains_scaled {answers : List (Range × Bool)} {es : List Edge}
   rw [Int.mul_neg] at hc
   exact ⟨lo, hi, hs, by omega, by omega⟩
 
-/-! ## Falsetickers -/
-
-/-- A range holds a point a majority covers exactly when `holds_a_majority_point`
-says so: the code checks only the range's low end and the low ends inside it. -/
 theorem holds_iff {rs : List Range} {r : Range} (wf : r.WellFormed) :
     holdsAMajorityPoint rs r = true ↔
       ∃ p, r.lo ≤ p ∧ p ≤ r.hi ∧ majority rs ≤ coverage rs p := by
@@ -581,14 +564,30 @@ theorem holds_iff {rs : List Range} {r : Range} (wf : r.WellFormed) :
       · exact hall s.lo (by simp [lows, List.mem_filter]; exact ⟨⟨s, hs, rfl⟩, hs', hc.1⟩)
       · omega
 
-/-- G2 (roadmap 1.1). -/
+/-- G2. -/
 theorem honest_not_falseticker {answers : List (Range × Bool)} {θ : Int} {a : Range × Bool}
-    (h : Honest answers (·.Covers θ)) (ha : a ∈ answers) (hh : a.2 = true) :
+    (h : MajorityHonest answers (·.Covers θ)) (ha : a ∈ answers) (hh : a.2 = true) :
     holdsAMajorityPoint (answers.map (·.1)) a.1 = true := by
   have cov := h.2 a ha hh
   simp only [Range.Covers, Bool.and_eq_true, decide_eq_true_eq] at cov
   exact (holds_iff (by unfold Range.WellFormed; omega)).mpr
     ⟨θ, cov.1, cov.2, honest_majority h fun _ hr => hr⟩
+
+/-- G2 on `Ntp`'s scale. Every honest range covers the floor `Θ / q`, so
+that is the majority point each one holds. -/
+theorem honest_not_falseticker_scaled {answers : List (Range × Bool)} {q Θ : Int}
+    {a : Range × Bool} (hq : 0 < q)
+    (h : MajorityHonest answers fun r => q * r.lo ≤ Θ ∧ Θ ≤ q * r.hi)
+    (ha : a ∈ answers) (hh : a.2 = true) :
+    holdsAMajorityPoint (answers.map (·.1)) a.1 = true := by
+  have floor : ∀ r : Range, q * r.lo ≤ Θ ∧ Θ ≤ q * r.hi → r.lo ≤ Θ / q ∧ Θ / q ≤ r.hi :=
+    fun _ ⟨hl, hh⟩ => ediv_between hq hl hh
+  have cov := floor a.1 (h.2 a ha hh)
+  exact (holds_iff (by unfold Range.WellFormed; omega)).mpr
+    ⟨Θ / q, cov.1, cov.2, honest_majority h fun r hr => by
+      have := floor r hr
+      simp only [Range.Covers, Bool.and_eq_true, decide_eq_true_eq]
+      omega⟩
 
 /-- E15 shows why a low edge sorts first at a tie: ranges touching at 5 are
 covered there by two of three, but sweeping a high edge before the low one
