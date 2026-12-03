@@ -4,6 +4,10 @@ Each release lists what changed for people who build on bounded-clock. Security 
 
 ## Unreleased
 
+### Added
+
+- `Servers::answering_within`, behind `test-util`, sets each query's deadline, 1 s by default. The integration tests wait 4 s, so a loaded machine no longer fails them.
+
 ### Changed
 
 - `NtpClock` keeps the interval from the lowest to the highest point a majority of servers cover, rather than the overlap of the largest clique. A reading holds actual time whenever most servers are honest, even when a liar's range overlaps theirs, at the cost of a wider bound when servers only partly overlap. A server is a falseticker when its range holds no point a majority covers.

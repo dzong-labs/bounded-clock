@@ -11,10 +11,9 @@ use super::packet::{Answer, Header, PACKET, UNSENT, answer, authenticated};
 use crate::{
     ClockError, Moment, NtsError, TimeSource,
     nts::{self, Association},
-    servers::Lookups,
+    servers::Server,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_REPLY: usize = u16::MAX as usize;
 
 #[derive(Debug)]
@@ -155,10 +154,11 @@ impl<T: TimeSource> Exchange for Plain<'_, T> {
     }
 }
 
-pub(super) fn query(server: &str, lookups: &Lookups, time: &impl TimeSource) -> Reply {
-    let deadline = Instant::now() + TIMEOUT;
-    lookups
-        .resolve_by(server, deadline)
+pub(super) fn query(server: &Server, time: &impl TimeSource) -> Reply {
+    let deadline = Instant::now() + server.timeout;
+    server
+        .lookups
+        .resolve_by(&server.name, deadline)
         .and_then(|addresses| {
             let mut plain = Plain { time, sent: UNSENT };
             ask(&addresses, deadline, Instant::now, connected, &mut plain)
@@ -167,21 +167,20 @@ pub(super) fn query(server: &str, lookups: &Lookups, time: &impl TimeSource) -> 
 }
 
 pub(super) fn query_nts(
-    host: &str,
+    server: &Server,
     tls: &Arc<ClientConfig>,
     association: Option<Association>,
-    lookups: &Lookups,
     time: &impl TimeSource,
 ) -> (Reply, Option<Association>) {
     let association = match association.filter(|association| !association.cookies.is_empty()) {
         Some(association) => association,
-        None => match nts::exchange(host, lookups, tls) {
+        None => match nts::exchange(&server.name, &server.lookups, tls) {
             Ok(association) => association,
             Err(failed) => return (Reply::unauthenticated(Err(failed)), None),
         },
     };
     let mut association = association;
-    let reply = ask_nts(&mut association, lookups, time)
+    let reply = ask_nts(&mut association, server, time)
         .unwrap_or_else(|failed| Reply::unauthenticated(Err(failed)));
     (reply, Some(association))
 }
@@ -226,11 +225,11 @@ impl<T: TimeSource> Exchange for Authenticated<'_, T> {
 
 fn ask_nts(
     association: &mut Association,
-    lookups: &Lookups,
+    server: &Server,
     time: &impl TimeSource,
 ) -> Result<Reply, ClockError> {
-    let deadline = Instant::now() + TIMEOUT;
-    let addresses = lookups.resolve_by(&association.server, deadline)?;
+    let deadline = Instant::now() + server.timeout;
+    let addresses = server.lookups.resolve_by(&association.server, deadline)?;
     let mut authenticated = Authenticated {
         association,
         time,

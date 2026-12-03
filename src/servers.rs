@@ -179,11 +179,14 @@ impl Drop for Finish {
     }
 }
 
+const TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub(crate) struct Server {
     pub(crate) name: String,
     pub(crate) tls: Option<Arc<ClientConfig>>,
     pub(crate) lookups: Lookups,
+    pub(crate) timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -200,6 +203,7 @@ impl Servers {
                 name: name.to_string(),
                 tls: None,
                 lookups: lookups.clone(),
+                timeout: TIMEOUT,
             })
             .collect();
         Self { list }
@@ -241,6 +245,15 @@ impl Servers {
         let lookups = Lookups::new(resolver);
         for server in &mut self.list {
             server.lookups = lookups.clone();
+        }
+        self
+    }
+
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn answering_within(mut self, timeout: Duration) -> Self {
+        for server in &mut self.list {
+            server.timeout = timeout;
         }
         self
     }

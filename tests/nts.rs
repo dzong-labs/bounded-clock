@@ -427,6 +427,7 @@ fn servers_after(
         .collect();
     let hosts: Vec<_> = nts.iter().map(|server| server.host).collect();
     Ok(Servers::nts(hosts)?
+        .answering_within(Duration::from_secs(4))
         .trusting_only(certificate)?
         .resolving_with(move |name: &str| match addresses.get(name) {
             Some(address) => Ok(ke_first.into_iter().chain([*address]).collect()),

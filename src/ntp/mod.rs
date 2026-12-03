@@ -186,9 +186,9 @@ fn query_all(
             .map(|(&Asked { server, .. }, association)| {
                 scope.spawn(move || {
                     if let Some(tls) = &server.tls {
-                        query_nts(&server.name, tls, association, &server.lookups, time)
+                        query_nts(server, tls, association, time)
                     } else {
-                        (query(&server.name, &server.lookups, time), None)
+                        (query(server, time), None)
                     }
                 })
             })

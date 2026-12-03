@@ -2,7 +2,7 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/dzong-labs/bounded-clock/badge)](https://scorecard.dev/viewer/?uri=github.com/dzong-labs/bounded-clock)
 
-A clock whose readings bound actual time. `now()` returns a `Reading { earliest, latest }` in nanoseconds since the Unix epoch: actual time is certainly past `earliest` and not yet past `latest`. `wait(until)` resolves once the clock's `earliest` time is past `until`, so actual time is certainly past it.
+A clock whose readings bound actual time. `now()` returns a `Reading { earliest, latest }` in nanoseconds since the Unix epoch: actual time is at or past `earliest` and not past `latest`. `wait(until)` resolves once the clock's `earliest` time is past `until`, so actual time is certainly past it.
 
 ```rust
 let reading = clock.now()?;      // a ClockFault when the clock can't be trusted
