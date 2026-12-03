@@ -757,10 +757,13 @@ mod tests {
 
     #[test]
     fn a_request_spends_a_cookie_and_asks_for_the_rest() {
+        let request = |association: &mut Association| {
+            association.request([0; PACKET], [4; 32], random().unwrap())
+        };
         let mut association = association();
-        let packet = association.request([0; PACKET], [4; 32], [0; 16]).unwrap();
+        let packet = request(&mut association).unwrap();
         assert_eq!(association.cookies, [cookie(&[7; 8])]);
-        let fields = fields(&packet[48..]).unwrap();
+        let fields = fields(&packet[PACKET..]).unwrap();
         let kinds: Vec<_> = fields.iter().map(|&(_, kind, _)| kind).collect();
         let mut expected = vec![UNIQUE_ID, COOKIE];
         expected.extend([PLACEHOLDER; 6]);
@@ -770,11 +773,8 @@ mod tests {
         assert_eq!(fields[2].2, [0; 8]);
         let (at, _, body) = fields[8];
         assert_eq!(open(&cipher(1), body, &packet[..PACKET + at]), Some(vec![]));
-        association.request([0; PACKET], [4; 32], [0; 16]).unwrap();
-        assert_eq!(
-            association.request([0; PACKET], [4; 32], [0; 16]),
-            Err(NtsError::NoCookieLeft)
-        );
+        request(&mut association).unwrap();
+        assert_eq!(request(&mut association), Err(NtsError::NoCookieLeft));
     }
 
     fn reply(unique: [u8; 32], key: &Aes128SivAead, cookies: &[&[u8]]) -> Vec<u8> {
