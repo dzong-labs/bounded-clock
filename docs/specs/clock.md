@@ -1,20 +1,20 @@
 ---
 title: The clock
 type: specification
-summary: "A clock reading brackets true time between an earliest and a latest nanosecond; a wait resolves once the clock's earliest time has passed a given time."
+summary: "A clock reading brackets actual time between an earliest and a latest nanosecond; a wait resolves once the clock's earliest time has passed a given time."
 status: evolving
 ---
 
 # The clock
 
-A clock never knows true time, only a reading that brackets it. Times are `Nanos`, nanoseconds since the Unix epoch in a `u64`, which lasts until about the year 2554.
+A clock never knows actual time, only a reading that brackets it. Times are `Nanos`, nanoseconds since the Unix epoch in a `u64`, which lasts until about the year 2554.
 
 ## The port
 
 `Clock`, re-exported from the crate root, has two methods:
 
-- `now()` returns a `Reading { earliest, latest }`, or a `ClockFault` when the clock can't be trusted. True time is certainly past `earliest` and not yet past `latest`. `Reading::width()` is `latest − earliest`.
-- `wait(until)` resolves once the clock's `earliest` time is past `until`, so true time is certainly past it, or with the fault that stopped the wait.
+- `now()` returns a `Reading { earliest, latest }`, or a `ClockFault` when the clock can't be trusted. Actual time is certainly past `earliest` and not yet past `latest`. `Reading::width()` is `latest − earliest`.
+- `wait(until)` resolves once the clock's `earliest` time is past `until`, so actual time is certainly past it, or with the fault that stopped the wait.
 
 A caller that orders events across machines stamps each with a reading's `latest` and waits on the stamp before it reports the event done:
 
@@ -23,13 +23,13 @@ A caller that orders events across machines stamps each with a reading's `latest
 3. `wait(reading.latest)`.
 4. Report the event done.
 
-True time is not yet past the stamp when it is taken, and is past it once the wait resolves. An event that starts after another is reported done therefore takes a later stamp, from any clock whose reading contains true time. `wait` reads the clock itself rather than sleeping a reading's width, so work done between steps 1 and 3 counts toward the wait.
+Actual time is not yet past the stamp when it is taken, and is past it once the wait resolves. An event that starts after another is reported done therefore takes a later stamp, from any clock whose reading contains actual time. `wait` reads the clock itself rather than sleeping a reading's width, so work done between steps 1 and 3 counts toward the wait.
 
 Stamps need not be unique. Two events stamped with the same time overlapped.
 
 ## Faults
 
-A clock refuses a reading rather than give one that may miss true time. A caller that can't get a reading can't stamp until the clock recovers.
+A clock refuses a reading rather than give one that may miss actual time. A caller that can't get a reading can't stamp until the clock recovers.
 
 - `Jumped { by }`: the system clock moved more than 10 ms against the monotonic clock since the moment it was last compared at, as when a virtual machine is paused or moved, or a time service steps the clock. A sampling clock stays faulted until a fresh sample.
 - `Drifted`: a new sample doesn't overlap the window, so the clock drifted faster than its allowance. The window restarts from the new sample.
@@ -41,7 +41,7 @@ A clock reads two clocks from a `TimeSource`: the system clock, which a time ser
 
 `moment()` reads the system clock between two readings of the monotonic clock, and takes the monotonic time as their middle. The gap between the two is the moment's uncertainty. It tries up to three times for a gap of 1 ms or less, and keeps the narrowest. A thread descheduled between the reads widens the reading by that uncertainty instead of reporting a jump.
 
-After a sample, true time is read off the monotonic clock, so a step of the system clock doesn't move it. A step of up to 10 ms, plus the uncertainty of the two moments it was measured between, widens the bound by its size. A larger one is a jump. Off Linux, the monotonic clock isn't slewed with the system clock, so a divergence within twice the drift allowance since the sample is excused from the jump check, though it still widens the bound.
+After a sample, actual time is read off the monotonic clock, so a step of the system clock doesn't move it. A step of up to 10 ms, plus the uncertainty of the two moments it was measured between, widens the bound by its size. A larger one is a jump. Off Linux, the monotonic clock isn't slewed with the system clock, so a divergence within twice the drift allowance since the sample is excused from the jump check, though it still widens the bound.
 
 ## NTP
 
@@ -56,7 +56,7 @@ From them:
 
 - Offset = ((T2 − T1) + (T3 − T4)) / 2, how far the client's clock is behind the server's. It assumes the request and the reply took equal time.
 - Round trip = (T4 − T1) − (T3 − T2), the time spent on the network.
-- Bound = round trip / 2 + root delay / 2 + root dispersion, which is RFC 5905's root distance. The server read its clock at some point during the round trip, so the offset is off by at most half the round trip. The root delay and root dispersion are the server's own uncertainty about true time.
+- Bound = round trip / 2 + root delay / 2 + root dispersion, which is RFC 5905's root distance. The server read its clock at some point during the round trip, so the offset is off by at most half the round trip. The root delay and root dispersion are the server's own uncertainty about actual time.
 
 An exchange gives the range offset ± bound.
 
@@ -70,9 +70,9 @@ Servers that offer NTS include `time.cloudflare.com`, `nts.netnod.se`, `ptbtime1
 
 A sync asks every server at once. The clock keeps the range where the most servers agree, as Marzullo's algorithm does, and a server outside it is a falseticker. A sync needs answers from at least three servers, so they can outvote one wrong one; with fewer it fails with `TooFewAnswers`, and the window stays as it was. Of `n` answers, up to `(n − 1) / 2` falsetickers are tolerated; past that, the sync fails with `Disagree`.
 
-An answer is measured against the moment its request went out. T4 is that moment's system clock plus the monotonic time since, so a step of the system clock during the exchange doesn't skew the round trip. Each answer then moves to the moment the sync stores its sample: true time follows the monotonic clock, so a step of the system clock in between moves the offset, not true time, and the bound grows by drift over the monotonic time between. Neither moment's uncertainty enters: the offset was measured against the request moment's system clock, and the window reads true time as that system clock plus the offset plus monotonic time, so the system clock cancels.
+An answer is measured against the moment its request went out. T4 is that moment's system clock plus the monotonic time since, so a step of the system clock during the exchange doesn't skew the round trip. Each answer then moves to the moment the sync stores its sample: actual time follows the monotonic clock, so a step of the system clock in between moves the offset, not actual time, and the bound grows by drift over the monotonic time between. Neither moment's uncertainty enters: the offset was measured against the request moment's system clock, and the window reads actual time as that system clock plus the offset plus monotonic time, so the system clock cancels.
 
-A leap second any agreeing server announces is noted in the sync's report, which lists each kind announced. A false leap costs reads from the end of the month until the next sync, and longer while syncs fail; a missed one leaves readings a second off, so one honest server is enough. The leap indicator warns of a leap "in the last minute of the current month" (RFC 5905 §7.3), and "it is RECOMMENDED that NTP servers wait until the last day of the month before broadcasting leap seconds" (RFC 8633 §3.7). An announcement therefore counts only when the sample's `earliest` falls on that day, and never for a leap the sample is already past. The same section asks that clients poll at least every 24 hours so the notice isn't missed; the refresher syncs every 64 seconds, and a day of failed syncs is an alert in its own right. The window reads true time off the monotonic clock, which a leap second doesn't repeat or skip as Unix time does, so once a leap is noted, a reading whose `latest` reaches the month's last second faults `Unsynchronized`, whatever the leap's kind. Unix time repeats that second after an inserted leap, so a reading from its first pass could otherwise come out again after the leap, earlier than one already given. The leap is cleared by a sync certainly past it, or by one that agrees with the window only once its samples are moved by the second the leap moves Unix time: back for an inserted second, which Unix time repeats, forward for a deleted one. Such a sync replaces the window, whether the system clock stepped or slewed through the leap. A sync that agrees with neither faults `Drifted`. One that agrees both ways can't tell which side of the leap it fell on, so it replaces the window but keeps the leap. A sync certainly past a leap that agrees with the window only as it is keeps the window, since Unix time didn't move. A leap once cleared isn't noted again, though servers still announce it. A sync announcing the other kind for the same month joins the leap pending, so later syncs can't flip its direction. When agreeing servers announce both kinds, the clock clears the leap only once a sync is certainly past the month's end, and takes a sync that agrees with the window moved either way as past it, so a server announcing the wrong kind can't hide the real one.
+A leap second any agreeing server announces is noted in the sync's report, which lists each kind announced. A false leap costs reads from the end of the month until the next sync, and longer while syncs fail; a missed one leaves readings a second off, so one honest server is enough. The leap indicator warns of a leap "in the last minute of the current month" (RFC 5905 §7.3), and "it is RECOMMENDED that NTP servers wait until the last day of the month before broadcasting leap seconds" (RFC 8633 §3.7). An announcement therefore counts only when the sample's `earliest` falls on that day, and never for a leap the sample is already past. The same section asks that clients poll at least every 24 hours so the notice isn't missed; the refresher syncs every 64 seconds, and a day of failed syncs is an alert in its own right. The window reads actual time off the monotonic clock, which a leap second doesn't repeat or skip as Unix time does, so once a leap is noted, a reading whose `latest` reaches the month's last second faults `Unsynchronized`, whatever the leap's kind. Unix time repeats that second after an inserted leap, so a reading from its first pass could otherwise come out again after the leap, earlier than one already given. The leap is cleared by a sync certainly past it, or by one that agrees with the window only once its samples are moved by the second the leap moves Unix time: back for an inserted second, which Unix time repeats, forward for a deleted one. Such a sync replaces the window, whether the system clock stepped or slewed through the leap. A sync that agrees with neither faults `Drifted`. One that agrees both ways can't tell which side of the leap it fell on, so it replaces the window but keeps the leap. A sync certainly past a leap that agrees with the window only as it is keeps the window, since Unix time didn't move. A leap once cleared isn't noted again, though servers still announce it. A sync announcing the other kind for the same month joins the leap pending, so later syncs can't flip its direction. When agreeing servers announce both kinds, the clock clears the leap only once a sync is certainly past the month's end, and takes a sync that agrees with the window moved either way as past it, so a server announcing the wrong kind can't hide the real one.
 
 Server names are resolved on every sync, so a pool's addresses can change. A lookup runs on a thread of its own, since a system lookup can't be interrupted. A query that finds a lookup of its name still running waits on it, within its own deadline, rather than starting another. A lookup running longer than a poll is taken to be stuck, and the next query starts a fresh one beside it, up to three threads a name in each server list, so one stuck lookup doesn't silence a server and a resolver that hangs can't hold more than three threads a name in a list. A lookup whose resolver panics, or that the system can't start a thread for, fails that query alone, and any query waiting on it, each with its own reason. Every address a name resolves to is tried in turn, each with an equal share of the time left, so a dead address doesn't starve a working one. Each gets a request of its own, with its own send time and, over NTS, its own cookie and identifier. A datagram that isn't a server's reply to the request, such as a stray or forged one, is skipped rather than ending the query. Resolving, connecting, sending and receiving all count against a query's 1 s.
 
@@ -86,11 +86,11 @@ A server that answers Kiss-o'-Death is asked less often, as it requests. A kiss 
 
 The clock keeps a window of the last eight samples. A sample's bound grows by the drift allowance from the moment it was taken, so an old sample stays valid but loosens. The clock intersects the window, so one exchange with a slow round trip doesn't widen the bound. A sample that doesn't overlap the window is a `Drifted` fault.
 
-The allowance is measured from the window. Each sample gives true time less the monotonic clock, `e = wall + offset − monotonic`, so any two samples bound the monotonic clock's rate against true time to `((eⱼ − eᵢ) ± (bᵢ + bⱼ + uᵢ + uⱼ)) / (monotonicⱼ − monotonicᵢ)`, where `b` is a sample's bound and `u` its moment's uncertainty, rounded outward. The rate lies where every pair's range meets. The allowance is the larger end of that range plus half, plus 20 ppm, capped at 500 ppm. The system clock's own rate doesn't enter, so a time service slewing it doesn't skew the measure.
+The allowance is measured from the window. Each sample gives actual time less the monotonic clock, `e = wall + offset − monotonic`, so any two samples bound the monotonic clock's rate against actual time to `((eⱼ − eᵢ) ± (bᵢ + bⱼ + uᵢ + uⱼ)) / (monotonicⱼ − monotonicᵢ)`, where `b` is a sample's bound and `u` its moment's uncertainty, rounded outward. The rate lies where every pair's range meets. The allowance is the larger end of that range plus half, plus 20 ppm, capped at 500 ppm. The system clock's own rate doesn't enter, so a time service slewing it doesn't skew the measure.
 
 The measure assumes the rate holds steady across the window, about eight minutes. The margin and floor cover the slow change that temperature brings, and a sudden change shows as a `Drifted` sample, which restarts the window. The measured allowance holds only over the window's baseline, from its oldest sample to its newest. Past the baseline, as in a sync outage, the bound grows at 500 ppm. With fewer than two samples, or pairs whose ranges don't meet, the allowance is 500 ppm. The jump check excuses the system clock's slew at 500 ppm whatever the allowance, since that rate is the system clock's, not the monotonic clock's.
 
-`now()` returns true time where the window's samples meet. It never touches the network. The system clock itself is never set.
+`now()` returns actual time where the window's samples meet. It never touches the network. The system clock itself is never set.
 
 ### Resync
 
@@ -132,12 +132,12 @@ On a host whose kernel doesn't report a synchronized clock, as on ECS on Fargate
 
 ## Required tests
 
-A clock whose reading misses true time reverses the order of stamps without an error. Its tests therefore cover a clock that is wrong, stepped, paused or lied to, as well as one in good order. Each class below is required.
+A clock whose reading misses actual time reverses the order of stamps without an error. Its tests therefore cover a clock that is wrong, stepped, paused or lied to, as well as one in good order. Each class below is required.
 
-1. **Readings.** Every reading has `earliest` at or before `latest`, contains true time, and saturates rather than wraps at both ends of `u64`. A bound past 1 s faults.
+1. **Readings.** Every reading has `earliest` at or before `latest`, contains actual time, and saturates rather than wraps at both ends of `u64`. A bound past 1 s faults.
 2. **Waits.** `wait` resolves only once `earliest` is past `until`, takes another sleep when the bound grows during one, returns at once when `until` is already past, and ends with a fault the clock reports.
 3. **Real-time order.** Across simulated nodes whose clocks err anywhere within their bounds, an event that starts after another is done gets a later stamp.
-4. **Steps and pauses.** A step within the allowance widens the reading, a larger one faults, a suspend on Linux still reads true time, and a thread descheduled between clock reads widens the reading rather than faulting.
+4. **Steps and pauses.** A step within the allowance widens the reading, a larger one faults, a suspend on Linux still reads actual time, and a thread descheduled between clock reads widens the reading rather than faulting.
 5. **Drift and the window.** A sample's bound grows by the allowance over the time since it was taken, measured from the window within its baseline and 500 ppm past it, or 500 ppm when the window can't measure. A rate that wanders within the floor keeps every reading true; a sudden change gives `Drifted`. The window reads where its samples meet, holds eight, and restarts on a sample that disagrees. A failed resync keeps the window.
 6. **Faults.** Each fault is reported where [Faults](#faults) says, and counted by kind.
 7. **NTP arithmetic.** Timestamps convert between NTP and Unix time to the nanosecond in both eras, and offset, round trip and root distance follow [NTP](#ntp).
@@ -160,7 +160,7 @@ The cases each class covers, at minimum.
 
 #### Readings
 
-1. A property test over samples, moments and elapsed times asserts `earliest <= latest`, and that a modeled true time within the sample's bound plus drift lies between them.
+1. A property test over samples, moments and elapsed times asserts `earliest <= latest`, and that a modeled actual time within the sample's bound plus drift lies between them.
 2. A reading near zero saturates `earliest` at 0, and one near `u64::MAX` saturates `latest` at `u64::MAX`.
 3. A bound of exactly 1 s gives a reading, and one past it faults `Unsynchronized`.
 
@@ -180,13 +180,13 @@ The cases each class covers, at minimum.
 
 #### Steps and pauses
 
-1. An `NtpClock` on `ManualTime`, stepped 5 ms forward or back, reads true time with its bound widened by 5 ms.
+1. An `NtpClock` on `ManualTime`, stepped 5 ms forward or back, reads actual time with its bound widened by 5 ms.
 2. Stepped 20 ms, it faults `Jumped` with the step's size and sign, and reads again after a fresh sample.
 3. A `LinuxClock` on `ManualTime` faults on a 20 ms step, and reads again at the next moment.
-4. On Linux, time passed on `CLOCK_BOOTTIME` and the system clock together, as in a suspend, gives a reading that contains true time.
+4. On Linux, time passed on `CLOCK_BOOTTIME` and the system clock together, as in a suspend, gives a reading that contains actual time.
 5. A moment whose monotonic reads are far apart is retried up to three times, keeps the narrowest, and excuses that much step.
 6. A system clock before the Unix epoch reads as 0 without a panic.
-7. A step of the system clock during a sync, between a request and its reply or between a reply and the sample, leaves the reading containing true time.
+7. A step of the system clock during a sync, between a request and its reply or between a reply and the sample, leaves the reading containing actual time.
 8. An answer moves to a later moment by the monotonic time between, less the system clock's movement, and saturates past an `i64`.
 
 #### Drift and the window
@@ -201,8 +201,8 @@ The cases each class covers, at minimum.
 8. A system clock slewed against the monotonic clock, its offset cancelling the slew, measures the monotonic clock's rate.
 9. One sample, samples too close to beat 500 ppm, pairs that don't meet, and samples at one monotonic time each give 500 ppm.
 10. Eight samples 64 s apart give a 448 s baseline; 1,000 s after the newest, its bound grows by the allowance over 448 s and 500 ppm over 552 s.
-11. A property test wanders each node's rate by up to 10 ppm per window, with outages of up to five polls, and every reading contains true time.
-12. A rate that jumps 300 ppm within the baseline misses true time, and the next resync gives `Drifted` and returns the allowance to 500 ppm.
+11. A property test wanders each node's rate by up to 10 ppm per window, with outages of up to five polls, and every reading contains actual time.
+12. A rate that jumps 300 ppm within the baseline misses actual time, and the next resync gives `Drifted` and returns the allowance to 500 ppm.
 
 #### Faults
 
@@ -259,7 +259,7 @@ The cases each class covers, at minimum.
 
 #### Choosing the clock
 
-1. `SystemClock::detect` with a simulated server reads true time and waits it out on every platform.
+1. `SystemClock::detect` with a simulated server reads actual time and waits it out on every platform.
 2. A `SystemClock` over NTP takes a new sample on `refresh`.
 
 #### Test clocks
@@ -291,6 +291,6 @@ The cases each class covers, at minimum.
 - David L. Mills, Jim Martin, Jack Burbank and William Kasch. *Network Time Protocol Version 4: Protocol and Algorithms Specification.* RFC 5905, IETF, 2010. The four timestamps, root distance, the clock filter's window of samples, and the leap indicator (§7.3).
 - Denis Reilly, Harlan Stenn and Dieter Sibold. *Network Time Protocol Best Current Practices.* RFC 8633, BCP 223, IETF, 2019. Servers announce a leap second only on the last day of the month, and clients poll at least daily (§3.7).
 - Daniel Franke, Dieter Sibold, Kristof Teichel, Marcus Dansarie and Ragnar Sundblad. *Network Time Security for the Network Time Protocol.* RFC 8915, IETF, 2020. NTS key exchange, cookies and authenticated NTP.
-- James C. Corbett et al. "Spanner: Google's Globally-Distributed Database." *OSDI*, 2012. A clock that reads an interval containing true time, and a wait until a time is certainly past.
+- James C. Corbett et al. "Spanner: Google's Globally-Distributed Database." *OSDI*, 2012. A clock that reads an interval containing actual time, and a wait until a time is certainly past.
 - chrony, <https://chrony-project.org>. An NTP implementation that measures the clock's drift rate and keeps the kernel's error bound current.
 - AWS ClockBound, <https://github.com/aws/clock-bound>. A daemon that publishes a clock's bound as an earliest and a latest time, the same shape as a reading.
