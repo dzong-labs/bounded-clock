@@ -1,38 +1,44 @@
 ---
 title: Proofs roadmap
 type: note
-summary: The Lean proofs under proofs/ cover the reading's span, ordering, waits, meet, behind and one NTP exchange; what remains is the chain from an NTP answer to a reading, then drift, carry and the calendar.
+summary: The order in which the Lean proofs under proofs/ take on the guarantees in docs/assume-guarantee.md; the bracket, G2, is the one everything else rests on, and its chain from an NTP answer to a reading is still open.
 status: evolving
 ---
 
 # Proofs roadmap
 
+[Assume-guarantee](../assume-guarantee.md) lists what the clock promises (G), what each promise rests on (A), and the edge cases (E) that test each statement. Each item here proves one guarantee, takes its assumptions as hypotheses, and checks its statement against the edge cases listed. G11, commit-wait, is the goal; the rest support it or serve the other uses. A proof that serves no guarantee is a sign a guarantee is missing, or that the proof only restates the code.
+
 ## Where it stands
 
-`proofs/` is a Lean 4 project that proves what a reading promises against a model of the clock. Each theorem takes what it assumes as hypotheses. CI builds it with `--wfail`, so a `sorry` fails, and audits each theorem's axioms, failing on any beyond `propext`, `Classical.choice` and `Quot.sound`.
+`proofs/` is a Lean 4 project. CI builds it with `--wfail`, so a `sorry` fails, and audits each theorem's axioms, failing on any beyond `propext`, `Classical.choice` and `Quot.sound`.
 
-Proven:
-
-- `Span`: a reading is `{ earliest, latest }`, and it brackets actual time `t` when `earliest ≤ t ≤ latest`.
-- `ordering`: a reading taken after a wait past `a.latest` has a later `latest`, on any clock that brackets actual time.
-- `wait_sound` and `wait_ends`: a wait ends only on a reading whose `earliest` is past `until`, and ends if any reading's is.
-- `meet_brackets` and `meet_none_iff`: spans that each contain actual time meet, and where they meet contains it; they meet exactly when some time lies in all of them.
-- `behind_unsound`: a timestamp past an observer's `latest`, from a writer that waited past it, means the observer's reading misses actual time.
-- `measure_contains`: one NTP exchange's range, `offset ± bound` as `measure` in `ntp/packet.rs` computes it, contains the actual offset, to any fraction of a nanosecond, when the server is within the root distance and precision it claims. Without the nanosecond `from_ntp` floors away, the proof fails. `truncated_misses` shows the bound before #18, which truncated the round trip's half, could miss by 1 ns.
+- `Span`: a reading `{ earliest, latest }` brackets actual time `t` when `earliest ≤ t ≤ latest`, the form G2 takes.
+- `ordering`: G11's core. A reading taken after a wait past `a.latest` has a later `latest`, on any clock that meets G2.
+- `behind_unsound`: G9's core. A stamp past an observer's `latest`, from a writer that waited past it, means the observer's reading misses actual time.
+- `wait_sound` and `wait_ends`: G4 and G5 over a list of readings, not yet over `wall::wait` itself.
+- `meet_brackets` and `meet_none_iff`: a step of G2. Ranges that each contain actual time meet, and where they meet contains it.
+- `measure_contains`: G2's first link. One NTP exchange's range contains the actual offset when the server is within the root distance and precision it claims (A2, A3), to any fraction of a nanosecond.
 
 ## Next, in order
 
-Start at item 1. Items 1 to 5, chained into `ordering`, prove end to end that a reading never misses actual time.
-
-1. `select` and `agree` (`ntp/select.rs`, `ntp/mod.rs`): the interval runs from the lowest to the highest point a majority of ranges cover, so if the honest servers are a majority of the answers, it contains actual time; and a range holding no point a majority covers is a falseticker, so no honest server is named one.
-2. `sample_between` (`ntp/select.rs`): the sample built from the interval, its midpoint and half-width, contains every offset the interval contains, `clamp_i64` included.
-3. `Answer::aged` (`ntp/packet.rs`): `wall + offset − monotonic` stays the same, so aging never moves actual time, and the bound only grows, by drift.
-4. `Taken::range` (`wall.rs`): if the monotonic clock's rate error stays within the drift allowance, the range read at any later moment contains actual time, including the widening `step` adds for a system-clock step up to `MAX_STEP`. The hardest proof here.
-5. Drift (`wall.rs`): the allowance never exceeds 500 ppm, `grown` never shrinks as elapsed time grows, and the rate range `measure` in `wall.rs` computes from each pair of samples contains the actual rate. Reuses `meet_brackets`.
-6. Saturation: no saturating add or clamp on a bound excludes actual time; `measure` saturates its bound at `u64::MAX` and refuses an offset outside `i64`. `spanning` raises a negative low end to 0 and caps a high end at `u64::MAX`, which narrows the span; that's sound only because actual time lies between them.
-7. `Carry` (`wall.rs`, the Linux path): `at(now)` never increases as `now` does, and a step's size isn't reduced before the second drop, over any sequence of `next` calls.
-8. Calendar (`ntp/leap.rs`): the `civil_from_days` and `days_from_civil` steps inlined in `end_of_month` are inverses over the supported range; `end_of_month` gives the next month's start, across year ends and in February of leap and common years, 2000 and 2100 included; `leap_at` guards an inserted leap at month end and a deleted one a second before.
-9. `Sampled::take` (`wall.rs`) past a leap: the window is replaced, and the result is `Drifted` exactly when the old ranges, widened by one second, don't overlap the new sample.
+1. **G3, G10, G12: the guarantees that follow from G2 and G4.** Short lemmas in the style of `ordering`, and the quickest check that the doc's statements are the right shape. G12, lease exclusion, is new: a holder relies on `latest`, a grantor on `earliest` or a wait. Edge cases E2–E4, E33, E34.
+2. **G2: the bracket, end to end.** The chain from NTP answers to a reading, each step a lemma, chained into `ordering`:
+   1. `select` and `agree` (`ntp/select.rs`, `ntp/mod.rs`): if the honest servers are a majority of the answers, the interval contains actual time, and no honest server is named a falseticker. A2; E11–E15, E19.
+   2. `sample_between` (`ntp/select.rs`): the sample built from the interval contains every offset the interval does, `clamp_i64` included.
+   3. `Answer::aged` (`ntp/packet.rs`): aging never moves actual time, and the bound grows only by drift. A5.
+   4. `Taken::range` (`wall.rs`): the range read at any later moment contains actual time, including the widening for a system-clock step. A5, A6; E20–E23. The hardest proof here.
+   5. Drift (`wall.rs`): the allowance never exceeds 500 ppm, `grown` never shrinks as elapsed time grows, and the rate range from each pair of samples contains the actual rate. A5; E35.
+   6. Saturation (`spanning`, and `measure`'s bound at `u64::MAX`): no saturating add or clamp excludes actual time. E8, E9.
+   7. `Carry` (`wall.rs`, the Linux path): `at(now)` never increases as `now` does, and a step isn't forgotten before the kernel's bound drops twice. A6.
+3. **G1: well-formed.** `spanning` gives `earliest ≤ latest`, or a fault.
+4. **G4 and G6 over `wall::wait`.** It resolves `Ok` only on a reading whose `earliest` is past `until`, strictly (E1), and `Err` on the first fault (E36).
+5. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
+   1. Calendar (`ntp/leap.rs`): the steps inlined in `end_of_month` give the next month's start, across year ends and in February of leap and common years, 2000 and 2100 included; `leap_at` guards an inserted leap at month end and a deleted one a second before.
+   2. `Sampled::take` (`wall.rs`) past a leap: the window is replaced, and the result is `Drifted` exactly when the old ranges, widened by one second, don't overlap the new sample.
+   3. The open question: does G11, commit-wait, hold across the repeated second of an inserted leap?
+6. **G7 and G8: `earliest` never steps back on one clock.** The code doesn't meet G7 yet: when an old, narrow sample leaves the window, `earliest` can step back. It needs a Rust change first, a floor kept with `fetch_max` and reset after a UTC leap, then the proof that the floor never breaks G2. E25, E31, E32.
+7. **G14 and G15.** No `Ok` reading before a sync, and the width cap: the Linux path faults when the kernel's bound exceeds `MAX_BOUND`.
 
 ## Lower priority
 
