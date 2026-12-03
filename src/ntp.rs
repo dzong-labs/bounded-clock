@@ -1274,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_moves_true_time_with_the_monotonic_clock_across_a_step() {
+    fn an_answer_moves_actual_time_with_the_monotonic_clock_across_a_step() {
         let answer = Answer {
             sample: Sample {
                 offset: 10,

@@ -315,7 +315,7 @@ async fn an_ntp_clock_waits_until_earliest_passes() -> TestResult {
 }
 
 #[tokio::test]
-async fn the_system_clock_reads_true_time_and_waits_it_out() -> TestResult {
+async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
     let clock = SystemClock::detect(Servers::new(trio("127.0.0.1:0", vec![0])?))?;
     let before = wall()?;
     let now = clock.now()?;
@@ -889,7 +889,7 @@ fn stepping(
 }
 
 #[test]
-fn a_step_during_a_sync_moves_true_time_with_the_monotonic_clock() -> TestResult {
+fn a_step_during_a_sync_moves_actual_time_with_the_monotonic_clock() -> TestResult {
     for by in [50_000_000, -50_000_000] {
         let truth = wall()?;
         let time = Arc::new(ManualTime::new(truth));

@@ -1,7 +1,7 @@
 ---
 title: Clock work left
 type: note
-summary: The clock in docs/specs/clock.md is built; what remains is deferred until a host with a reference clock, unverified on container platforms, or waits until the crate is on main.
+summary: The clock in docs/specs/clock.md is built; what remains is deferred until a host with a reference clock or a server that prefers AES-128-GCM-SIV, unverified on container platforms, or waits until the crate is on main.
 status: evolving
 ---
 
@@ -14,6 +14,7 @@ The clock that [[clock]] specifies is built, the port and the clocks. What follo
 ## Deferred
 
 - **A ClockBound clock.** AWS ClockBound publishes a bound of microseconds, which would cut a wait from tens of milliseconds. It runs as a daemon on the host, so it needs a host that runs one; a container platform without host access, such as ECS on Fargate, can't. It would be its own `SystemClock` variant, reading ClockBound's shared memory through `clock-bound-client` 2.0.3 behind an opt-in feature; ClockBound 3.0 was still in beta when this was decided.
+- **AES-128-GCM-SIV for NTS.** The key exchange offers only AES-SIV-CMAC-256, AEAD 15, the one RFC 8915 §5.1 requires every implementation to support. Offering AES-128-GCM-SIV, AEAD 30 (RFC 8452), as a second choice would let a server that prefers AEAD 30 use it. That needs an AEAD per association, each with its own key length and nonce size, the `aes-gcm-siv` crate, its own known-answer tests, and the fuzz targets extended to it. The clock's security doesn't change either way, so this waits until a server we use prefers it.
 - **A soak test.** A long run comparing readings against a reference clock, such as ClockBound or a PTP hardware clock, counting readings whose range misses it. CI has no reference clock, so it waits for a host with one too.
 
 ## Explored and rejected
@@ -33,7 +34,7 @@ The clock that [[clock]] specifies is built, the port and the clocks. What follo
 
 ## Once on main
 
-- Dispatch the `Clock platforms` workflow once: `LinuxClock` under chrony, and NTS from the public servers on Linux and Windows. It then runs weekly.
+- Dispatch the `Clock platforms` workflow once: `LinuxClock` under chrony, and NTS from the public servers, both on Linux. It then runs weekly.
 - Run `cargo bench` on Linux for `linux_now` at 32 threads. `LinuxClock` reads the kernel under its lock, and the cost under contention hasn't been measured.
 
 ## Checking Linux on Windows

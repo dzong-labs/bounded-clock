@@ -1,6 +1,6 @@
 # Security
 
-bounded-clock gives a bound on true time that a service may order events by, such as transactions across machines. A flaw that lets a reading miss true time reverses that order without an error, so please report one privately.
+bounded-clock gives a bound on actual time that a service may order events by, such as transactions across machines. A flaw that lets a reading miss actual time reverses that order without an error, so please report one privately.
 
 ## Reporting a vulnerability
 
@@ -10,7 +10,7 @@ Don't open a public issue, pull request or discussion for a vulnerability.
 
 A useful report says:
 
-- what an attacker can do, such as make a reading miss true time without a fault, forge or alter an NTS reply the clock accepts, or make the clock panic, hang or use unbounded memory or threads;
+- what an attacker can do, such as make a reading miss actual time without a fault, forge or alter an NTS reply the clock accepts, or make the clock panic, hang or use unbounded memory or threads;
 - the version or commit, the platform, and the servers the clock was given;
 - the steps or a test that reproduces it.
 

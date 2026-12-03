@@ -210,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn every_reading_after_a_step_contains_true_time() -> TestResult {
+    fn every_reading_after_a_step_contains_actual_time() -> TestResult {
         let start = wall::wall_nanos();
         let time = std::sync::Arc::new(crate::ManualTime::new(start));
         if let Some(clock) = LinuxClock::detect_with(time.clone()) {

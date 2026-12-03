@@ -1,10 +1,10 @@
 # Architecture
 
-bounded-clock is one Rust library crate. A service links it, picks a clock, and reads time as a range that contains true time. The [README](README.md) introduces the clocks, [the clock's spec](docs/specs/clock.md) says what each promises and how, and the [threat model](docs/notes/threat-model.md) says what each input may control.
+bounded-clock is one Rust library crate. A service links it, picks a clock, and reads time as a range that contains actual time. The [README](README.md) introduces the clocks, [the clock's spec](docs/specs/clock.md) says what each promises and how, and the [threat model](docs/notes/threat-model.md) says what each input may control.
 
 ## The port
 
-`Clock` is the one interface a caller depends on: `now()` gives a `Reading { earliest, latest }` or a `ClockFault`, and `wait(until)` resolves once true time is certainly past `until`. Every clock implements it, so a service can run on `SystemClock` in production and on `DevClock` or `ManualClock` in its own tests.
+`Clock` is the one interface a caller depends on: `now()` gives a `Reading { earliest, latest }` or a `ClockFault`, and `wait(until)` resolves once actual time is certainly past `until`. Every clock implements it, so a service can run on `SystemClock` in production and on `DevClock` or `ManualClock` in its own tests.
 
 ## Clocks and where their bounds come from
 
@@ -37,7 +37,7 @@ A sync asks every server at once, each on a scoped thread of its own, and every 
 
 ## Design decisions
 
-- **Refuse rather than guess.** A clock that can't bound true time faults, and a caller can't stamp until it recovers.
+- **Refuse rather than guess.** A clock that can't bound actual time faults, and a caller can't stamp until it recovers.
 - **Bounds that grow.** Between samples a bound grows by the measured drift, or by 500 ppm when the window can't measure it, so an old sample loosens rather than goes wrong.
 - **Agreement over trust.** A sync needs three answers, keeps the majority's range, and drops the servers outside it.
 - **Authenticated time.** `Servers::nts` checks each key exchange server against Mozilla's roots, or a private root with `trusting_only`, and the clock refuses a reply that doesn't verify. A production server list is all NTS.

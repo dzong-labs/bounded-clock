@@ -8,7 +8,7 @@ The first release.
 
 ### Added
 
-- The `Clock` port: `now()` gives a `Reading { earliest, latest }` in nanoseconds since the Unix epoch, and `wait(until)` resolves once true time is certainly past `until`.
+- The `Clock` port: `now()` gives a `Reading { earliest, latest }` in nanoseconds since the Unix epoch, and `wait(until)` resolves once actual time is certainly past `until`.
 - Faults instead of wrong readings: `Jumped`, `Drifted` and `Unsynchronized`.
 - `NtpClock`: NTP servers asked in parallel, the majority's range kept, a window of eight samples, and a drift allowance measured from the window.
 - NTS, RFC 8915: key exchange over TLS 1.3, against Mozilla's roots or a private root, and authenticated queries with AES-SIV.

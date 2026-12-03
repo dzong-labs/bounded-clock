@@ -2,7 +2,7 @@
 name = "bounded-clock"
 version = "0.1.0"
 edition = "2024"
-description = "A clock whose readings bound true time between an earliest and a latest nanosecond, and a wait until a time is certainly past."
+description = "A clock whose readings bound actual time between an earliest and a latest nanosecond, and a wait until a time is certainly past."
 license = "Apache-2.0"
 repository = "https://github.com/dzong-labs/bounded-clock"
 exclude = ["/.github", "/.githooks", "/.vscode", "/docs", "/fuzz", "/scripts"]

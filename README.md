@@ -2,22 +2,24 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/dzong-labs/bounded-clock/badge)](https://scorecard.dev/viewer/?uri=github.com/dzong-labs/bounded-clock)
 
-A clock whose readings bound true time. `now()` returns a `Reading { earliest, latest }` in nanoseconds since the Unix epoch: true time is certainly past `earliest` and not yet past `latest`. `wait(until)` resolves once the clock's `earliest` time is past `until`, so true time is certainly past it.
+A clock whose readings bound actual time. `now()` returns a `Reading { earliest, latest }` in nanoseconds since the Unix epoch: actual time is certainly past `earliest` and not yet past `latest`. `wait(until)` resolves once the clock's `earliest` time is past `until`, so actual time is certainly past it.
 
 ```rust
 let reading = clock.now()?;      // a ClockFault when the clock can't be trusted
-stamp(reading.latest);           // no clock that reads true time has passed this yet
+stamp(reading.latest);           // no clock that reads actual time has passed this yet
 clock.wait(reading.latest).await?;
-// Any reading taken from now on, on any machine whose clock reads true time,
+// Any reading taken from now on, on any machine whose clock reads actual time,
 // has a later `latest`.
 ```
 
 ## Clocks
 
-- `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, and NTP everywhere else, Windows included.
+- `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, and NTP where it doesn't.
 - `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and catches steps the kernel's bound doesn't cover.
 - `NtpClock` asks NTP servers directly, over NTS where they offer it, keeps the range where most of them agree, and grows the bound by the drift it measures between syncs.
 - `DevClock` is a counter for a single process, and `ManualClock`, behind the `test-util` feature, is set by hand.
+
+Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Other platforms are for development, where `SystemClock` is an `NtpClock`.
 
 ## Quick start
 
