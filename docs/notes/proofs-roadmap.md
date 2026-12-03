@@ -22,7 +22,7 @@ Proven:
 
 ## Found, not yet fixed
 
-1. `measure` in `src/ntp.rs` rounds the offset and the round trip's half toward zero, and their errors add: the bound can miss the true offset by 1 ns. `bound_misses` gives the exchange, timestamps 5, 10, 10 and 6. The fix rounds the half up, `(round_trip + 1) / 2`, with that exchange as a regression test.
+1. `measure` in `src/ntp/packet.rs` rounds the offset and the round trip's half toward zero, and their errors add: the bound can miss the true offset by 1 ns. `bound_misses` gives the exchange, timestamps 5, 10, 10 and 6. The fix rounds the half up, `(round_trip + 1) / 2`, with that exchange as a regression test.
 2. `short()` floors the server's root delay and dispersion, and `from_ntp` floors the server's timestamps' fractions. Each can lose up to 1 ns that the bound doesn't cover. Model both in `Ntp.lean`, then round up wherever the result feeds a bound.
 3. The spec says actual time is "certainly past `earliest`", but the code's ranges are inclusive, `center ± bound`, so actual time can equal `earliest`. The guarantee holds, since `wait` requires `earliest > until` strictly. The spec should say "at or past `earliest`".
 
@@ -30,9 +30,9 @@ Proven:
 
 Items 1 to 5, chained into `ordering`, prove end to end that a reading never misses actual time.
 
-1. `select` and `agree` (`ntp.rs`): the interval runs from the lowest to the highest point a majority of ranges cover, so if the honest servers are a majority of the answers, it contains actual time; and a range holding no point a majority covers is a falseticker, so no honest server is named one.
-2. `sample_between` (`ntp.rs`): the sample built from the interval, its midpoint and half-width, contains every offset the interval contains, `clamp_i64` included.
-3. `Answer::aged` (`ntp.rs`): `wall + offset − monotonic` stays the same, so aging never moves actual time, and the bound only grows, by drift.
+1. `select` and `agree` (`ntp/select.rs`, `ntp/mod.rs`): the interval runs from the lowest to the highest point a majority of ranges cover, so if the honest servers are a majority of the answers, it contains actual time; and a range holding no point a majority covers is a falseticker, so no honest server is named one.
+2. `sample_between` (`ntp/select.rs`): the sample built from the interval, its midpoint and half-width, contains every offset the interval contains, `clamp_i64` included.
+3. `Answer::aged` (`ntp/packet.rs`): `wall + offset − monotonic` stays the same, so aging never moves actual time, and the bound only grows, by drift.
 4. `Taken::range` (`wall.rs`): if the monotonic clock's rate error stays within the drift allowance, the range read at any later moment contains actual time, including the widening `step` adds for a system-clock step up to `MAX_STEP`. The hardest proof here.
 5. Drift (`wall.rs`): the allowance never exceeds 500 ppm, `grown` never shrinks as elapsed time grows, and the rate range `measure` computes from each pair of samples contains the true rate. Reuses `meet_brackets`.
 6. Saturation: no saturating add or clamp on a bound excludes actual time. `spanning` raises a negative low end to 0 and caps a high end at `u64::MAX`, which narrows the span; that's sound only because actual time lies between them.

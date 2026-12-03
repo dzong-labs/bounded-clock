@@ -286,7 +286,7 @@ The cases each class covers, at minimum.
 
 #### Mutation testing
 
-1. `cargo mutants` leaves no surviving mutant in `wall.rs`, `time.rs`, `ntp.rs` and `linux.rs`.
+1. `cargo mutants` leaves no surviving mutant in `wall.rs`, `time.rs`, `ntp/` and `linux.rs`.
 
 ## References
 

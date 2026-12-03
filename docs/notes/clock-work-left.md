@@ -19,7 +19,7 @@ The clock that [[clock]] specifies is built, the port and the clocks. What follo
 
 ## Explored and rejected
 
-- **NTS from ntp-proto.** ntp-proto is the protocol crate under ntpd-rs, an audited NTP daemon in Rust from the Trifecta Tech Foundation. Its NTS key exchange, extension fields, cookies and packet parsing could have replaced `nts.rs` and the packet code in `ntp.rs`, so the authenticated protocol would rest on its review rather than ours. Checked against 1.9.0 in October 2026, it can't be used apart from the daemon:
+- **NTS from ntp-proto.** ntp-proto is the protocol crate under ntpd-rs, an audited NTP daemon in Rust from the Trifecta Tech Foundation. Its NTS key exchange, extension fields, cookies and packet parsing could have replaced `nts.rs` and the packet code in `ntp/packet.rs`, so the authenticated protocol would rest on its review rather than ours. Checked against 1.9.0 in October 2026, it can't be used apart from the daemon:
   - Its NTS and packet types are exported only behind the `__internal-api` feature, and the crate says it is "not intended as a public interface" and gives no stability guarantee.
   - After a key exchange, the cookies and keys sit in `SourceNtsData`, whose fields are crate-private; the only accessors are compiled for tests or behind `__internal-test`. Building our own request would need a test feature in production, and the alternative, its `NtpSource`, brings its own polling and filtering in place of our quorum, Kiss-o'-Death limits and window.
   - Its key exchange trusts the platform's roots plus any extra ones, so `Servers::trusting_only`, which trusts a private root alone, couldn't be kept.

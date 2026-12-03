@@ -1,0 +1,333 @@
+mod exchange;
+mod leap;
+mod packet;
+mod schedule;
+mod select;
+
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+};
+
+use parking_lot::Mutex;
+
+use self::{
+    exchange::{Reply, query, query_nts},
+    leap::leap_at,
+    schedule::Schedule,
+    select::{heeding_any, holds_a_majority_point, range, sample_between, select},
+};
+use crate::{
+    Clock, ClockError, ClockFault, ClockStatus, Moment, Nanos, OsTime, Reading, Servers,
+    TimeSource,
+    nts::Association,
+    refresher,
+    servers::Server,
+    status::Faults,
+    wall::{self, Sample, Sampled, Taken},
+};
+pub(crate) use exchange::share;
+pub use leap::Leap;
+pub(crate) use packet::PACKET;
+#[cfg(fuzzing)]
+pub use packet::fuzz_answer;
+
+const MIN_ANSWERS: usize = 3;
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct SyncReport {
+    pub falsetickers: Vec<String>,
+    pub unanswered: Vec<String>,
+    pub kissed: Vec<(String, [u8; 4])>,
+    pub denied: Vec<String>,
+    pub overridden: Vec<String>,
+    pub leaps: Vec<Leap>,
+}
+
+#[derive(Debug)]
+pub struct NtpClock<T = OsTime> {
+    servers: Servers,
+    peers: Mutex<Vec<Peer>>,
+    last: Mutex<SyncReport>,
+    sampled: Sampled<T>,
+    faults: Faults,
+    failed_syncs: AtomicU64,
+}
+
+impl NtpClock {
+    pub fn sync(servers: Servers) -> Result<Self, ClockError> {
+        Self::sync_with(servers, OsTime)
+    }
+}
+
+impl<T: TimeSource> NtpClock<T> {
+    pub fn sync_with(servers: Servers, time: T) -> Result<Self, ClockError> {
+        let mut peers: Vec<Peer> = servers.list.iter().map(|_| Peer::default()).collect();
+        let (taken, report) = sync(&servers, &mut peers, &time);
+        let taken = taken?;
+        let leap = leap_at(&report.leaps, taken);
+        Ok(Self {
+            servers,
+            peers: Mutex::new(peers),
+            last: Mutex::new(report),
+            sampled: Sampled::taking(taken, leap, time),
+            faults: Faults::default(),
+            failed_syncs: AtomicU64::new(0),
+        })
+    }
+
+    pub fn resync(&self) -> Result<(), ClockError> {
+        let mut peers = self.peers.lock();
+        let (taken, report) = sync(&self.servers, &mut peers, self.sampled.time());
+        let synced = taken.map(|taken| (taken, leap_at(&report.leaps, taken)));
+        *self.last.lock() = report;
+        let Ok((taken, leap)) = synced else {
+            self.failed_syncs.fetch_add(1, Ordering::Relaxed);
+            return synced.map(|_| ());
+        };
+        Ok(self.faults.record(self.sampled.take(taken, leap))?)
+    }
+
+    pub fn status(&self) -> ClockStatus {
+        ClockStatus {
+            since_sample: Some(self.sampled.since_newest()),
+            failed_syncs: self.failed_syncs.load(Ordering::Relaxed),
+            last_sync: Some(self.last_sync()),
+            drift: Some(self.sampled.drift()),
+            ..ClockStatus::of(self.sampled.now(), self.faults.counts())
+        }
+    }
+
+    pub fn last_sync(&self) -> SyncReport {
+        self.last.lock().clone()
+    }
+}
+
+impl<T: TimeSource> Clock for NtpClock<T> {
+    fn now(&self) -> Result<Reading, ClockFault> {
+        self.faults.record(self.sampled.now())
+    }
+
+    fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
+        wall::wait(self, until)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Peer {
+    schedule: Schedule,
+    association: Option<Association>,
+}
+
+struct Asked<'s> {
+    server: &'s Server,
+    peer: &'s mut Peer,
+}
+
+fn sync(
+    servers: &Servers,
+    peers: &mut [Peer],
+    time: &impl TimeSource,
+) -> (Result<Taken, ClockError>, SyncReport) {
+    let now = time.monotonic();
+    let mut report = SyncReport::default();
+    let mut asked = Vec::new();
+    let mut held = Vec::new();
+    for (server, peer) in servers.list.iter().zip(peers.iter_mut()) {
+        let entry = Asked { server, peer };
+        let schedule = &entry.peer.schedule;
+        match (schedule.askable(now), schedule.permanent) {
+            (true, _) => asked.push(entry),
+            (false, false) => held.push((schedule.held_until, entry)),
+            (false, true) => {}
+        }
+    }
+    let needed = MIN_ANSWERS.saturating_sub(asked.len());
+    held.sort_by_key(|&(until, _)| until);
+    for (_, entry) in held.into_iter().take(needed) {
+        report.overridden.push(entry.server.name.clone());
+        asked.push(entry);
+    }
+    let associations = asked
+        .iter_mut()
+        .map(|entry| {
+            entry.peer.schedule.asked(now);
+            entry.peer.association.take()
+        })
+        .collect();
+    let answered = query_all(&asked, associations, time);
+    let mut replies = Vec::new();
+    for (entry, (reply, association)) in asked.iter_mut().zip(answered) {
+        entry.peer.association = association;
+        replies.push(reply);
+    }
+    let at = time.moment();
+    let sample =
+        agree(&mut asked, replies, now, at, &mut report).map(|sample| Taken { sample, at });
+    for (server, peer) in servers.list.iter().zip(peers.iter()) {
+        let name = &server.name;
+        if peer.schedule.denied {
+            report.denied.push(name.clone());
+        }
+    }
+    (sample, report)
+}
+
+fn query_all(
+    asked: &[Asked],
+    associations: Vec<Option<Association>>,
+    time: &impl TimeSource,
+) -> Vec<(Reply, Option<Association>)> {
+    thread::scope(|scope| {
+        let queries: Vec<_> = asked
+            .iter()
+            .zip(associations)
+            .map(|(&Asked { server, .. }, association)| {
+                scope.spawn(move || {
+                    if let Some(tls) = &server.tls {
+                        query_nts(&server.name, tls, association, &server.lookups, time)
+                    } else {
+                        (query(&server.name, &server.lookups, time), None)
+                    }
+                })
+            })
+            .collect();
+        queries
+            .into_iter()
+            .map(|query| {
+                query.join().unwrap_or_else(|panic| {
+                    let failed = ClockError::Panicked {
+                        what: "a query",
+                        message: refresher::panic_message(panic),
+                    };
+                    (Reply::unauthenticated(Err(failed)), None)
+                })
+            })
+            .collect()
+    })
+}
+
+fn agree(
+    asked: &mut [Asked],
+    replies: Vec<Reply>,
+    now: u64,
+    stamped: Moment,
+    report: &mut SyncReport,
+) -> Result<Sample, ClockError> {
+    let mut answers = Vec::new();
+    let mut error = ClockError::NoServers;
+    for (entry, reply) in asked.iter_mut().zip(replies) {
+        let name = entry.server.name.clone();
+        let schedule = &mut entry.peer.schedule;
+        match reply.result {
+            Ok(answer) => {
+                schedule.answered(reply.authenticated);
+                answers.push((name, answer.aged(stamped), answer.leap));
+            }
+            Err(ClockError::Kiss(code)) => {
+                schedule.kissed(code, now, reply.authenticated);
+                report.kissed.push((name, code));
+                error = ClockError::Kiss(code);
+            }
+            Err(failed) => {
+                report.unanswered.push(name);
+                error = failed;
+            }
+        }
+    }
+    if answers.is_empty() {
+        return Err(error);
+    }
+    if answers.len() < MIN_ANSWERS {
+        return Err(ClockError::TooFewAnswers {
+            answered: answers.len(),
+        });
+    }
+    let ranges: Vec<_> = answers.iter().map(|(_, sample, _)| range(sample)).collect();
+    let (low, high) = select(&ranges).ok_or(ClockError::Disagree)?;
+    let mut announced = Vec::new();
+    for ((name, _, leap), &range) in answers.into_iter().zip(&ranges) {
+        if holds_a_majority_point(&ranges, range) {
+            announced.extend(leap);
+        } else {
+            report.falsetickers.push(name);
+        }
+    }
+    report.leaps = heeding_any(announced);
+    Ok(sample_between(low, high))
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::PACKET;
+    use super::packet::to_ntp;
+    use crate::Moment;
+
+    pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    pub(super) const NOW: u64 = 1_791_417_600_000_000_000;
+
+    pub(super) fn reply(origin: u64, receive: u64, transmit: u64) -> [u8; PACKET] {
+        let mut packet = [0; PACKET];
+        packet[0] = 0x24;
+        packet[1] = 2;
+        packet[4..8].copy_from_slice(&0x0000_8000u32.to_be_bytes());
+        packet[8..12].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        packet[24..32].copy_from_slice(&to_ntp(origin).to_be_bytes());
+        packet[32..40].copy_from_slice(&to_ntp(receive).to_be_bytes());
+        packet[40..48].copy_from_slice(&to_ntp(transmit).to_be_bytes());
+        packet
+    }
+
+    pub(super) fn moment(wall: u64, monotonic: u64, uncertainty: u64) -> Moment {
+        Moment {
+            wall,
+            monotonic,
+            uncertainty,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packet::Answer;
+    use super::*;
+    use crate::ntp::fixtures::{TestResult, moment};
+
+    #[test]
+    fn servers_vote_on_their_answers_moved_to_one_moment() -> TestResult {
+        let ms = 1_000_000;
+        let wall = 50_000_000_000;
+        let reply = |offset: i64, sent: Moment| Reply {
+            result: Ok(Answer {
+                sample: Sample {
+                    offset,
+                    bound: 10 * ms,
+                },
+                leap: None,
+                at: sent,
+            }),
+            authenticated: false,
+        };
+        let replies = vec![
+            reply(0, moment(wall, 0, 0)),
+            reply(0, moment(wall, 0, 0)),
+            reply(-50 * ms as i64, moment(wall + 50 * ms, 0, 0)),
+        ];
+        let servers = Servers::new(["a", "b", "c"]);
+        let mut peers: Vec<Peer> = (0..3).map(|_| Peer::default()).collect();
+        let mut asked: Vec<_> = servers
+            .list
+            .iter()
+            .zip(&mut peers)
+            .map(|(server, peer)| Asked { server, peer })
+            .collect();
+        let mut report = SyncReport::default();
+        let stamped = moment(wall + 50 * ms, 0, 0);
+        let sample = agree(&mut asked, replies, 0, stamped, &mut report);
+        assert!(report.falsetickers.is_empty(), "{report:?}");
+        assert_eq!(sample?.offset, -50 * ms as i64);
+        Ok(())
+    }
+}
