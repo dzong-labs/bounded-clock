@@ -7,7 +7,9 @@ clamped to `i64`, and the larger distance from it to either end, converted to
 `u64` or `u64::MAX` if it doesn't fit. `range` reads the sample back as
 `offset ± bound`.
 
-The sample contains every offset the interval does exactly when neither
+The inputs are assumed within `i128` range, since Rust's `low + high` is an
+`i128` add; every range made from an `i64` offset and a `u64` bound is. Under
+that, the sample contains every offset the interval does exactly when neither
 distance exceeds `u64::MAX`. That holds whenever one sample's range holds
 both ends, as it does for `select`'s interval, but fails for wider intervals.
 -/
@@ -70,17 +72,18 @@ theorem sampleBetween_contains {low high θ : Int} (h : OneRangeHolds low high)
   unfold middle clampI64 i64Min i64Max u64Max at *
   omega
 
-/-- An interval wider than two `u64::MAX` saturates the bound and loses an
+/-- An interval wider than twice `u64::MAX` saturates the bound and loses an
 end, even with no clamping. -/
-theorem wide_misses : ¬ InRange (sampleBetween (-u64Max - 1) u64Max) u64Max := by
-  unfold InRange
-  decide
+theorem wide_misses {low high : Int} (w : 2 * u64Max < high - low) :
+    ¬ InRange (sampleBetween low high) low ∨ ¬ InRange (sampleBetween low high) high := by
+  simp only [InRange, sampleBetween, toU64]
+  split <;> unfold middle clampI64 i64Min i64Max u64Max at * <;> omega
 
-/-- An interval past the `i64` range by more than `u64::MAX` loses an end to
-the clamp, even with no width. -/
-theorem clamped_misses :
-    ¬ InRange (sampleBetween (i64Max + u64Max + 1) (i64Max + u64Max + 1)) (i64Max + u64Max + 1) := by
-  unfold InRange
-  decide
+/-- A point past the `i64` range by more than `u64::MAX` loses itself to the
+clamp, even with no width. -/
+theorem clamped_misses {x : Int} (h : i64Max + u64Max < x ∨ x < i64Min - u64Max) :
+    ¬ InRange (sampleBetween x x) x := by
+  simp only [InRange, sampleBetween, toU64]
+  split <;> unfold middle clampI64 i64Min i64Max u64Max at * <;> omega
 
 end BoundedClock.Sample
