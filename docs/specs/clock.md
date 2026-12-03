@@ -56,7 +56,7 @@ From them:
 
 - Offset = ((T2 − T1) + (T3 − T4)) / 2, how far the client's clock is behind the server's. It assumes the request and the reply took equal time.
 - Round trip = (T4 − T1) − (T3 − T2), the time spent on the network.
-- Bound = round trip / 2 + root delay / 2 + root dispersion, which is RFC 5905's root distance. The server read its clock at some point during the round trip, so the offset is off by at most half the round trip. The root delay and root dispersion are the server's own uncertainty about actual time.
+- Bound = round trip / 2 + root delay / 2 + root dispersion + the server's precision. The first three are RFC 5905's root distance; the precision, 2^precision s, is the server's term in the peer dispersion of RFC 5905 §8, since its clock reads only that finely. §8's other terms are the client's: its frequency tolerance over the exchange, which the drift allowance covers from T1, and its own precision, which Linux's nanosecond clock reads keep below the 1 ns the bound already rounds to. The server read its clock at some point during the round trip, so the offset is off by at most half the round trip. The root delay and root dispersion are the server's own uncertainty about actual time. The round trip's half, the root distance and the precision each round up to whole nanoseconds, and 1 ns more covers the fractions of a nanosecond the server's timestamps lose in conversion, so rounding never narrows the bound.
 
 An exchange gives the range offset ± bound.
 
@@ -143,7 +143,7 @@ A clock whose reading misses actual time reverses the order of stamps without an
 5. **Drift and the window.** A sample's bound grows by the allowance over the time since it was taken, measured from the window within its baseline and 500 ppm past it, or 500 ppm when the window can't measure. A rate that wanders within the floor keeps every reading true; a sudden change gives `Drifted`. The window reads where its samples meet, holds eight, and restarts on a sample that disagrees. A failed resync keeps the window.
 6. **Faults.** Each fault is reported where [Faults](#faults) says, and counted by kind.
 7. **NTP arithmetic.** Timestamps convert between NTP and Unix time to the nanosecond in both eras, and offset, round trip and root distance follow [NTP](#ntp).
-8. **NTP replies.** Each refusal: an unsynchronized server, and an offset out of range. A datagram of the wrong length, not in server mode, or answering another request is passed over, unless NTS authenticated it, when it is refused. A server's clock that runs backwards gives no negative round trip.
+8. **NTP replies.** Each refusal: an unsynchronized server, a precision coarser than 2^−6 s (15.6 ms, the coarsest common tick), and an offset out of range. A datagram of the wrong length, not in server mode, or answering another request is passed over, unless NTS authenticated it, when it is refused. A server's clock that runs backwards gives no negative round trip.
 9. **Agreement.** The interval a majority covers is kept, a liar whose range overlaps the rest widens it rather than moves it, falsetickers up to the tolerance are dropped, and more fail the sync, as do fewer than three answers.
 10. **The synchronizer.** Parallel queries, Kiss-o'-Death, re-resolution, the leap indicator, and the refresher's interval and backoff.
 11. **NTS.** Key exchange, cookies, and refusal of a forged or altered reply.
@@ -216,12 +216,13 @@ The cases each class covers, at minimum.
 
 1. A property test asserts Unix to NTP to Unix is within 1 ns, for times across both eras.
 2. Times on both sides of 2036-02-07T06:28:16Z, when NTP's seconds wrap, read back in the right era.
-3. A 16.16 short of `0x0001_0000` is 1 s.
+3. Root delay / 2 + root dispersion, in 16.16 seconds, rounds up to whole nanoseconds, as does a precision: 2^−20 s is 954 ns.
 4. A reply from a server 5 s ahead, 10 ms out, 30 ms back and held 2 ms, gives an offset of 4,990 ms and a round trip of 40 ms.
+5. An exchange whose round trip is an odd number of nanoseconds still bounds the offset, and a property test asserts the bound holds every offset an exchange's timestamps allow.
 
 #### NTP replies
 
-1. A reply of 47 bytes, a client packet, a leap indicator of 3, stratum 0 and stratum 16 are each refused with their reason. Stratum 15 is accepted.
+1. A reply of 47 bytes, a client packet, a leap indicator of 3, stratum 0, stratum 16 and a precision of −5 or +127 are each refused with their reason. Stratum 15 and a precision of −6 are accepted.
 2. A reply whose origin isn't the request's transmit time is refused.
 3. A reply whose offset doesn't fit an `i64` is refused.
 4. A server that doesn't answer within the timeout is skipped, and a sync where none answers fails.
@@ -291,7 +292,7 @@ The cases each class covers, at minimum.
 ## References
 
 - Keith Marzullo. *Maintaining the Time in a Distributed System.* PhD thesis, Stanford University, 1984. Intersecting intervals from several time sources, and rejecting the ones that don't agree.
-- David L. Mills, Jim Martin, Jack Burbank and William Kasch. *Network Time Protocol Version 4: Protocol and Algorithms Specification.* RFC 5905, IETF, 2010. The four timestamps, root distance, the clock filter's window of samples, and the leap indicator (§7.3).
+- David L. Mills, Jim Martin, Jack Burbank and William Kasch. *Network Time Protocol Version 4: Protocol and Algorithms Specification.* RFC 5905, IETF, 2010. The four timestamps, root distance, precision in the peer dispersion (§8), the clock filter's window of samples, and the leap indicator (§7.3).
 - Denis Reilly, Harlan Stenn and Dieter Sibold. *Network Time Protocol Best Current Practices.* RFC 8633, BCP 223, IETF, 2019. Servers announce a leap second only on the last day of the month, and clients poll at least daily (§3.7).
 - Daniel Franke, Dieter Sibold, Kristof Teichel, Marcus Dansarie and Ragnar Sundblad. *Network Time Security for the Network Time Protocol.* RFC 8915, IETF, 2020. NTS key exchange, cookies and authenticated NTP.
 - James C. Corbett et al. "Spanner: Google's Globally-Distributed Database." *OSDI*, 2012. A clock that reads an interval containing actual time, and a wait until a time is certainly past.

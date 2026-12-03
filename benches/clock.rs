@@ -24,6 +24,7 @@ fn server() -> io::Result<SocketAddr> {
             let mut reply = [0; 48];
             reply[0] = 0x24;
             reply[1] = 2;
+            reply[3] = (-20i8).to_be_bytes()[0];
             reply[8..12].copy_from_slice(&655u32.to_be_bytes());
             reply[24..32].copy_from_slice(origin);
             reply[32..40].copy_from_slice(origin);

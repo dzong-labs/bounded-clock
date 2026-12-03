@@ -272,6 +272,7 @@ mod fixtures {
         let mut packet = [0; PACKET];
         packet[0] = 0x24;
         packet[1] = 2;
+        packet[3] = (-20i8).to_be_bytes()[0];
         packet[4..8].copy_from_slice(&0x0000_8000u32.to_be_bytes());
         packet[8..12].copy_from_slice(&0x0001_0000u32.to_be_bytes());
         packet[24..32].copy_from_slice(&to_ntp(origin).to_be_bytes());

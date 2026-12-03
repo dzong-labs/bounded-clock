@@ -56,6 +56,7 @@ fn server(address: &str, ahead: Vec<u32>) -> TestResult<SocketAddr> {
             let mut reply = [0; 48];
             reply[0] = 0x24;
             reply[1] = 2;
+            reply[3] = PRECISION;
             reply[8..12].copy_from_slice(&655u32.to_be_bytes());
             reply[24..32].copy_from_slice(&request[40..48]);
             reply[32..40].copy_from_slice(&now);
@@ -104,6 +105,7 @@ fn reply(request: &[u8; 48], answer: Answer) -> [u8; 48] {
     let mut reply = [0; 48];
     reply[0] = 0x24;
     reply[1] = 2;
+    reply[3] = PRECISION;
     reply[8..12].copy_from_slice(&655u32.to_be_bytes());
     reply[24..32].copy_from_slice(&request[40..48]);
     let mut now = sent;
@@ -165,7 +167,9 @@ fn silent() -> TestResult<(UdpSocket, SocketAddr)> {
     Ok((socket, address))
 }
 
-const DISPERSION: u64 = 9_994_506;
+const DISPERSION: u64 = 9_994_507 + 954;
+
+const PRECISION: u8 = (-20i8).to_be_bytes()[0];
 
 fn reads_ahead(clock: &impl Clock, ahead: u64) -> TestResult {
     let before = wall()? + ahead * SECOND;
@@ -365,7 +369,7 @@ fn an_ntp_clock_reads_its_time_source() -> TestResult {
     };
     assert!(reading(&clock)?.abs_diff(start + 3 * SECOND) <= 1);
     let now = clock.now()?;
-    assert_eq!(now.width(), 2 * DISPERSION);
+    assert_eq!(now.width(), 2 * DISPERSION + 2);
     time.advance(Duration::from_secs(1));
     assert!(reading(&clock)?.abs_diff(start + 4 * SECOND) <= 1);
     Ok(())
@@ -726,7 +730,7 @@ fn fewer_than_three_answers_fail_the_sync_and_are_reported() -> TestResult {
 fn a_status_reports_the_clock_without_counting_or_disturbing_it() -> TestResult {
     let (time, clock) = driven(3)?;
     let status = clock.status();
-    assert_eq!(status.width, Some(19_989_012));
+    assert_eq!(status.width, Some(19_990_924));
     assert_eq!(status.fault, None);
     assert_eq!(status.faults, FaultCounts::default());
     assert_eq!(status.since_sample, Some(Duration::ZERO));
@@ -904,7 +908,7 @@ fn a_step_during_a_sync_moves_actual_time_with_the_monotonic_clock() -> TestResu
             now.earliest.0 <= truth && truth <= now.latest.0,
             "{by}: {now:?}"
         );
-        assert!(now.width() <= 2 * DISPERSION, "{by}: {now:?}");
+        assert!(now.width() <= 2 * DISPERSION + 2, "{by}: {now:?}");
     }
     Ok(())
 }
