@@ -83,8 +83,8 @@ fn status(status: &ClockStatus) -> String {
             .map(|(server, code)| format!("{server} {}", String::from_utf8_lossy(code)))
             .collect();
         listed("kissed", &kissed);
-        if let Some(leap) = sync.leap {
-            parts.push(format!("leap second {leap:?}"));
+        if !sync.leaps.is_empty() {
+            parts.push(format!("leap second {:?}", sync.leaps));
         }
     }
     parts.join(" · ")

@@ -1,7 +1,7 @@
 ---
 title: Each input to the clock is trusted only as far as its source
 type: note
-summary: Time servers are trusted only as a majority, the network path and the resolver not at all, an NTS key exchange server only for its own cookies, and the host and the calling service in full.
+summary: Time servers are trusted for the time only as a majority and for a leap second one at a time, the network path and the resolver not at all, an NTS key exchange server only for its own cookies, and the host and the calling service in full.
 status: evolving
 created: 2026-12-02
 ---
@@ -14,7 +14,7 @@ A reading promises that true time lies between `earliest` and `latest`. The cloc
 | --- | --- | --- |
 | Network path | None | Delay, loss and reordering of every packet. Over plain NTP, the content of replies and Kiss-o'-Death packets too. |
 | Name resolver | None | Which addresses a server name resolves to, and how long a lookup takes. |
-| Time server | Only as part of a majority | Its own answer: the time, its root delay and dispersion, its leap indicator, and Kiss-o'-Death codes. |
+| Time server | For the time, only as part of a majority; for a leap second, alone | Its own answer: the time, its root delay and dispersion, and Kiss-o'-Death codes. Its leap indicator, which faults reads around a month's end but can't move a reading. |
 | NTS key exchange server | Only for its own association | The cookies, the NTP server and port it names, and the response's records, within the size limits. |
 | Calling service | Full | Which servers to ask, whether they use NTS, the trust roots, the resolver and the time source. |
 | Host | Full | The system and monotonic clocks, the kernel's error bound, and chrony or another time service. |
@@ -30,7 +30,7 @@ An attacker on the path can delay, drop or replay packets, and over plain NTP ca
 
 ## The name resolver
 
-A resolver can send a name to any address. Over NTS, the key exchange checks the server's certificate against the name, so a wrong address fails the exchange. Over plain NTP, a wrong address is one server's answer, outvoted like a forged one. A lookup that hangs holds at most three threads a name, and every query keeps its deadline.
+A resolver can send a name to any address. Over NTS, the key exchange checks the server's certificate against the name, so a wrong address fails the exchange. Over plain NTP, a wrong address is one server's answer, outvoted like a forged one. A lookup that hangs holds at most three threads a name in a server list, and every query keeps its deadline.
 
 ## Time servers
 

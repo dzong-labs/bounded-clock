@@ -5,7 +5,7 @@ use std::{
 
 use parking_lot::Mutex;
 
-use crate::{Clock, ClockFault, Nanos, Reading};
+use crate::{Clock, ClockFault, Leap, Nanos, Reading};
 
 use crate::{Moment, TimeSource};
 
@@ -219,6 +219,74 @@ pub(crate) struct Sample {
     pub(crate) bound: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kinds {
+    Inserted,
+    Deleted,
+    Either,
+}
+
+impl Kinds {
+    fn with(self, other: Self) -> Self {
+        if self == other { self } else { Self::Either }
+    }
+}
+
+impl From<Leap> for Kinds {
+    fn from(leap: Leap) -> Self {
+        match leap {
+            Leap::Insert => Self::Inserted,
+            Leap::Delete => Self::Deleted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct LeapSecond {
+    month_end: u64,
+    kinds: Kinds,
+}
+
+impl LeapSecond {
+    pub(crate) fn of_kinds(month_end: u64, kinds: &[Leap]) -> Option<Self> {
+        let kinds = kinds.iter().copied().map(Kinds::from).reduce(Kinds::with)?;
+        Some(Self { month_end, kinds })
+    }
+
+    pub(crate) fn last_second(&self) -> Nanos {
+        Nanos(self.month_end.saturating_sub(SECOND))
+    }
+
+    pub(crate) fn passed_by(&self, earliest: Nanos) -> bool {
+        let past = match self.kinds {
+            Kinds::Deleted => self.last_second(),
+            Kinds::Inserted | Kinds::Either => Nanos(self.month_end),
+        };
+        earliest >= past
+    }
+
+    fn joined(self, pending: Self) -> Self {
+        if self.month_end == pending.month_end {
+            Self {
+                kinds: self.kinds.with(pending.kinds),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    fn unix_steps(self) -> impl Iterator<Item = (Nanos, i128)> {
+        let second = i128::from(SECOND);
+        [
+            (self.kinds != Kinds::Deleted).then_some((self.last_second(), -second)),
+            (self.kinds != Kinds::Inserted).then_some((Nanos(self.month_end), second)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Taken {
     pub(crate) sample: Sample,
@@ -276,22 +344,78 @@ pub(crate) struct Sampled<T> {
     window: Mutex<Window>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Agreement {
+    AsIs,
+    Moved,
+    Both,
+    Neither,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Leaps {
+    pending: Option<LeapSecond>,
+    passed: Option<u64>,
+}
+
+impl Leaps {
+    fn may_be_past(&self, latest: Nanos) -> bool {
+        self.pending
+            .is_some_and(|leap| latest >= leap.last_second())
+    }
+
+    fn judge(
+        self,
+        fresh: &Taken,
+        announced: Option<LeapSecond>,
+        agrees_moved_by: impl Fn(i128) -> bool,
+    ) -> (Self, Agreement) {
+        let as_is = agrees_moved_by(0);
+        let moved = self
+            .pending
+            .into_iter()
+            .flat_map(LeapSecond::unix_steps)
+            .any(|(from, by)| fresh.latest() >= from && agrees_moved_by(by));
+        let agreement = match (as_is, moved) {
+            (true, false) => Agreement::AsIs,
+            (false, true) => Agreement::Moved,
+            (true, true) => Agreement::Both,
+            (false, false) => Agreement::Neither,
+        };
+        let past = agreement == Agreement::Moved
+            || self
+                .pending
+                .is_some_and(|pending| pending.passed_by(fresh.earliest()));
+        let passed = if past {
+            self.pending.map(|pending| pending.month_end)
+        } else {
+            self.passed
+        };
+        let pending = [announced, self.pending.filter(|_| !past)]
+            .into_iter()
+            .flatten()
+            .reduce(LeapSecond::joined)
+            .filter(|leap| passed != Some(leap.month_end));
+        (Self { pending, passed }, agreement)
+    }
+}
+
 #[derive(Debug)]
 struct Window {
     older: VecDeque<Taken>,
     newest: Taken,
     drift: Drift,
-    leap: Option<Nanos>,
+    leaps: Leaps,
 }
 
 impl Window {
-    fn of(older: VecDeque<Taken>, newest: Taken, leap: Option<Nanos>) -> Self {
+    fn of(older: VecDeque<Taken>, newest: Taken, leaps: Leaps) -> Self {
         let drift = Drift::of(older.iter().chain([&newest]));
         Self {
             older,
             newest,
             drift,
-            leap,
+            leaps,
         }
     }
 
@@ -307,10 +431,17 @@ impl<T: TimeSource> Sampled<T> {
         Self::taking(Taken { sample, at }, None, time)
     }
 
-    pub(crate) fn taking(first: Taken, leap: Option<Nanos>, time: T) -> Self {
+    pub(crate) fn taking(first: Taken, leap: Option<LeapSecond>, time: T) -> Self {
         Self {
             time,
-            window: Mutex::new(Window::of(VecDeque::new(), first, leap)),
+            window: Mutex::new(Window::of(
+                VecDeque::new(),
+                first,
+                Leaps {
+                    pending: leap,
+                    passed: None,
+                },
+            )),
         }
     }
 
@@ -333,37 +464,32 @@ impl<T: TimeSource> Sampled<T> {
         self.take(Taken { sample, at }, None)
     }
 
-    pub(crate) fn take(&self, fresh: Taken, leap: Option<Nanos>) -> Result<(), ClockFault> {
+    pub(crate) fn take(&self, fresh: Taken, leap: Option<LeapSecond>) -> Result<(), ClockFault> {
         let mut window = self.window.lock();
-        let maybe_past_leap = window.leap.is_some_and(|leap| fresh.latest() >= leap);
-        let certainly_past_leap = window.leap.is_some_and(|leap| fresh.earliest() >= leap);
-        let leap = leap.or(window.leap.filter(|_| !certainly_past_leap));
         let drift = window.drift;
-        let leap_slack = if maybe_past_leap {
-            i128::from(SECOND)
-        } else {
-            0
-        };
         let (mut samples, earlier): (VecDeque<Taken>, Vec<_>) = window
             .samples()
-            .filter_map(|taken| {
-                let (low, high) = taken.range(fresh.at, drift).ok()?;
-                Some((*taken, (low - leap_slack, high + leap_slack)))
-            })
+            .filter_map(|taken| Some((*taken, taken.range(fresh.at, drift).ok()?)))
             .unzip();
         let ours = fresh.range(fresh.at, drift)?;
-        let agrees = samples.is_empty() || meet(earlier.into_iter().chain([ours])).is_some();
-        if !agrees || maybe_past_leap {
+        let agrees_moved_by = |unix_step: i128| {
+            let moved = earlier
+                .iter()
+                .map(|&(low, high)| (low + unix_step, high + unix_step));
+            meet(moved.chain([ours])).is_some()
+        };
+        let (leaps, agreement) = window.leaps.judge(&fresh, leap, agrees_moved_by);
+        if agreement != Agreement::AsIs {
             samples.clear();
         }
         if samples.len() == WINDOW {
             samples.pop_front();
         }
-        *window = Window::of(samples, fresh, leap);
-        if agrees {
-            Ok(())
-        } else {
+        *window = Window::of(samples, fresh, leaps);
+        if agreement == Agreement::Neither {
             Err(ClockFault::Drifted)
+        } else {
+            Ok(())
         }
     }
 
@@ -377,7 +503,7 @@ impl<T: TimeSource> Sampled<T> {
             .filter_map(|taken| taken.range(now, drift).ok());
         let (low, high) = meet(ranges).ok_or(ClockFault::Drifted)?;
         let reading = spanning(low, high)?;
-        if window.leap.is_some_and(|leap| reading.latest >= leap) {
+        if window.leaps.may_be_past(reading.latest) {
             return Err(ClockFault::Unsynchronized);
         }
         Ok(reading)
@@ -802,74 +928,181 @@ mod tests {
         Ok(())
     }
 
+    struct Leaping {
+        time: std::sync::Arc<crate::ManualTime>,
+        sampled: Sampled<std::sync::Arc<crate::ManualTime>>,
+    }
+
+    impl Leaping {
+        fn before(leap: LeapSecond) -> Self {
+            let time = std::sync::Arc::new(crate::ManualTime::new(5_000 * MS));
+            let first = Taken {
+                sample: sample(0, MS),
+                at: time.moment(),
+            };
+            let sampled = Sampled::taking(first, Some(leap), time.clone());
+            Self { time, sampled }
+        }
+
+        fn take_after(
+            &self,
+            millis: u64,
+            offset: i64,
+            bound: u64,
+            announced: Option<LeapSecond>,
+        ) -> Result<(), ClockFault> {
+            self.time.advance(Duration::from_millis(millis));
+            let fresh = Taken {
+                sample: sample(offset * MS as i64, bound * MS),
+                at: self.time.moment(),
+            };
+            self.sampled.take(fresh, announced)
+        }
+
+        fn holds(&self, millis: u64) -> TestResult<bool> {
+            let now = self.sampled.now()?;
+            Ok((now.earliest.0..=now.latest.0).contains(&(millis * MS)))
+        }
+
+        fn unsynchronized(&self) -> bool {
+            self.sampled.now() == Err(ClockFault::Unsynchronized)
+        }
+    }
+
+    const INSERT: &[Leap] = &[Leap::Insert];
+    const DELETE: &[Leap] = &[Leap::Delete];
+    const EITHER: &[Leap] = &[Leap::Insert, Leap::Delete];
+
+    fn leap(month_end: u64, kinds: &[Leap]) -> TestResult<LeapSecond> {
+        Ok(LeapSecond::of_kinds(month_end, kinds).ok_or("a leap")?)
+    }
+
     #[test]
     fn a_window_wont_read_once_true_time_may_be_past_a_leap_second() -> TestResult {
-        let time = std::sync::Arc::new(crate::ManualTime::new(5_000 * MS));
-        let taken = |at| Taken {
-            sample: sample(0, MS),
-            at,
-        };
-        let sampled = Sampled::taking(
-            taken(time.moment()),
-            Some(Nanos(5_001 * MS + 1)),
-            time.clone(),
-        );
-        assert!(sampled.now().is_ok());
-        let sampled = Sampled::taking(taken(time.moment()), Some(Nanos(5_001 * MS)), time.clone());
-        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
-        sampled.take(taken(time.moment()), None)?;
-        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
-        time.advance(Duration::from_millis(1));
-        sampled.take(taken(time.moment()), None)?;
-        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
-        time.advance(Duration::from_millis(1));
-        sampled.take(taken(time.moment()), None)?;
-        assert!(sampled.now().is_ok());
+        let leaping = Leaping::before(leap(6_001 * MS + 1, INSERT)?);
+        assert!(leaping.sampled.now().is_ok());
+        let leaping = Leaping::before(leap(6_001 * MS, INSERT)?);
+        assert!(leaping.unsynchronized());
+        for millis in [0, 1, 1] {
+            leaping.take_after(millis, 0, 1, None)?;
+            assert!(leaping.unsynchronized());
+        }
+        leaping.take_after(1_000, 0, 1, None)?;
+        assert!(leaping.sampled.now().is_ok());
         Ok(())
     }
 
     #[test]
-    fn a_sample_past_a_leap_second_replaces_the_window_excusing_only_the_leap() -> TestResult {
-        let time = std::sync::Arc::new(crate::ManualTime::new(5_000 * MS));
-        let taken = |offset, at| Taken {
-            sample: sample(offset, MS),
-            at,
-        };
-        let sampled = Sampled::taking(
-            taken(0, time.moment()),
-            Some(Nanos(6_000 * MS)),
-            time.clone(),
-        );
-        time.advance(Duration::from_secs(3));
-        let slewing = -1_000 * MS as i64;
-        sampled.take(taken(slewing, time.moment()), None)?;
-        let now = sampled.now()?;
-        assert!(
-            now.earliest.0 <= 7_000 * MS && 7_000 * MS <= now.latest.0,
-            "{now:?}"
-        );
-        let sampled = Sampled::taking(
-            taken(0, time.moment()),
-            Some(Nanos(9_000 * MS)),
-            time.clone(),
-        );
-        time.advance(Duration::from_secs(2));
-        let straddling = Taken {
-            sample: sample(-999 * MS as i64, 2 * MS),
-            at: time.moment(),
-        };
-        sampled.take(straddling, None)?;
-        assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
-        let sampled = Sampled::taking(
-            taken(0, time.moment()),
-            Some(Nanos(9_000 * MS)),
-            time.clone(),
-        );
-        time.advance(Duration::from_secs(3));
-        assert_eq!(
-            sampled.take(taken(-30_000 * MS as i64, time.moment()), None),
-            Err(ClockFault::Drifted)
-        );
+    fn no_reading_before_an_inserted_leap_reaches_the_second_unix_time_repeats() -> TestResult {
+        let leaping = Leaping::before(leap(7_000 * MS, INSERT)?);
+        leaping.time.advance(Duration::from_millis(998));
+        assert!(leaping.sampled.now()?.latest < Nanos(6_000 * MS));
+        leaping.time.advance(Duration::from_millis(1));
+        assert!(leaping.unsynchronized());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_in_an_inserted_leaps_repeated_second_replaces_the_window() -> TestResult {
+        let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
+        leaping.take_after(1_500, -1_000, 1, None)?;
+        assert!(leaping.holds(5_500)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_after_a_deleted_leap_replaces_the_window() -> TestResult {
+        let leaping = Leaping::before(leap(7_000 * MS, DELETE)?);
+        leaping.take_after(1_500, 1_000, 1, None)?;
+        assert!(leaping.holds(7_500)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_leap_excuses_only_the_second_it_moves_unix_time() -> TestResult {
+        let drifted = Err(ClockFault::Drifted);
+        let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
+        assert_eq!(leaping.take_after(3_000, -30_000, 1, None), drifted);
+        let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
+        assert_eq!(leaping.take_after(800, 900, 400, None), drifted);
+        let leaping = Leaping::before(leap(7_000 * MS, DELETE)?);
+        assert_eq!(leaping.take_after(1_500, -1_000, 1, None), drifted);
+        let leaping = Leaping::before(leap(60_000 * MS, INSERT)?);
+        assert_eq!(leaping.take_after(1_000, -1_000, 1, None), drifted);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_that_cannot_tell_keeps_the_leap_and_only_itself() -> TestResult {
+        let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
+        leaping.take_after(1_500, -500, 600, None)?;
+        assert!(leaping.unsynchronized());
+        leaping.take_after(0, -1_000, 1, None)?;
+        assert!(leaping.unsynchronized());
+        leaping.take_after(600, -1_000, 1, None)?;
+        assert!(leaping.holds(6_100)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_certainly_past_a_leap_that_never_came_keeps_the_window() -> TestResult {
+        let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
+        leaping.take_after(1_500, 0, 1, None)?;
+        assert!(leaping.sampled.now().is_ok());
+        assert_eq!(leaping.sampled.window.lock().older.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn leaps_join_their_kinds_within_a_month() -> TestResult {
+        let either = leap(7_000 * MS, EITHER)?;
+        assert_eq!(either.last_second(), Nanos(6_000 * MS));
+        assert!(!either.passed_by(Nanos(7_000 * MS - 1)));
+        assert!(either.passed_by(Nanos(7_000 * MS)));
+        assert_eq!(LeapSecond::of_kinds(7_000 * MS, &[]), None);
+        let inserted = leap(7_000 * MS, INSERT)?;
+        let deleted = leap(7_000 * MS, DELETE)?;
+        assert_eq!(deleted.joined(inserted), either);
+        assert_eq!(deleted.joined(deleted), deleted);
+        let later = leap(9_000 * MS, INSERT)?;
+        assert_eq!(later.joined(inserted), later);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_announcements_clear_only_once_past_either_way() -> TestResult {
+        let either = leap(7_000 * MS, EITHER)?;
+        let leaping = Leaping::before(either);
+        leaping.time.advance(Duration::from_millis(1_000));
+        assert!(leaping.unsynchronized());
+        leaping.take_after(500, 1_000, 1, None)?;
+        assert!(leaping.holds(7_500)?);
+        let leaping = Leaping::before(either);
+        leaping.take_after(2_500, -1_000, 1, None)?;
+        assert!(leaping.holds(6_500)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_announcing_the_other_kind_joins_the_pending_leap() -> TestResult {
+        let leaping = Leaping::before(leap(7_000 * MS, INSERT)?);
+        leaping.take_after(0, 0, 1, Some(leap(7_000 * MS, DELETE)?))?;
+        leaping.take_after(1_500, 0, 1, None)?;
+        assert!(leaping.unsynchronized());
+        Ok(())
+    }
+
+    #[test]
+    fn a_passed_leap_still_announced_is_not_noted_again() -> TestResult {
+        let inserted = leap(6_000 * MS, INSERT)?;
+        let leaping = Leaping::before(inserted);
+        leaping.take_after(1_500, -1_000, 1, Some(inserted))?;
+        leaping.take_after(200, -1_000, 1, Some(inserted))?;
+        leaping.time.advance(Duration::from_millis(1_000));
+        assert!(leaping.sampled.now().is_ok());
+        leaping.take_after(0, -1_000, 1, Some(leap(9_000 * MS, INSERT)?))?;
+        leaping.time.advance(Duration::from_millis(2_500));
+        assert!(leaping.unsynchronized());
         Ok(())
     }
 

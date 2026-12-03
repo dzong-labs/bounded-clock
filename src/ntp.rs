@@ -22,7 +22,7 @@ use crate::{
     refresher,
     servers::{Lookups, Server},
     status::Faults,
-    wall::{self, SECOND, Sample, Sampled, Taken},
+    wall::{self, LeapSecond, SECOND, Sample, Sampled, Taken},
 };
 
 const UNIX_EPOCH_SECONDS: i128 = 2_208_988_800;
@@ -40,7 +40,7 @@ const MAX_POLL: u64 = (1 << 17) * SECOND;
 
 const MAX_REPLY: usize = u16::MAX as usize;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Leap {
     Insert,
     Delete,
@@ -75,7 +75,7 @@ pub struct SyncReport {
     pub kissed: Vec<(String, [u8; 4])>,
     pub denied: Vec<String>,
     pub overridden: Vec<String>,
-    pub leap: Option<Leap>,
+    pub leaps: Vec<Leap>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,7 +157,7 @@ impl<T: TimeSource> NtpClock<T> {
         let mut peers: Vec<Peer> = servers.list.iter().map(|_| Peer::default()).collect();
         let (taken, report) = sync(&servers, &mut peers, &time);
         let taken = taken?;
-        let leap = leap_at(report.leap, taken);
+        let leap = leap_at(&report.leaps, taken);
         Ok(Self {
             servers,
             peers: Mutex::new(peers),
@@ -171,13 +171,12 @@ impl<T: TimeSource> NtpClock<T> {
     pub fn resync(&self) -> Result<(), ClockError> {
         let mut peers = self.peers.lock();
         let (taken, report) = sync(&self.servers, &mut peers, self.sampled.time());
-        let announced = report.leap;
+        let synced = taken.map(|taken| (taken, leap_at(&report.leaps, taken)));
         *self.last.lock() = report;
-        let Ok(taken) = taken else {
+        let Ok((taken, leap)) = synced else {
             self.failed_syncs.fetch_add(1, Ordering::Relaxed);
-            return taken.map(|_| ());
+            return synced.map(|_| ());
         };
-        let leap = leap_at(announced, taken);
         Ok(self.faults.record(self.sampled.take(taken, leap))?)
     }
 
@@ -206,17 +205,12 @@ impl<T: TimeSource> Clock for NtpClock<T> {
     }
 }
 
-fn leap_at(announced: Option<Leap>, taken: Taken) -> Option<Nanos> {
-    let earliest = taken.earliest().0;
-    let end = end_of_month(earliest);
-    let just_past_a_month_end = end_of_month(earliest.saturating_sub(DAY)) != end;
-    if just_past_a_month_end {
-        return None;
-    }
-    announced.map(|leap| match leap {
-        Leap::Insert => Nanos(end),
-        Leap::Delete => Nanos(end - SECOND),
-    })
+fn leap_at(announced: &[Leap], taken: Taken) -> Option<LeapSecond> {
+    let earliest = taken.earliest();
+    let end = end_of_month(earliest.0);
+    let on_the_last_day = end - earliest.0 <= DAY;
+    let leap = LeapSecond::of_kinds(end, announced)?;
+    (on_the_last_day && !leap.passed_by(earliest)).then_some(leap)
 }
 
 #[derive(Debug, Default)]
@@ -368,19 +362,23 @@ fn agree(
     let ranges: Vec<_> = answers.iter().map(|(_, sample, _)| range(sample)).collect();
     let agreeing = majority(&ranges).ok_or(ClockError::Disagree)?;
     let mut samples = Vec::new();
-    let mut leaps = Vec::new();
+    let mut announced = Vec::new();
     for (at, (name, sample, leap)) in answers.into_iter().enumerate() {
         if agreeing.contains(&at) {
             samples.push(sample);
-            leaps.extend(leap);
+            announced.extend(leap);
         } else {
             report.falsetickers.push(name);
         }
     }
-    report.leap = [Leap::Insert, Leap::Delete]
-        .into_iter()
-        .find(|&kind| leaps.iter().filter(|&&leap| leap == kind).count() * 2 > samples.len());
+    report.leaps = heeding_any(announced);
     intersect(&samples)
+}
+
+fn heeding_any(mut announced: Vec<Leap>) -> Vec<Leap> {
+    announced.sort();
+    announced.dedup();
+    announced
 }
 
 fn range(sample: &Sample) -> (i128, i128) {
@@ -1392,28 +1390,35 @@ mod tests {
     }
 
     #[test]
-    fn a_leap_second_is_noted_where_unix_time_repeats_or_skips_a_second() {
-        let taken_at = |wall, offset, bound| Taken {
-            sample: Sample { offset, bound },
-            at: moment(unix(wall), 0, 0),
+    fn a_leap_second_is_noted_only_on_the_last_day_of_its_month() {
+        let month_end = 1_798_761_600;
+        let taken_at = |seconds, bound| Taken {
+            sample: Sample { offset: 0, bound },
+            at: moment(unix(seconds), 0, 0),
         };
-        let taken = taken_at(1_798_761_599, 2 * DAY as i64, 0);
-        assert_eq!(leap_at(None, taken), None);
+        let last_day = taken_at(month_end - 3_600, 0);
+        assert_eq!(leap_at(&[], last_day), None);
+        let inserted = LeapSecond::of_kinds(unix(month_end), &[Leap::Insert]);
+        let deleted = LeapSecond::of_kinds(unix(month_end), &[Leap::Delete]);
+        assert_eq!(leap_at(&[Leap::Insert], last_day), inserted);
+        assert_eq!(leap_at(&[Leap::Delete], last_day), deleted);
+        let a_day_out = taken_at(month_end - 86_400, 0);
+        assert_eq!(leap_at(&[Leap::Insert], a_day_out), inserted);
+        let earlier = taken_at(month_end - 86_401, 0);
+        assert_eq!(leap_at(&[Leap::Insert], earlier), None);
+        let next_month = taken_at(month_end + 1, 0);
+        assert_eq!(leap_at(&[Leap::Insert], next_month), None);
+        let straddling = taken_at(month_end + 1, 2 * SECOND);
+        assert_eq!(leap_at(&[Leap::Insert], straddling), inserted);
+        let repeated = taken_at(month_end - 1, 0);
+        assert_eq!(leap_at(&[Leap::Insert], repeated), inserted);
+        assert_eq!(leap_at(&[Leap::Delete], repeated), None);
+        let both = leap_at(&[Leap::Delete, Leap::Insert], last_day);
         assert_eq!(
-            leap_at(Some(Leap::Insert), taken),
-            Some(Nanos(unix(1_801_440_000)))
+            both.map(|leap| leap.last_second()),
+            Some(Nanos(unix(month_end - 1)))
         );
-        assert_eq!(
-            leap_at(Some(Leap::Delete), taken),
-            Some(Nanos(unix(1_801_439_999)))
-        );
-        let just_after = taken_at(1_798_761_599, 2 * SECOND as i64, 0);
-        assert_eq!(leap_at(Some(Leap::Insert), just_after), None);
-        let maybe_before = taken_at(1_798_761_599, 2 * SECOND as i64, 3 * SECOND);
-        assert_eq!(
-            leap_at(Some(Leap::Insert), maybe_before),
-            Some(Nanos(unix(1_798_761_600)))
-        );
+        assert!(leap_at(&[Leap::Delete, Leap::Insert], repeated).is_some());
     }
 
     #[test]
