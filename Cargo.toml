@@ -8,8 +8,9 @@ repository = "https://github.com/dzong-labs/bounded-clock"
 exclude = ["/.github", "/.githooks", "/.vscode", "/docs", "/fuzz", "/scripts"]
 
 [lints.rust]
-# cargo-fuzz builds with --cfg fuzzing, which exposes the fuzz entry points.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+# cargo-fuzz builds with --cfg fuzzing, which exposes the fuzz entry points;
+# cargo kani builds with --cfg kani, which exposes the proof harnesses.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(kani)"] }
 # Not forbid: adjtimex and clock_gettime(CLOCK_BOOTTIME) have no safe
 # equivalent, so the two functions that call them opt in with #[expect].
 unsafe_code = "deny"

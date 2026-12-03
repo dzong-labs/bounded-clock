@@ -40,6 +40,16 @@ git config core.hooksPath .githooks
 
 The prepare-commit-msg hook signs off each commit. The pre-push hook needs `cargo-llvm-cov`, `cargo-audit` and `cargo-deny`. The Linux clock compiles only on Linux, and CI runs mutation testing there: `scripts/linux.sh` runs clippy, the tests or `cargo mutants` locally in podman.
 
+## Proofs
+
+The Lean proofs build as [proofs/README.md](proofs/README.md) says. Kani doesn't run on Windows, so `scripts/linux.sh` runs its harnesses in podman. Install Kani into the container's tools volume once, then run it:
+
+```sh
+scripts/linux.sh install --locked --root /tools kani-verifier@0.68.0
+scripts/linux.sh kani setup
+scripts/linux.sh kani
+```
+
 ## Tests
 
 Tests come with the change, written first where you can. New behaviour gets tests of that behaviour, and a bug fix gets a test that fails without the fix. [The clock's spec](docs/specs/clock.md#required-tests) lists the classes of test each clock requires, and a change keeps every class covered. A pull request that adds functionality without tests won't merge.

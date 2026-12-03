@@ -113,6 +113,82 @@ fn sample_between(low: i128, high: i128) -> Sample {
     }
 }
 
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    // Only the order of ends and points matters, and i8 holds every order of
+    // these few; i128 values take four ranges past ten minutes.
+    fn any() -> i128 {
+        kani::any::<i8>().into()
+    }
+
+    fn any_ranges<const N: usize>() -> [(i128, i128); N] {
+        core::array::from_fn(|_| {
+            let (low, high) = (any(), any());
+            kani::assume(low <= high);
+            (low, high)
+        })
+    }
+
+    fn covered(ranges: &[(i128, i128)], point: i128) -> bool {
+        let coverage = ranges
+            .iter()
+            .filter(|&&(low, high)| low <= point && point <= high)
+            .count();
+        ranges.len() / 2 + 1 <= coverage
+    }
+
+    fn select_spans_exactly_the_points_a_majority_covers<const N: usize>() {
+        let ranges = any_ranges::<N>();
+        let point = any();
+        if let Some((low, high)) = select(&ranges) {
+            assert!(covered(&ranges, low) && covered(&ranges, high));
+            assert!(!covered(&ranges, point) || (low <= point && point <= high));
+        } else {
+            assert!(!covered(&ranges, point));
+        }
+    }
+
+    fn holds_a_majority_point_is_the_model<const N: usize>() {
+        let ranges = any_ranges::<N>();
+        let (from, to) = (any(), any());
+        let model = ranges
+            .iter()
+            .map(|&(low, _)| low)
+            .filter(|&low| from <= low && low <= to)
+            .chain([from])
+            .any(|point| covered(&ranges, point));
+        assert_eq!(holds_a_majority_point(&ranges, (from, to)), model);
+        let point = any();
+        assert!(!(from <= point && point <= to && covered(&ranges, point)) || model);
+    }
+
+    macro_rules! harnesses {
+        ($($n:literal, $unwind:literal: $select:ident, $holds:ident;)*) => {$(
+            #[kani::proof]
+            #[kani::unwind($unwind)]
+            fn $select() {
+                select_spans_exactly_the_points_a_majority_covers::<$n>();
+            }
+
+            #[kani::proof]
+            #[kani::unwind($unwind)]
+            fn $holds() {
+                holds_a_majority_point_is_the_model::<$n>();
+            }
+        )*};
+    }
+
+    harnesses! {
+        1, 3: select_1, holds_1;
+        2, 5: select_2, holds_2;
+        3, 7: select_3, holds_3;
+        4, 9: select_4, holds_4;
+        5, 11: select_5, holds_5;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::{collection::vec, prelude::*};
