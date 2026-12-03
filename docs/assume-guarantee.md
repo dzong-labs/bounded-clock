@@ -39,11 +39,11 @@ G6. **Wait faults.** If `wait u` resolves `Err`, the clock faulted at some insta
 
 G7. **Monotone earliest per clock.** For calls `c₁`, `c₂` on the same clock with `ret c₁ ≤ inv c₂`, both `Ok`, `r₂.earliest ≥ r₁.earliest`. The clock enforces it by never returning an `earliest` below the highest it has returned. On UTC, it resets that floor when it syncs after a leap, since actual time repeats a second there. Rests on G2 and A1. Uses: 2, 3, 5.
 
-G8. **Passed stays passed per clock.** If `wait u` on a clock resolves `Ok`, every later `Ok` reading on that clock, from a call with `inv c ≥ res w`, has `r.earliest > u`. Follows from G4 and G7. Uses: 2, 5.
+G8. **Passed stays passed per clock.** If `wait u` on a clock resolves `Ok`, every later `Ok` reading on that clock, from a call with `inv c ≥ res w`, has `r.earliest > u`. Follows from G7 and the wait resolving only on a reading of that clock whose `earliest` is past `u`. Uses: 2, 5.
 
 G9. **Cross-machine consistency.** For honest clocks on any machines, calls `c₁`, `c₂` with `ret c₁ ≤ inv c₂`, both `Ok`: `r₁.earliest ≤ r₂.latest`. No later honest reading anywhere calls a moment not yet arrived after an earlier one called it passed. Follows from G2 on both clocks and A1. Uses: 2, 3, 4.
 
-G10. **Ordering.** For honest clocks on any machines, calls `c₁`, `c₂`, both `Ok`: if `r₁.latest < r₂.earliest`, then `ret c₁ < inv c₂`. Follows from G2 and A1. Uses: 4.
+G10. **Ordering.** For honest clocks on any machines, calls `c₁`, `c₂`, both `Ok`: if `r₁.latest < r₂.earliest`, then the instant `c₁` measured precedes the one `c₂` measured, so `inv c₁ < ret c₂`. The calls themselves may overlap, since each reading brackets only one instant of its call. Follows from G2 and A1. Uses: 4.
 
 G11. **Commit-wait.** Let `s` be any `Nanos`. If `wait s` on an honest clock resolves `Ok` at `res w`, then every `Ok` reading from a call `c` on any honest clock with `inv c ≥ res w` has `r.latest > s`. With `s` taken as the `latest` of the writer's reading, every write that starts after the acknowledgement stamps later. Follows from G2, G4 and A1. Uses: 1, 5.
 
@@ -105,7 +105,7 @@ E2. **Zero-width reading.** `r.earliest = r.latest = x`. G1 allows it. Moment `x
 
 E3. **Reading edge equals the moment.** `r.earliest = x`: `x` has not certainly passed. `r.latest = x`: `x` has not certainly not arrived. Tests G3.
 
-E4. **Touching readings.** `r₁.latest = r₂.earliest`. G10 does not apply; the calls may overlap, since two instants can share a nanosecond. Tests G10's strictness.
+E4. **Touching readings.** `r₁.latest = r₂.earliest`. G10 does not apply: the measured instants may share a nanosecond or come in either order. Tests G10's strictness.
 
 E5. **Wait for a moment already passed.** `wait u` where the first reading has `r.earliest > u`. Resolves `Ok` on first poll. Tests G5.
 
