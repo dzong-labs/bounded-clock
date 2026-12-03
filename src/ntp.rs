@@ -360,19 +360,17 @@ fn agree(
         });
     }
     let ranges: Vec<_> = answers.iter().map(|(_, sample, _)| range(sample)).collect();
-    let agreeing = majority(&ranges).ok_or(ClockError::Disagree)?;
-    let mut samples = Vec::new();
+    let (low, high) = select(&ranges).ok_or(ClockError::Disagree)?;
     let mut announced = Vec::new();
-    for (at, (name, sample, leap)) in answers.into_iter().enumerate() {
-        if agreeing.contains(&at) {
-            samples.push(sample);
+    for ((name, _, leap), &range) in answers.into_iter().zip(&ranges) {
+        if holds_a_majority_point(&ranges, range) {
             announced.extend(leap);
         } else {
             report.falsetickers.push(name);
         }
     }
     report.leaps = heeding_any(announced);
-    intersect(&samples)
+    Ok(sample_between(low, high))
 }
 
 fn heeding_any(mut announced: Vec<Leap>) -> Vec<Leap> {
@@ -387,20 +385,60 @@ fn range(sample: &Sample) -> (i128, i128) {
     (offset - bound, offset + bound)
 }
 
-fn majority(ranges: &[(i128, i128)]) -> Option<Vec<usize>> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Edge {
+    Low,
+    High,
+}
+
+fn majority_of(ranges: &[(i128, i128)]) -> usize {
+    ranges.len() / 2 + 1
+}
+
+fn holds_a_majority_point(ranges: &[(i128, i128)], (from, to): (i128, i128)) -> bool {
+    let majority = majority_of(ranges);
     let covering = |point: i128| {
         ranges
             .iter()
-            .enumerate()
-            .filter(|&(_, &(low, high))| low <= point && point <= high)
-            .map(|(at, _)| at)
-            .collect::<Vec<_>>()
+            .filter(|r| r.0 <= point && point <= r.1)
+            .count()
     };
-    let (point, count) = ranges
+    ranges
         .iter()
-        .map(|&(low, _)| (low, covering(low).len()))
-        .min_by_key(|&(point, count)| (std::cmp::Reverse(count), point))?;
-    (count * 2 > ranges.len()).then(|| covering(point))
+        .map(|&(edge, _)| edge)
+        .filter(|edge| (from..=to).contains(edge))
+        .chain([from])
+        .any(|point| covering(point) >= majority)
+}
+
+fn select(ranges: &[(i128, i128)]) -> Option<(i128, i128)> {
+    let majority = majority_of(ranges);
+    let mut edges: Vec<_> = ranges
+        .iter()
+        .flat_map(|&(low, high)| [(low, Edge::Low), (high, Edge::High)])
+        .collect();
+    edges.sort_unstable();
+    let low = reached(edges.iter(), Edge::Low, majority)?;
+    let high = reached(edges.iter().rev(), Edge::High, majority)?;
+    Some((low, high))
+}
+
+fn reached<'e>(
+    mut edges: impl Iterator<Item = &'e (i128, Edge)>,
+    opening: Edge,
+    majority: usize,
+) -> Option<i128> {
+    let mut covering = 0usize;
+    edges
+        .find(|&&(_, edge)| {
+            if edge == opening {
+                covering += 1;
+            } else {
+                covering -= 1;
+            }
+            covering >= majority
+        })
+        .map(|&(at, _)| at)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -786,16 +824,13 @@ fn from_ntp(stamp: u64, near: u64) -> i128 {
     seconds * NANOS + ((i128::from(stamp & 0xffff_ffff) * NANOS) >> 32)
 }
 
-fn intersect(samples: &[Sample]) -> Result<Sample, ClockError> {
-    if samples.is_empty() {
-        return Err(ClockError::NoServers);
+fn sample_between(low: i128, high: i128) -> Sample {
+    let offset = wall::clamp_i64((low + high).div_euclid(2));
+    let middle = i128::from(offset);
+    Sample {
+        offset,
+        bound: u64::try_from((high - middle).max(middle - low)).unwrap_or(u64::MAX),
     }
-    let (low, high) = wall::meet(samples.iter().map(range)).ok_or(ClockError::Disagree)?;
-    let middle = (low + high).div_euclid(2);
-    Ok(Sample {
-        offset: wall::clamp_i64(middle),
-        bound: u64::try_from(high - middle).unwrap_or(u64::MAX),
-    })
 }
 
 #[cfg(test)]
@@ -812,47 +847,77 @@ mod tests {
 
     const LATER: u64 = 4_102_444_800_000_000_000;
 
-    fn samples() -> impl Strategy<Value = Vec<Sample>> {
-        let sample = (
-            -1_000_000_000_000i64..1_000_000_000_000,
-            0u64..10_000_000_000,
-        )
-            .prop_map(|(offset, bound)| Sample { offset, bound });
-        vec(sample, 1..6)
-    }
-
     proptest! {
         #[test]
-        fn the_majority_shares_a_point_and_doesnt_depend_on_order(
+        fn the_selection_spans_every_point_a_majority_covers_and_no_other_edge(
             ranges in vec((-1_000i128..1_000, 0i128..500), 1..8),
         ) {
             let ranges: Vec<_> = ranges.into_iter().map(|(at, bound)| (at - bound, at + bound)).collect();
+            let majority = ranges.len() / 2 + 1;
+            let covering = |point: i128| ranges.iter().filter(|r| r.0 <= point && point <= r.1).count();
+            let covered: Vec<i128> = ranges
+                .iter()
+                .flat_map(|&(low, high)| [low, high])
+                .filter(|&edge| covering(edge) >= majority)
+                .collect();
             let mut reversed = ranges.clone();
             reversed.reverse();
-            let kept = |ranges: &[(i128, i128)], indices: Option<Vec<usize>>| {
-                indices.map(|indices| {
-                    let mut kept: Vec<_> = indices.into_iter().filter_map(|at| ranges.get(at).copied()).collect();
-                    kept.sort_unstable();
-                    kept
-                })
-            };
-            let forward = kept(&ranges, majority(&ranges));
-            prop_assert_eq!(&forward, &kept(&reversed, majority(&reversed)));
-            let most = ranges
-                .iter()
-                .map(|&(low, _)| ranges.iter().filter(|r| r.0 <= low && low <= r.1).count())
-                .max()
-                .unwrap_or_default();
-            match forward {
-                Some(kept) => {
-                    prop_assert_eq!(kept.len(), most);
-                    prop_assert!(most * 2 > ranges.len());
-                    let low = kept.iter().map(|r| r.0).max();
-                    let high = kept.iter().map(|r| r.1).min();
-                    prop_assert!(low.is_some() && low <= high);
+            prop_assert_eq!(select(&ranges), select(&reversed));
+            match select(&ranges) {
+                Some((low, high)) => {
+                    prop_assert_eq!(covered.iter().min(), Some(&low));
+                    prop_assert_eq!(covered.iter().max(), Some(&high));
                 }
-                None => prop_assert!(most * 2 <= ranges.len()),
+                None => prop_assert!(covered.is_empty()),
             }
+        }
+
+        #[test]
+        fn the_selection_holds_a_time_most_servers_hold_whatever_the_rest_say(
+            actual in -1_000i128..1_000,
+            honest in vec((0i128..500, 0i128..500), 1..5),
+            lying in vec((-2_000i128..2_000, 0i128..500), 0..4),
+        ) {
+            let lying = lying.into_iter().take(honest.len().saturating_sub(1));
+            let ranges: Vec<_> = honest
+                .iter()
+                .map(|&(below, above)| (actual - below, actual + above))
+                .chain(lying.map(|(at, bound)| (at - bound, at + bound)))
+                .collect();
+            let Some((low, high)) = select(&ranges) else {
+                return Err(TestCaseError::fail("a majority holds the actual time"));
+            };
+            prop_assert!(low <= actual && actual <= high, "{ranges:?} gave {low}..={high}");
+            for &honest in ranges.iter().take(honest.len()) {
+                prop_assert!(holds_a_majority_point(&ranges, honest), "{honest:?} named a falseticker");
+            }
+        }
+
+        #[test]
+        fn a_falseticker_holds_no_point_a_majority_covers(
+            ranges in vec((-50i128..50, 0i128..30), 1..8),
+            asked in (-80i128..80, 0i128..30),
+        ) {
+            let ranges: Vec<_> = ranges.into_iter().map(|(at, bound)| (at - bound, at + bound)).collect();
+            let (from, to) = (asked.0 - asked.1, asked.0 + asked.1);
+            let majority = majority_of(&ranges);
+            let any_point = (from..=to)
+                .any(|point| ranges.iter().filter(|r| r.0 <= point && point <= r.1).count() >= majority);
+            prop_assert_eq!(holds_a_majority_point(&ranges, (from, to)), any_point);
+        }
+
+        #[test]
+        fn a_sample_between_two_points_covers_them_or_is_unbounded(
+            low in any::<i128>().prop_map(|at| at >> 62),
+            width in any::<u64>(),
+        ) {
+            let high = low + i128::from(width);
+            let sample = sample_between(low, high);
+            let (from, to) = range(&sample);
+            prop_assert!(
+                sample.bound == u64::MAX || (from <= low && high <= to),
+                "{low}..={high} gave {from}..={to}"
+            );
         }
 
         #[test]
@@ -869,35 +934,6 @@ mod tests {
             let near = nanos.saturating_add_signed(away * 1_000_000_000);
             let back = from_ntp(to_ntp(nanos), near);
             prop_assert!((back - i128::from(nanos)).abs() <= 1);
-        }
-
-        #[test]
-        fn the_intersection_is_inside_every_range(samples in samples()) {
-            let lows = samples.iter().map(|s| range(s).0);
-            let highs = samples.iter().map(|s| range(s).1);
-            let (Some(low), Some(high)) = (lows.max(), highs.min()) else {
-                return Err(TestCaseError::fail("no samples"));
-            };
-            match intersect(&samples) {
-                Ok(met) => {
-                    prop_assert!(low <= high);
-                    for sample in &samples {
-                        let (l, h) = range(sample);
-                        prop_assert!((l..=h).contains(&i128::from(met.offset)));
-                    }
-                    let (l, h) = range(&met);
-                    prop_assert!(l <= low && high <= h && (h - l) - (high - low) <= 1);
-                }
-                Err(ClockError::Disagree) => prop_assert!(low > high),
-                Err(other) => prop_assert!(false, "{other:?}"),
-            }
-        }
-
-        #[test]
-        fn the_intersection_doesnt_depend_on_order(samples in samples()) {
-            let mut reversed = samples.clone();
-            reversed.reverse();
-            prop_assert_eq!(intersect(&samples).ok(), intersect(&reversed).ok());
         }
 
         #[test]
@@ -1020,18 +1056,38 @@ mod tests {
     }
 
     #[test]
-    fn the_majority_is_more_than_half() {
-        assert_eq!(majority(&[(0, 10), (5, 15), (20, 30)]), Some(vec![0, 1]));
-        assert_eq!(majority(&[(0, 10), (20, 30)]), None);
-        assert_eq!(majority(&[(0, 10), (10, 20), (30, 40), (31, 41)]), None);
+    fn the_selection_spans_what_a_majority_covers() {
+        let liar_overlapping = [(0, 10), (0, 10), (9, 20)];
+        assert_eq!(select(&liar_overlapping), Some((0, 10)));
+        assert_eq!(select(&[(0, 10), (5, 15), (12, 20)]), Some((5, 15)));
+        let one_far = [(0, 10), (2, 12), (4, 14), (100, 110)];
+        assert_eq!(select(&one_far), Some((4, 10)));
+        assert_eq!(select(&[(0, 10), (20, 30)]), None);
+        assert_eq!(select(&[(0, 10), (10, 20), (30, 40), (31, 41)]), None);
         assert_eq!(
-            majority(&[(0, 10), (10, 20), (10, 15), (30, 40)]),
-            Some(vec![0, 1, 2])
+            select(&[(0, 10), (10, 20), (10, 15), (30, 40)]),
+            Some((10, 10))
         );
-        assert_eq!(majority(&[(3, 3)]), Some(vec![0]));
-        assert_eq!(majority(&[]), None);
-        let ranges = [(0, 10), (5, 20), (5, 20), (15, 30)];
-        assert_eq!(majority(&ranges), Some(vec![0, 1, 2]));
+        assert_eq!(select(&[(3, 3)]), Some((3, 3)));
+        assert_eq!(select(&[]), None);
+    }
+
+    #[test]
+    fn a_range_in_the_gap_between_two_majorities_is_a_falseticker() {
+        let ranges = [
+            (0, 10),
+            (0, 10),
+            (9, 21),
+            (9, 21),
+            (20, 30),
+            (20, 30),
+            (14, 16),
+        ];
+        assert_eq!(select(&ranges), Some((9, 21)));
+        assert!(!holds_a_majority_point(&ranges, (14, 16)));
+        assert!(holds_a_majority_point(&ranges, (0, 10)));
+        assert!(holds_a_majority_point(&ranges, (9, 21)));
+        assert!(holds_a_majority_point(&ranges, (20, 30)));
     }
 
     #[test]
@@ -1569,30 +1625,10 @@ mod tests {
     }
 
     #[test]
-    fn samples_meet_in_their_intersection() -> TestResult {
+    fn a_sample_between_two_points_is_their_middle_and_half_the_width() {
         let sample = |offset, bound| Sample { offset, bound };
-        assert_eq!(
-            intersect(&[sample(100, 50), sample(130, 40)])?,
-            sample(120, 30)
-        );
-        assert_eq!(intersect(&[sample(-7, 2)])?, sample(-7, 2));
-        assert_eq!(intersect(&[sample(0, 5), sample(10, 5)])?, sample(5, 0));
-        assert_eq!(
-            intersect(&[sample(0, 1), sample(3, 1), sample(1, 1)]).ok(),
-            None
-        );
-        assert!(matches!(intersect(&[]), Err(ClockError::NoServers)));
-        assert!(matches!(
-            intersect(&[sample(0, 4), sample(9, 4)]),
-            Err(ClockError::Disagree)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn an_odd_width_rounds_the_bound_up() -> TestResult {
-        let sample = |offset, bound| Sample { offset, bound };
-        assert_eq!(intersect(&[sample(-1, 2), sample(-2, 2)])?, sample(-2, 2));
-        Ok(())
+        assert_eq!(sample_between(80, 160), sample(120, 40));
+        assert_eq!(sample_between(5, 5), sample(5, 0));
+        assert_eq!(sample_between(-3, 0), sample(-2, 2));
     }
 }

@@ -68,7 +68,7 @@ Servers that offer NTS include `time.cloudflare.com`, `nts.netnod.se`, `ptbtime1
 
 ### A sync
 
-A sync asks every server at once. The clock keeps the range where the most servers agree, as Marzullo's algorithm does, and a server outside it is a falseticker. A sync needs answers from at least three servers, so they can outvote one wrong one; with fewer it fails with `TooFewAnswers`, and the window stays as it was. Of `n` answers, up to `(n − 1) / 2` falsetickers are tolerated; past that, the sync fails with `Disagree`.
+A sync asks every server at once. Of `n` answers, up to `f = (n − 1) / 2` may be falsetickers, the most a majority can outvote, and the clock keeps the interval from the lowest to the highest point that at least `n − f` answers cover. It finds them with the two scans of RFC 5905 §11.2.1, steps 3 and 4, as Marzullo's algorithm does. A server whose range holds no point a majority covers is a falseticker, even inside the interval, which can span a gap between two majorities. RFC 5905 starts from `f = 0` and assumes another falseticker only when no interval is found: that gives the tightest interval it can justify, but believes a lying server whose range still overlaps the rest. The clock holds `f` at the most a majority can outvote instead. The bound is wider when servers only partly overlap, but it contains actual time whenever the honest servers are a majority, which is what a reading promises. A sync needs answers from at least three servers, so they can outvote one wrong one; with fewer it fails with `TooFewAnswers`, and the window stays as it was. When no point is covered by a majority, the sync fails with `Disagree`.
 
 An answer is measured against the moment its request went out. T4 is that moment's system clock plus the monotonic time since, so a step of the system clock during the exchange doesn't skew the round trip. Each answer then moves to the moment the sync stores its sample: actual time follows the monotonic clock, so a step of the system clock in between moves the offset, not actual time, and the bound grows by drift over the monotonic time between. Neither moment's uncertainty enters: the offset was measured against the request moment's system clock, and the window reads actual time as that system clock plus the offset plus monotonic time, so the system clock cancels.
 
@@ -144,7 +144,7 @@ A clock whose reading misses actual time reverses the order of stamps without an
 6. **Faults.** Each fault is reported where [Faults](#faults) says, and counted by kind.
 7. **NTP arithmetic.** Timestamps convert between NTP and Unix time to the nanosecond in both eras, and offset, round trip and root distance follow [NTP](#ntp).
 8. **NTP replies.** Each refusal: an unsynchronized server, and an offset out of range. A datagram of the wrong length, not in server mode, or answering another request is passed over, unless NTS authenticated it, when it is refused. A server's clock that runs backwards gives no negative round trip.
-9. **Agreement.** The majority's range is kept, falsetickers up to the tolerance are dropped, and more fail the sync, as do fewer than three answers.
+9. **Agreement.** The interval a majority covers is kept, a liar whose range overlaps the rest widens it rather than moves it, falsetickers up to the tolerance are dropped, and more fail the sync, as do fewer than three answers.
 10. **The synchronizer.** Parallel queries, Kiss-o'-Death, re-resolution, the leap indicator, and the refresher's interval and backoff.
 11. **NTS.** Key exchange, cookies, and refusal of a forged or altered reply.
 12. **Platform bounds.** Linux's bound is the kernel's `maxerror`, and an unsynchronized kernel faults.
@@ -234,8 +234,9 @@ The cases each class covers, at minimum.
 1. Four servers, one 100 s off with a small bound: the sync keeps the other three's range and names the falseticker.
 2. Four servers, two of them wrong in different directions: the sync fails.
 3. Ranges that touch at one point give a bound of 0, and an odd-width range rounds the bound up.
-4. A property test asserts the kept range lies inside every agreeing server's range and doesn't depend on their order.
+4. A property test asserts the kept interval runs from the lowest to the highest point a majority covers, and doesn't depend on the servers' order.
 5. Four servers with two unreachable: two answers that agree still fail the sync, and the window stays as it was.
+6. Two servers at [0, 10] and a liar at [9, 20] keep [0, 10], where RFC 5905's selection would keep [9, 10]. A property test asserts the kept interval holds a time any majority holds, whatever the rest answer.
 
 #### The synchronizer
 

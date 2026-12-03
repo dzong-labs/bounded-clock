@@ -2,6 +2,12 @@
 
 Each release lists what changed for people who build on bounded-clock. Security fixes are listed first in their release, with the advisory and CVE. bounded-clock follows [Semantic Versioning](https://semver.org); before 1.0, a minor release can break the API.
 
+## Unreleased
+
+### Changed
+
+- `NtpClock` keeps the interval from the lowest to the highest point a majority of servers cover, rather than the overlap of the largest clique. A reading holds actual time whenever most servers are honest, even when a liar's range overlaps theirs, at the cost of a wider bound when servers only partly overlap. A server is a falseticker when its range holds no point a majority covers.
+
 ## 0.1.0
 
 The first release.

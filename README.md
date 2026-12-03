@@ -16,7 +16,7 @@ clock.wait(reading.latest).await?;
 
 - `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, and NTP where it doesn't.
 - `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and catches steps the kernel's bound doesn't cover.
-- `NtpClock` asks NTP servers directly, over NTS where they offer it, keeps the range where most of them agree, and grows the bound by the drift it measures between syncs.
+- `NtpClock` asks NTP servers directly, over NTS where they offer it, keeps the interval from the lowest to the highest point a majority of them cover, and grows the bound by the drift it measures between syncs.
 - `DevClock` is a counter for a single process, and `ManualClock`, behind the `test-util` feature, is set by hand.
 
 Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Other platforms are for development, where `SystemClock` is an `NtpClock`.
