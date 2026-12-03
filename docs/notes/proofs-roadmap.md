@@ -22,9 +22,8 @@ Proven:
 
 ## Found, not yet fixed
 
-1. `measure` in `src/ntp/packet.rs` rounds the offset and the round trip's half toward zero, and their errors add: the bound can miss the true offset by 1 ns. `bound_misses` gives the exchange, timestamps 5, 10, 10 and 6. The fix rounds the half up, `(round_trip + 1) / 2`, with that exchange as a regression test.
-2. `short()` floors the server's root delay and dispersion, and `from_ntp` floors the server's timestamps' fractions. Each can lose up to 1 ns that the bound doesn't cover. Model both in `Ntp.lean`, then round up wherever the result feeds a bound.
-3. The spec says actual time is "certainly past `earliest`", but the code's ranges are inclusive, `center ± bound`, so actual time can equal `earliest`. The guarantee holds, since `wait` requires `earliest > until` strictly. The spec should say "at or past `earliest`".
+1. `measure` in `src/ntp/packet.rs` now rounds the round trip's half up, as `boundUp` does, rounds the root distance up, and adds 1 ns for the fractions `from_ntp` floors from the server's timestamps. It also adds the server's precision, 2^precision s rounded up, and refuses a precision coarser than 2^−6 s. `Ntp.lean` models only the half's rounding: model the root distance's rounding, the precision term and the floored fractions, and prove the bound with the 1 ns allowance.
+2. The spec says actual time is "certainly past `earliest`", but the code's ranges are inclusive, `center ± bound`, so actual time can equal `earliest`. The guarantee holds, since `wait` requires `earliest > until` strictly. The spec should say "at or past `earliest`".
 
 ## Next, in order
 

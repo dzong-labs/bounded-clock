@@ -29,6 +29,8 @@ fn background(run: impl FnOnce() -> TestResult + Send + 'static) {
     });
 }
 
+const PRECISION: u8 = (-20i8).to_be_bytes()[0];
+
 const EXPORTER: &[u8] = b"EXPORTER-network-time-security";
 const UNIQUE_ID: u16 = 0x0104;
 const COOKIE: u16 = 0x0204;
@@ -344,6 +346,7 @@ fn serve_exchanging(
             let mut header = [0; 48];
             header[0] = 0x24;
             header[1] = 2;
+            header[3] = PRECISION;
             header[8..12].copy_from_slice(&655u32.to_be_bytes());
             header[24..32].copy_from_slice(origin);
             header[32..40].copy_from_slice(origin);

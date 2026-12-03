@@ -14,6 +14,8 @@ pub(super) const UNSENT: Moment = Moment {
 
 const UNIX_EPOCH_SECONDS: i128 = 2_208_988_800;
 const NANOS: i128 = SECOND as i128;
+const FLOORED_STAMP_NANOS: i128 = 1;
+const COARSEST_PRECISION: i8 = -6;
 pub(crate) const PACKET: usize = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +77,10 @@ impl<'a> Header<'a> {
 
     fn stratum(&self) -> u8 {
         self.0[1]
+    }
+
+    fn precision(&self) -> i8 {
+        i8::from_be_bytes([self.0[3]])
     }
 
     pub(super) fn is_kiss(&self) -> bool {
@@ -155,12 +161,18 @@ fn measure(header: &Header, sent: Moment, received: u64) -> Result<Answer, Clock
     if header.is_unsynchronized() {
         return Err(ClockError::Reply("the server isn't synchronized"));
     }
+    if header.precision() > COARSEST_PRECISION {
+        return Err(ClockError::Reply("the server's clock is too coarse"));
+    }
     let (t1, t4) = (i128::from(sent.wall), i128::from(received));
     let t2 = from_ntp(header.receive(), sent.wall);
     let t3 = from_ntp(header.transmit(), sent.wall);
     let offset = ((t2 - t1) + (t3 - t4)) / 2;
     let round_trip = ((t4 - t1) - (t3 - t2)).max(0);
-    let bound = round_trip / 2 + short(header.root_delay()) / 2 + short(header.root_dispersion());
+    let bound = (round_trip + 1) / 2
+        + root_distance(header.root_delay(), header.root_dispersion())
+        + precision_nanos(header.precision())
+        + FLOORED_STAMP_NANOS;
     let sample = Sample {
         offset: i64::try_from(offset).map_err(|_| ClockError::Reply("offset out of range"))?,
         bound: u64::try_from(bound).unwrap_or(u64::MAX),
@@ -192,8 +204,18 @@ pub fn fuzz_answer(data: &[u8]) {
     let _ = answer(&reply, sent_at, received);
 }
 
-fn short(value: u32) -> i128 {
-    (i128::from(value) * NANOS) >> 16
+fn precision_nanos(exponent: i8) -> i128 {
+    let second = u128::from(SECOND);
+    let nanos = match u32::try_from(exponent) {
+        Ok(coarser) => second << coarser.min(64),
+        Err(_) => second.div_ceil(1 << u32::from(exponent.unsigned_abs()).min(127)),
+    };
+    nanos as i128
+}
+
+fn root_distance(delay: u32, dispersion: u32) -> i128 {
+    let shorts = u128::from(delay) + 2 * u128::from(dispersion);
+    (shorts * u128::from(SECOND)).div_ceil(1 << 17) as i128
 }
 
 pub(super) fn to_ntp(nanos: u64) -> u64 {
@@ -225,6 +247,24 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn an_exchange_bounds_every_offset_its_timestamps_allow(
+            sent in NOW..LATER,
+            offset in -1_000_000_000_000i64..1_000_000_000_000,
+            out in 0u64..1_000_000_000,
+            held in 0u64..1_000_000_000,
+            back in 0u64..1_000_000_000,
+        ) {
+            let t2 = sent.saturating_add(out).saturating_add_signed(offset);
+            let t3 = t2 + held;
+            let t4 = t3.saturating_add(back).saturating_add_signed(-offset);
+            prop_assume!(t4 >= sent + held);
+            let (low, high) = exchange(sent, t2, t3, t4).map_err(|failed| TestCaseError::fail(failed.to_string()))?;
+            let latest = i128::from(t2) - i128::from(sent);
+            let earliest = i128::from(t3) - i128::from(t4);
+            prop_assert!(low <= earliest && latest <= high, "{earliest}..={latest} not in {low}..={high}");
+        }
+
         #[test]
         fn a_timestamp_round_trips_in_either_era(nanos in 0..LATER) {
             let back = from_ntp(to_ntp(nanos), nanos);
@@ -284,9 +324,46 @@ mod tests {
     }
 
     #[test]
-    fn a_short_is_sixteen_bits_of_seconds() {
-        assert_eq!(short(0x0001_0000), NANOS);
-        assert_eq!(short(0x0000_8000), NANOS / 2);
+    fn the_root_distance_is_half_the_delay_and_the_dispersion_rounded_up() {
+        assert_eq!(root_distance(0x0000_8000, 0x0001_0000), NANOS / 4 + NANOS);
+        assert_eq!(root_distance(0, 1), 15_259);
+        assert_eq!(root_distance(1, 0), 7_630);
+        assert_eq!(root_distance(0, 0), 0);
+        assert_eq!(precision_nanos(-6), 15_625_000);
+        assert_eq!(precision_nanos(-20), 954);
+        assert_eq!(precision_nanos(-30), 1);
+        assert_eq!(precision_nanos(i8::MIN), 1);
+        assert_eq!(precision_nanos(0), NANOS);
+        assert_eq!(precision_nanos(10), 1_024 * NANOS);
+        assert_eq!(precision_nanos(i8::MAX), NANOS << 64);
+        assert_eq!(root_distance(u32::MAX, u32::MAX), 98_303_999_977_112);
+    }
+
+    fn exchange(t1: u64, t2: u64, t3: u64, t4: u64) -> TestResult<(i128, i128)> {
+        let mut packet = reply(t1, t2, t3);
+        packet[3] = i8::MIN.to_be_bytes()[0];
+        packet[Header::ROOT_DELAY..Header::REFERENCE_ID].fill(0);
+        let sample = measured(&packet, t1, t4).ok_or("not a reply")??.sample;
+        let offset = i128::from(sample.offset);
+        let bound = i128::from(sample.bound) - precision_nanos(i8::MIN);
+        Ok((offset - bound, offset + bound))
+    }
+
+    #[test]
+    fn an_odd_round_trip_still_bounds_the_offset_on_exact_timestamps() -> TestResult {
+        let unit = 1_953_125;
+        let (low, high) = exchange(
+            NOW + 5 * unit,
+            NOW + 10 * unit,
+            NOW + 10 * unit,
+            NOW + 6 * unit,
+        )?;
+        let (low, high) = (low + FLOORED_STAMP_NANOS, high - FLOORED_STAMP_NANOS);
+        assert!(
+            low <= 4 * unit as i128 && 5 * unit as i128 <= high,
+            "{low}..={high}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -306,7 +383,7 @@ mod tests {
             .ok_or("not a reply")??
             .sample;
         assert!((sample.offset - 4_990 * ms as i64).abs() <= 1);
-        assert!(sample.bound.abs_diff(20 * ms + 250 * ms + 1_000 * ms) <= 1);
+        assert_eq!(sample.bound, 20 * ms + 250 * ms + 1_000 * ms + 954 + 1);
         Ok(())
     }
 
@@ -316,7 +393,7 @@ mod tests {
         let sample = measured(&packet, NOW, NOW + 10)
             .ok_or("not a reply")??
             .sample;
-        assert_eq!(sample.bound, 250_000_000 + 1_000_000_000);
+        assert_eq!(sample.bound, 250_000_000 + 1_000_000_000 + 954 + 1);
         Ok(())
     }
 
@@ -426,6 +503,13 @@ mod tests {
         let mut stratum_15 = good;
         stratum_15[1] = 15;
         assert!(measured(&stratum_15, NOW, NOW).is_some_and(|answer| answer.is_ok()));
+        let mut coarse = good;
+        coarse[3] = (-5i8).to_be_bytes()[0];
+        refused(&coarse, "the server's clock is too coarse");
+        coarse[3] = 127;
+        refused(&coarse, "the server's clock is too coarse");
+        coarse[3] = (-6i8).to_be_bytes()[0];
+        assert!(measured(&coarse, NOW, NOW).is_some_and(|answer| answer.is_ok()));
         let far = measured(&reply(NOW, 0, 0), NOW, u64::MAX);
         assert!(
             matches!(far, Some(Err(ClockError::Reply("offset out of range")))),
