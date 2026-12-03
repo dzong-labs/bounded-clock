@@ -34,7 +34,7 @@ One job, `crate`, runs on the tag with only the permissions it needs. It:
 2. Packages the crate with `scripts/package.sh`: `cargo package` with locked dependencies and no build cache, which builds the packaged source to check it. It is the same packaging that `scripts/reproducible.sh` checks weekly, so anyone can package the tagged commit with the same toolchain and get the same bytes.
 3. Refuses the tag unless it matches the version in `Cargo.toml`, then writes `bounded-clock-<version>.crate` and `SHA256SUMS`.
 4. Signs both with a GitHub artifact attestation, and keeps the signed bundle as `bounded-clock.intoto.jsonl`.
-5. Creates a draft release with the package, `SHA256SUMS` and the bundle, or replaces them in a draft that already exists, so a re-run after a partial upload finishes it. It refuses a release that is already published.
+5. Creates a draft release with the package, `SHA256SUMS` and the bundle, or adds them to a draft that already exists. It refuses a release that already has them, or has been published.
 
 ## How signing works
 
@@ -54,4 +54,4 @@ The workflow doesn't publish to crates.io. Users depend on the crate through Git
 
 ## If a run fails
 
-A published release is never overwritten. Fix the cause, and either re-run the failed job, which replaces the draft's files, or delete the draft release and the tag, then tag again. A published release stays as it is; a fix ships as a new version.
+A version's files are signed once. If a run fails, delete any draft release it left, which is never public, then re-run the failed job. A re-run builds the tagged commit, `release.yml` included, so if the cause was in the repository, merge the fix, delete the draft release and the tag, and tag again. A published release stays as it is; a fix ships as a new version.

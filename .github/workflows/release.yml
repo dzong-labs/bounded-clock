@@ -67,8 +67,8 @@ jobs:
         BUNDLE: ${{ steps.attest.outputs.bundle-path }}
       run: cp "$BUNDLE" dist/bounded-clock.intoto.jsonl
 
-    # A published release is never changed. A draft's files are replaced,
-    # so a re-run after a partial upload finishes it.
+    # A version's files are signed once. A release that already has them,
+    # or has been published, is never changed.
     - name: Attach it to a draft release
       env:
         GH_TOKEN: ${{ github.token }}
@@ -79,7 +79,7 @@ jobs:
             echo "release $TAG is already published; it is never changed" >&2
             exit 1
           fi
-          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
         else
           gh release create "$TAG" dist/* --draft --verify-tag --generate-notes \
             --title "${TAG#v}" --repo "$GITHUB_REPOSITORY"

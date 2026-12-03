@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Fails unless every commit in the range, $1 (such as origin/main..HEAD),
+# is signed off by its author under the Developer Certificate of Origin:
+# a Signed-off-by trailer naming the commit's author, as `git commit -s`
+# or the prepare-commit-msg hook writes it. Merge commits are skipped.
 set -euo pipefail
 
 # CI sets DEPENDABOT_PR=true only on a pull request GitHub says Dependabot
@@ -19,8 +23,10 @@ for commit in $commits; do
   if [ "${DEPENDABOT_PR:-}" = true ] && [ "$author" = "$dependabot" ]; then
     continue
   fi
-  if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" |
-      grep -Fxq "$author"; then
+  # Read whole first: grep -q can exit early, and under pipefail git's
+  # SIGPIPE would report a signed commit as unsigned.
+  signers=$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
+  if ! grep -Fxq "$author" <<< "$signers"; then
     echo "$(git log -1 --format='%h %s' "$commit"): no Signed-off-by: $author"
     unsigned=1
   fi
