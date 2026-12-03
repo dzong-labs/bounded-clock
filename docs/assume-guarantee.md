@@ -61,7 +61,7 @@ Each assumption is either *trusted* (the clock cannot see it fail; a failure can
 
 A1. **Declared timescale.** Each clock declares its timescale, and its guarantees hold against it. *UTC*: Unix time as NTP and NTS deliver it. An inserted leap repeats a second, a deleted one skips a second, and servers announce a leap with the leap indicator. *Smeared*: UTC with each leap spread over a published window, such as 24 hours linear from noon to noon, so time never repeats or skips. Near a leap the two differ by up to a second. A source on a different timescale from its clock is faulty near a leap. Clocks whose readings are compared (G9–G12) share one timescale. Trusted.
 
-A2. **Quorum of correct sources.** In every sync the clock uses, at most `f` of the `n` sources that answered are faulty, with `f < n`. A source is correct iff every timestamp it sends lies within its declared root distance of `τ` at the instant it was taken. Trusted. Detectable in part: if no point is covered by at least `n − f` source intervals, more than `f` are faulty, and the clock faults. Sources reporting leap indicator 3, stratum 0 or 16, or a kiss code are excluded before counting.
+A2. **Quorum of correct sources.** In every sync the clock uses, at least three sources answer, and at most `f` of the `n` that answered are faulty, with `2f < n`: the correct sources are a majority. A source is correct iff every timestamp it sends lies within its declared root distance of `τ` at the instant it was taken. The count is detectable: with one or two answers the sync fails with `TooFewAnswers`, and with none as E11 says. The majority is trusted, and detectable in part: if no point is covered by more than half the source intervals, the correct sources are not a majority, and the sync fails with `Disagree`. Sources reporting leap indicator 3, stratum 0 or 16, or a kiss code are excluded before counting.
 
 A3. **Causality.** A request is received by the server no earlier than it is sent. The reply is sent no earlier than the request is received, and received no earlier than it is sent. Delay is otherwise unbounded and may be asymmetric. Trusted. Detectable in part: a sample whose implied interval is empty is discarded.
 
@@ -121,11 +121,11 @@ E10. **Long time since sync.** Width grows by about `2ρ` per unit of elapsed ti
 
 E11. **Zero sources.** None configured, or none answers. `Err`. Tests G13, G14.
 
-E12. **One source, `f = 0`.** The reading is that source's interval. Correctness rests entirely on it. Tests G2 under A2.
+E12. **One or two sources.** A2 cannot hold, even when every source is correct. The sync fails with `TooFewAnswers`. Tests G13, G14.
 
-E13. **`f ≥ n`.** A2 cannot hold. The clock rejects the configuration or always faults. Tests G13.
+E13. **No correct majority, `2f ≥ n`.** A2 does not hold. Its check may fail the sync with `Disagree`, but whenever more than half the source intervals cover some point, faulty ones alone or with correct ones, the result can miss `τ`, and the clock cannot tell. Tests G13.
 
-E14. **Two disjoint sources.** With `f = 0`: no point is covered by both; `Err`. With `f = 1`: the result is the hull of both intervals, wide but containing `τ`. Tests G2, G13.
+E14. **Three sources, some disjoint.** Pairwise disjoint: no point is covered by two, and the sync fails with `Disagree`. Two overlapping and one apart: the result is where the two overlap, containing `τ` when they are correct, and the third is named a falseticker. One overlapping two that don't overlap each other: the result runs from the lowest point two cover to the highest, across the gap, and no source is named a falseticker. Tests G2, G13.
 
 E15. **Intervals touching at one point.** Source intervals `[a, b]` and `[b, c]` overlap at `b`. Intervals are closed; ties sort starts before ends. Treating them as half-open excludes `b` and can fault wrongly or drop `τ`. Tests G2.
 
