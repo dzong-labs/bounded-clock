@@ -22,7 +22,7 @@ status: evolving
 ## Next, in order
 
 1. **G2: the bracket, end to end.** The chain from NTP answers to a reading, each step a lemma, ending in `Bracketed`, which `Meets` requires and every guarantee in `Guarantees` rests on:
-   1. `select` and `agree` (`ntp/select.rs`, `ntp/mod.rs`): if the honest servers are a majority of the answers, the interval contains actual time, and no honest server is named a falseticker. A2; E11–E15, E19.
+   1. `select` and `vote` (`ntp/select.rs`), and the names `agree` (`ntp/mod.rs`) gives `vote`'s verdicts: if the honest servers are a majority of the answers, the interval contains actual time, and no honest server is named a falseticker. A2; E11–E15, E19.
    2. `sample_between` (`ntp/select.rs`): the sample built from the interval contains every offset the interval does, `clamp_i64` included.
    3. `Answer::aged` (`ntp/packet.rs`): aging never moves actual time, and the bound grows only by drift. A5.
    4. `Taken::range` (`wall.rs`): the range read at any later moment contains actual time, including the widening for a system-clock step. A5, A6; E20–E23. The hardest proof here.

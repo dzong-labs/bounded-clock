@@ -16,7 +16,7 @@ use self::{
     exchange::{Reply, query, query_nts},
     leap::leap_at,
     schedule::Schedule,
-    select::{heeding_any, holds_a_majority_point, range, sample_between, select},
+    select::{MIN_ANSWERS, Vote, vote},
 };
 use crate::{
     Clock, ClockError, ClockFault, ClockStatus, Moment, Nanos, OsTime, Reading, Servers,
@@ -32,8 +32,6 @@ pub use leap::Leap;
 pub(crate) use packet::PACKET;
 #[cfg(fuzzing)]
 pub use packet::fuzz_answer;
-
-const MIN_ANSWERS: usize = 3;
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SyncReport {
@@ -215,6 +213,7 @@ fn agree(
     stamped: Moment,
     report: &mut SyncReport,
 ) -> Result<Sample, ClockError> {
+    let mut names = Vec::new();
     let mut answers = Vec::new();
     let mut error = ClockError::NoServers;
     for (entry, reply) in asked.iter_mut().zip(replies) {
@@ -223,7 +222,8 @@ fn agree(
         match reply.result {
             Ok(answer) => {
                 schedule.answered(reply.authenticated);
-                answers.push((name, answer.aged(stamped), answer.leap));
+                names.push(name);
+                answers.push((answer.aged(stamped), answer.leap));
             }
             Err(ClockError::Kiss(code)) => {
                 schedule.kissed(code, now, reply.authenticated);
@@ -239,23 +239,18 @@ fn agree(
     if answers.is_empty() {
         return Err(error);
     }
-    if answers.len() < MIN_ANSWERS {
-        return Err(ClockError::TooFewAnswers {
-            answered: answers.len(),
-        });
-    }
-    let ranges: Vec<_> = answers.iter().map(|(_, sample, _)| range(sample)).collect();
-    let (low, high) = select(&ranges).ok_or(ClockError::Disagree)?;
-    let mut announced = Vec::new();
-    for ((name, _, leap), &range) in answers.into_iter().zip(&ranges) {
-        if holds_a_majority_point(&ranges, range) {
-            announced.extend(leap);
-        } else {
+    let Vote {
+        sample,
+        truetickers,
+        leaps,
+    } = vote(&answers)?;
+    for (name, trueticker) in names.into_iter().zip(truetickers) {
+        if !trueticker {
             report.falsetickers.push(name);
         }
     }
-    report.leaps = heeding_any(announced);
-    Ok(sample_between(low, high))
+    report.leaps = leaps;
+    Ok(sample)
 }
 
 #[cfg(test)]

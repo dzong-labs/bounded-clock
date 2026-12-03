@@ -1,13 +1,48 @@
 use super::leap::Leap;
-use crate::wall::{self, Sample};
+use crate::{
+    ClockError,
+    wall::{self, Sample},
+};
 
-pub(super) fn heeding_any(mut announced: Vec<Leap>) -> Vec<Leap> {
+pub(super) const MIN_ANSWERS: usize = 3;
+
+pub(super) struct Vote {
+    pub(super) sample: Sample,
+    pub(super) truetickers: Vec<bool>,
+    pub(super) leaps: Vec<Leap>,
+}
+
+pub(super) fn vote(answers: &[(Sample, Option<Leap>)]) -> Result<Vote, ClockError> {
+    if answers.len() < MIN_ANSWERS {
+        return Err(ClockError::TooFewAnswers {
+            answered: answers.len(),
+        });
+    }
+    let ranges: Vec<_> = answers.iter().map(|(sample, _)| range(sample)).collect();
+    let (low, high) = select(&ranges).ok_or(ClockError::Disagree)?;
+    let truetickers: Vec<_> = ranges
+        .iter()
+        .map(|&range| holds_a_majority_point(&ranges, range))
+        .collect();
+    let announced = answers
+        .iter()
+        .zip(&truetickers)
+        .filter_map(|(&(_, leap), &trueticker)| leap.filter(|_| trueticker))
+        .collect();
+    Ok(Vote {
+        sample: sample_between(low, high),
+        truetickers,
+        leaps: heeding_any(announced),
+    })
+}
+
+fn heeding_any(mut announced: Vec<Leap>) -> Vec<Leap> {
     announced.sort();
     announced.dedup();
     announced
 }
 
-pub(super) fn range(sample: &Sample) -> (i128, i128) {
+fn range(sample: &Sample) -> (i128, i128) {
     let offset = i128::from(sample.offset);
     let bound = i128::from(sample.bound);
     (offset - bound, offset + bound)
@@ -23,7 +58,7 @@ fn majority_of(ranges: &[(i128, i128)]) -> usize {
     ranges.len() / 2 + 1
 }
 
-pub(super) fn holds_a_majority_point(ranges: &[(i128, i128)], (from, to): (i128, i128)) -> bool {
+fn holds_a_majority_point(ranges: &[(i128, i128)], (from, to): (i128, i128)) -> bool {
     let majority = majority_of(ranges);
     let covering = |point: i128| {
         ranges
@@ -39,7 +74,7 @@ pub(super) fn holds_a_majority_point(ranges: &[(i128, i128)], (from, to): (i128,
         .any(|point| covering(point) >= majority)
 }
 
-pub(super) fn select(ranges: &[(i128, i128)]) -> Option<(i128, i128)> {
+fn select(ranges: &[(i128, i128)]) -> Option<(i128, i128)> {
     let majority = majority_of(ranges);
     let mut edges: Vec<_> = ranges
         .iter()
@@ -69,7 +104,7 @@ fn reached<'e>(
         .map(|&(at, _)| at)
 }
 
-pub(super) fn sample_between(low: i128, high: i128) -> Sample {
+fn sample_between(low: i128, high: i128) -> Sample {
     let offset = wall::clamp_i64((low + high).div_euclid(2));
     let middle = i128::from(offset);
     Sample {
