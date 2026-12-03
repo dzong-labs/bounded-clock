@@ -18,17 +18,17 @@ status: evolving
 - `meet_brackets` and `meet_none_iff`: a step of G2. Ranges that each contain actual time meet, and where they meet contains it.
 - `Guarantees`: what a model of the code must prove, `Meets` (G1, G2, and waits that resolve as `wall::wait` does), and G7 as `KeepsEarliest`. From those, with no code in sight: G3 (`passed`, `not_yet`), G4 (`waited`), G8 (`passed_stays_passed`), G9 (`consistent`), G10 (`ordered`), G11 (`commit_wait`, and `behind`, the check on a stamp from another machine) and G12 (`lease_exclusive`). `ordered_calls_may_overlap` shows G10 can't order the calls themselves.
 - `measure_contains`: G2's first link. One NTP exchange's range contains the actual offset when the server is within the root distance and precision it claims (A2, A3), to any fraction of a nanosecond.
+- `sampleBetween_contains`: G2's link from the selected interval to the sample `vote` returns. The sample contains every offset the interval does when one answer's range holds both ends, and `sampleBetween_contains_iff` gives the exact condition: neither end is more than `u64::MAX` from the clamped middle. `wide_misses` and `clamped_misses` show an interval wider than twice `u64::MAX`, or far past the `i64` range, loses an end to the saturated bound (E8, E9). `select`'s interval can't be either: each end is covered by a majority of the ranges, two majorities share a range, and that range holds both ends. Item 1.1 still has to prove that of `select`.
 
 ## Next, in order
 
 1. **G2: the bracket, end to end.** The chain from NTP answers to a reading, each step a lemma, ending in `Bracketed`, which `Meets` requires and every guarantee in `Guarantees` rests on:
-   1. `select` and `vote` (`ntp/select.rs`), and the names `agree` (`ntp/mod.rs`) gives `vote`'s verdicts: if the honest servers are a majority of the answers, the interval contains actual time, and no honest server is named a falseticker. A2; E11–E15, E19.
-   2. `sample_between` (`ntp/select.rs`): the sample built from the interval contains every offset the interval does, `clamp_i64` included.
-   3. `Answer::aged` (`ntp/packet.rs`): aging never moves actual time, and the bound grows only by drift. A5.
-   4. `Taken::range` (`wall.rs`): the range read at any later moment contains actual time, including the widening for a system-clock step. A5, A6; E20–E23. The hardest proof here.
-   5. Drift (`wall.rs`): the allowance never exceeds 500 ppm, `grown` never shrinks as elapsed time grows, and the rate range from each pair of samples contains the actual rate. A5; E35.
-   6. Saturation (`spanning`, and `measure`'s bound at `u64::MAX`): no saturating add or clamp excludes actual time. E8, E9.
-   7. `Carry` (`wall.rs`, the Linux path): `at(now)` never increases as `now` does, and a step isn't forgotten before the kernel's bound drops twice. A6.
+   1. `select` and `vote` (`ntp/select.rs`), and the names `agree` (`ntp/mod.rs`) gives `vote`'s verdicts: if the honest servers are a majority of the answers, the interval contains actual time, and no honest server is named a falseticker. Also that a majority covers each end of the interval, which gives `Sample.OneRangeHolds`. A2; E11–E15, E19.
+   2. `Answer::aged` (`ntp/packet.rs`): aging never moves actual time, and the bound grows only by drift. A5.
+   3. `Taken::range` (`wall.rs`): the range read at any later moment contains actual time, including the widening for a system-clock step. A5, A6; E20–E23. The hardest proof here.
+   4. Drift (`wall.rs`): the allowance never exceeds 500 ppm, `grown` never shrinks as elapsed time grows, and the rate range from each pair of samples contains the actual rate. A5; E35.
+   5. Saturation (`spanning`, and `measure`'s bound at `u64::MAX`): no saturating add or clamp excludes actual time. E8, E9.
+   6. `Carry` (`wall.rs`, the Linux path): `at(now)` never increases as `now` does, and a step isn't forgotten before the kernel's bound drops twice. A6.
 2. **G1: well-formed.** `spanning` gives `earliest ≤ latest`, or a fault.
 3. **G4 and G6 over `wall::wait`.** It resolves `Ok` only on a reading whose `earliest` is past `until`, strictly (E1), and `Err` on the first fault (E36).
 4. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
