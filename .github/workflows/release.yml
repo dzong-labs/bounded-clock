@@ -29,6 +29,24 @@ jobs:
           echo "$GITHUB_REF_NAME points at a commit that isn't on main" >&2
           exit 1
         fi
+    # A version's files are signed once: a run refuses a tag that already
+    # has a release, draft or published, before it builds or signs anything.
+    - name: Refuse a tag that already has a release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>"$RUNNER_TEMP/gh.err"); then
+          if [ "$draft" = true ]; then
+            echo "release $TAG already exists as a draft; delete the draft and run the job again" >&2
+          else
+            echo "release $TAG is already published; it is never changed" >&2
+          fi
+          exit 1
+        elif ! grep -qx 'release not found' "$RUNNER_TEMP/gh.err"; then
+          cat "$RUNNER_TEMP/gh.err" >&2
+          exit 1
+        fi
     # No build cache: the package is verified against a clean target and
     # freshly fetched, checksum-verified crates, so nothing a cache holds
     # can reach it.
@@ -67,20 +85,10 @@ jobs:
         BUNDLE: ${{ steps.attest.outputs.bundle-path }}
       run: cp "$BUNDLE" dist/bounded-clock.intoto.jsonl
 
-    # A version's files are signed once. A release that already has them,
-    # or has been published, is never changed.
     - name: Attach it to a draft release
       env:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ github.ref_name }}
       run: |
-        if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
-          if [ "$draft" != true ]; then
-            echo "release $TAG is already published; it is never changed" >&2
-            exit 1
-          fi
-          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
-        else
-          gh release create "$TAG" dist/* --draft --verify-tag --generate-notes \
-            --title "${TAG#v}" --repo "$GITHUB_REPOSITORY"
-        fi
+        gh release create "$TAG" dist/* --draft --verify-tag --generate-notes \
+          --title "${TAG#v}" --repo "$GITHUB_REPOSITORY"
