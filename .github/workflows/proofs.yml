@@ -14,26 +14,10 @@ permissions:
   contents: read
 
 jobs:
-  # The proof job runs only when the commits change the proofs or this
-  # pipeline. Runner minutes are limited.
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      proofs: ${{ steps.proofs.outputs.changed }}
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-    - id: proofs
-      uses: ./.github/actions/changes
-      with:
-        pattern: '^proofs/|^\.github/workflows/proofs\.yml$'
-
   # Builds the Lean proofs, and fails if any proof rests on an axiom beyond
-  # Lean's standard three, which catches `sorry`.
+  # Lean's standard three, which catches `sorry`. It runs on every change:
+  # the build takes under a minute, and a path filter could skip it.
   check:
-    needs: changes
-    if: needs.changes.outputs.proofs == 'true'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
