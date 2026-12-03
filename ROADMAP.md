@@ -1,6 +1,6 @@
 # Roadmap
 
-What bounded-clock has built and what comes next. The open items are the plan for the next year, in order of priority. Done means built, tested above the 95% line-coverage floor, and merged. Until something is merged it stays on the list. [Clock work left](docs/notes/clock-work-left.md) keeps the detail behind each item, and the [threat model](docs/notes/threat-model.md) names what each input to the clock may control.
+What bounded-clock has built and what comes next. The open items are the plan for the next year, in order of priority. Done means built, tested above the 95% line-coverage floor, and merged. Until something is merged it stays on the list. [Clock work left](docs/notes/clock-work-left.md) keeps the detail behind each item, and the [threat model](docs/notes/threat-model.md) names what each input to the clock may control. The [proofs roadmap](docs/notes/proofs-roadmap.md) tracks the Lean proofs under `proofs/`.
 
 1. The clock: the port, `NtpClock` with NTS, `LinuxClock`, `SystemClock`, the test clocks and the refresher, as [the clock's spec](docs/specs/clock.md) describes (done).
 2. Clock platforms: run the `Clock platforms` workflow once by hand, `LinuxClock` under chrony and NTS from the public servers, so it then runs weekly.
