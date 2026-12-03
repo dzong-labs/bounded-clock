@@ -9,7 +9,7 @@ bounded-clock is one Rust library crate. A service links it, picks a clock, and 
 ## Clocks and where their bounds come from
 
 - `LinuxClock` reads the kernel's error bound, `maxerror`, through `adjtimex`. chrony or another time service keeps that bound current; the clock adds the steps the kernel's bound doesn't cover.
-- `NtpClock` measures its own bound. It asks NTP servers directly, over NTS where they offer it, keeps the range where most of them agree, and holds the last eight samples in a window whose bounds grow by the drift it measures between syncs.
+- `NtpClock` measures its own bound. It asks NTP servers directly, over NTS where they offer it, keeps the interval from the lowest to the highest point a majority of them cover, and holds the last eight samples in a window whose bounds grow by the drift it measures between syncs.
 - `SystemClock` picks one at startup: `LinuxClock` when the kernel reports a synchronized clock, and `NtpClock` otherwise, on Windows always.
 - `DevClock` and `ManualClock` are test clocks, the second behind the `test-util` feature.
 
@@ -39,7 +39,7 @@ A sync asks every server at once, each on a scoped thread of its own, and every 
 
 - **Refuse rather than guess.** A clock that can't bound actual time faults, and a caller can't stamp until it recovers.
 - **Bounds that grow.** Between samples a bound grows by the measured drift, or by 500 ppm when the window can't measure it, so an old sample loosens rather than goes wrong.
-- **Agreement over trust.** A sync needs three answers, keeps the majority's range, and drops the servers outside it.
+- **Agreement over trust.** A sync needs three answers, keeps the interval from the lowest to the highest point a majority covers, and drops the servers whose range holds no such point.
 - **Authenticated time.** `Servers::nts` checks each key exchange server against Mozilla's roots, or a private root with `trusting_only`, and the clock refuses a reply that doesn't verify. A production server list is all NTS.
 - **No panics.** Failures are values, `unsafe` is limited to the libc calls that read the kernel's clock, and lints deny `unwrap`, `expect`, `panic!` and indexing, tests included.
 - **Injected time.** Every reading comes from a `TimeSource`, so the tests control time.

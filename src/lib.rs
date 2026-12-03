@@ -43,7 +43,7 @@ pub enum ClockError {
     Io(#[from] io::Error),
     #[error("NTP reply refused: {0}")]
     Reply(&'static str),
-    #[error("NTP servers disagree: no range holds a majority")]
+    #[error("NTP servers disagree: no point holds a majority")]
     Disagree,
     #[error("{answered} of the NTP servers answered; a sync needs 3")]
     TooFewAnswers { answered: usize },

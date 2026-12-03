@@ -34,7 +34,7 @@ A resolver can send a name to any address. Over NTS, the key exchange checks the
 
 ## Time servers
 
-A server can lie about the time. The clock needs answers from at least three servers and keeps the range where most of them agree, so up to `(n − 1) / 2` of `n` answering servers can be wrong without moving the reading. Past that, the sync fails with `Disagree`, and the window keeps its earlier samples, whose bounds keep growing. A deployment gives servers from independent operators, so no one operator holds a majority.
+A server can lie about the time. The clock needs answers from at least three servers and keeps the interval a majority of them cover, so up to `(n − 1) / 2` of `n` answering servers can be wrong and the reading still holds actual time; a liar whose range overlaps the rest can widen it, not move it, and can widen it past the largest bound a reading allows, so the clock reports `Unsynchronized` rather than a wrong time. Past that, the sync fails with `Disagree`, and the window keeps its earlier samples, whose bounds keep growing. A deployment gives servers from independent operators, so no one operator holds a majority.
 
 ## NTS key exchange servers
 
