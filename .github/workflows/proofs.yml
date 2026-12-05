@@ -34,21 +34,26 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      rust: ${{ steps.rust.outputs.changed }}
+      kani: ${{ steps.kani.outputs.changed }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
         fetch-depth: 0
-    - id: rust
+    # Found rather than listed, so a new harness file is covered without
+    # editing this pipeline.
+    - id: harnesses
+      run: echo "pattern=$(git -c core.quotePath=false grep -lw kani -- '*.rs' | sed 's/[][\.^$*+?(){}|]/\\&/g; s/.*/^&$/' | paste -sd '|')" >> "$GITHUB_OUTPUT"
+    - id: kani
       uses: ./.github/actions/changes
       with:
-        pattern: '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain\.toml$|^\.github/(workflows/proofs\.yml|actions/)'
+        pattern: '${{ steps.harnesses.outputs.pattern }}|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain\.toml$|^\.github/(workflows/proofs\.yml|actions/changes/)'
 
-  # It takes minutes, so it runs only when the Rust changes.
+  # It takes minutes, so it runs only when a file with harnesses or the
+  # build settings change.
   kani:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.kani == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -59,3 +64,15 @@ jobs:
       with:
         kani-version: '0.68.0'
         args: --jobs 4 --output-format=terse
+
+  # The required status check for the proofs. A skipped Kani passes only when
+  # no file it checks changed.
+  proofs-passed:
+    name: proofs passed
+    if: always()
+    needs: [ check, changes, kani ]
+    runs-on: ubuntu-latest
+    steps:
+    - name: Require every job to succeed
+      if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || (needs.changes.outputs.kani != 'false' && contains(needs.*.result, 'skipped'))
+      run: exit 1
