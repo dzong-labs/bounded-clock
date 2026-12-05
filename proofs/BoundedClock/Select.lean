@@ -444,8 +444,8 @@ theorem countP_both {p q : Range → Bool} :
     cases hp : p x <;> cases hq : q x <;> simp <;> omega
 
 /-- Each end is covered by a majority, and two majorities of the same list
-share a member. `vote` must still map the range back to the sample it came
-from, through `range(sample)`, to meet `Sample.OneRangeHolds`. -/
+share a member. `Vote.vote_covers` maps it back to the sample it came from,
+to meet `Sample.OneRangeHolds`. -/
 theorem ends_share_a_range {rs : List Range} {es : List Edge} {lo hi : Int}
     (wf : ∀ r ∈ rs, r.WellFormed) (sorted : es.Pairwise Edge.Le) (perm : es.Perm (edges rs))
     (h : select rs es = some (lo, hi)) :
