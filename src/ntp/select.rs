@@ -164,6 +164,40 @@ mod verification {
         assert!(!(from <= point && point <= to && covered(&ranges, point)) || model);
     }
 
+    // Leaps stay `None`: sorting and deduplicating a list of symbolic length
+    // takes `heeding_any` past fifteen minutes even for three answers.
+    fn any_answers<const N: usize>() -> [(Sample, Option<Leap>); N] {
+        core::array::from_fn(|_| {
+            let sample = Sample {
+                offset: kani::any::<i8>().into(),
+                bound: kani::any::<u8>().into(),
+            };
+            (sample, None)
+        })
+    }
+
+    fn vote_is_the_model() {
+        let answers = any_answers::<3>();
+        let ranges = answers.map(|(sample, _)| range(&sample));
+        let point = kani::any::<i16>().into();
+        let voted = vote(&answers);
+        match &voted {
+            Err(ClockError::Disagree) => assert!(!covered(&ranges, point)),
+            Ok(Vote {
+                sample,
+                truetickers,
+                ..
+            }) => {
+                let (from, to) = range(sample);
+                assert!(truetickers.contains(&true));
+                assert!(!covered(&ranges, point) || (from <= point && point <= to));
+            }
+            Err(_) => unreachable!(),
+        }
+        // Dropping a `ClockError` unwinds the drop glue of every variant, TLS errors included.
+        core::mem::forget(voted);
+    }
+
     macro_rules! harnesses {
         ($($n:literal, $unwind:literal: $select:ident, $holds:ident;)*) => {$(
             #[kani::proof]
@@ -186,6 +220,12 @@ mod verification {
         3, 7: select_3, holds_3;
         4, 9: select_4, holds_4;
         5, 11: select_5, holds_5;
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn vote_3() {
+        vote_is_the_model();
     }
 }
 
@@ -238,6 +278,56 @@ mod tests {
             prop_assert!(low <= actual && actual <= high, "{ranges:?} gave {low}..={high}");
             for &honest in ranges.iter().take(honest.len()) {
                 prop_assert!(holds_a_majority_point(&ranges, honest), "{honest:?} named a falseticker");
+            }
+        }
+
+        #[test]
+        fn a_vote_with_an_honest_majority_holds_the_actual_offset(
+            actual in -1_000i64..1_000,
+            honest in vec((-500i64..500, 0u64..500), 2..6),
+            lying in vec((-2_000i64..2_000, 0u64..500), 0..5),
+        ) {
+            let lying = lying.into_iter().take(honest.len() - 1);
+            let answers: Vec<_> = honest
+                .iter()
+                .map(|&(off, extra)| Sample { offset: actual + off, bound: off.unsigned_abs() + extra })
+                .chain(lying.map(|(offset, bound)| Sample { offset, bound }))
+                .map(|sample| (sample, None))
+                .collect();
+            prop_assume!(answers.len() >= MIN_ANSWERS);
+            let Ok(vote) = vote(&answers) else {
+                return Err(TestCaseError::fail("a majority holds the actual offset"));
+            };
+            let (from, to) = range(&vote.sample);
+            let actual = i128::from(actual);
+            prop_assert!(from <= actual && actual <= to, "{answers:?} gave {from}..={to}");
+            prop_assert!(vote.truetickers.iter().take(honest.len()).all(|&trueticker| trueticker));
+        }
+
+        #[test]
+        fn a_vote_flags_by_majority_point_and_heeds_each_trueticker_leap_once(
+            answers in vec((-50i64..50, 0u64..30, prop_oneof![
+                Just(None),
+                Just(Some(Leap::Insert)),
+                Just(Some(Leap::Delete)),
+            ]), 3..8),
+        ) {
+            let answers: Vec<_> = answers
+                .into_iter()
+                .map(|(offset, bound, leap)| (Sample { offset, bound }, leap))
+                .collect();
+            let Ok(vote) = vote(&answers) else { return Ok(()) };
+            let ranges: Vec<_> = answers.iter().map(|(sample, _)| range(sample)).collect();
+            for (&range, &trueticker) in ranges.iter().zip(&vote.truetickers) {
+                prop_assert_eq!(trueticker, holds_a_majority_point(&ranges, range));
+            }
+            prop_assert!(vote.leaps.is_sorted_by(|a, b| a < b));
+            for leap in [Leap::Insert, Leap::Delete] {
+                let heeded = answers
+                    .iter()
+                    .zip(&vote.truetickers)
+                    .any(|(&(_, announced), &trueticker)| trueticker && announced == Some(leap));
+                prop_assert_eq!(vote.leaps.contains(&leap), heeded);
             }
         }
 
@@ -302,6 +392,23 @@ mod tests {
         assert!(holds_a_majority_point(&ranges, (0, 10)));
         assert!(holds_a_majority_point(&ranges, (9, 21)));
         assert!(holds_a_majority_point(&ranges, (20, 30)));
+    }
+
+    #[test]
+    fn fewer_than_three_answers_are_too_few() {
+        let answer = (
+            Sample {
+                offset: 0,
+                bound: 1,
+            },
+            None,
+        );
+        for answered in 0..MIN_ANSWERS {
+            assert!(matches!(
+                vote(&vec![answer; answered]),
+                Err(ClockError::TooFewAnswers { answered: n }) if n == answered
+            ));
+        }
     }
 
     #[test]

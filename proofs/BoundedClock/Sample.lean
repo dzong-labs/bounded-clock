@@ -39,6 +39,9 @@ def middle (low high : Int) : Int := clampI64 ((low + high) / 2)
 def sampleBetween (low high : Int) : Sample :=
   ⟨middle low high, toU64 (max (high - middle low high) (middle low high - low))⟩
 
+def Sample.Valid (s : Sample) : Prop :=
+  i64Min ≤ s.offset ∧ s.offset ≤ i64Max ∧ 0 ≤ s.bound ∧ s.bound ≤ u64Max
+
 /-- `θ` lies in `range` of the sample. -/
 def InRange (s : Sample) (θ : Int) : Prop := s.offset - s.bound ≤ θ ∧ θ ≤ s.offset + s.bound
 
@@ -62,12 +65,11 @@ theorem sampleBetween_contains_iff {low high : Int} (h : low ≤ high) :
 each covered by a majority of the answers' ranges, and two majorities share a
 range. -/
 def OneRangeHolds (low high : Int) : Prop :=
-  ∃ s : Sample, i64Min ≤ s.offset ∧ s.offset ≤ i64Max ∧ 0 ≤ s.bound ∧ s.bound ≤ u64Max ∧
-    InRange s low ∧ InRange s high
+  ∃ s : Sample, s.Valid ∧ InRange s low ∧ InRange s high
 
 theorem sampleBetween_contains {low high θ : Int} (h : OneRangeHolds low high)
     (l : low ≤ θ) (r : θ ≤ high) : InRange (sampleBetween low high) θ := by
-  obtain ⟨⟨o, b⟩, _, _, _, _, ⟨_, _⟩, ⟨_, _⟩⟩ := h
+  obtain ⟨⟨o, b⟩, ⟨_, _, _, _⟩, ⟨_, _⟩, ⟨_, _⟩⟩ := h
   refine (sampleBetween_contains_iff (Int.le_trans l r)).2 ?_ θ l r
   unfold middle clampI64 i64Min i64Max u64Max at *
   omega

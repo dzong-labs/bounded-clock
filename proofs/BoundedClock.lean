@@ -5,3 +5,4 @@ import BoundedClock.Ntp
 import BoundedClock.Sample
 import BoundedClock.Guarantees
 import BoundedClock.Select
+import BoundedClock.Vote
