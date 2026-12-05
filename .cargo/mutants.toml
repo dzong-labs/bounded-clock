@@ -13,6 +13,8 @@ exclude_re = [
     'linux\.rs:.*replace read ->',
     # Compiled only by cargo-fuzz, which builds with --cfg fuzzing.
     "fuzz_(answer|ke_response|fields|verify)",
+    # Compiled only by cargo kani, which builds with --cfg kani.
+    'select\.rs:.* verification::',
     # Compiled only off Linux, and CI runs mutants on Linux.
     "replace since_start -> u64",
     # A lookup exactly as old as the stale limit, to the nanosecond, is
