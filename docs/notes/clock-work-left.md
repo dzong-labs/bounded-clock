@@ -39,4 +39,4 @@ The clock that [[clock]] specifies is built, the port and the clocks. What follo
 
 ## Checking Linux on Windows
 
-`scripts/linux.sh` runs any cargo command for the Linux target in a podman container: clippy, the tests, `cargo mutants` on `linux.rs` and `time.rs`, and the benches. The container shares the kernel of podman's virtual machine, so `adjtimex` reads that machine's clock, which the container can't discipline. The weekly workflow stays the test of `LinuxClock` under chrony.
+`scripts/linux.sh` runs any cargo command for the Linux target in a podman container: clippy, the tests, `cargo mutants` on the lines the branch changes, and the benches. The container shares the kernel of podman's virtual machine, so `adjtimex` reads that machine's clock, which the container can't discipline. The weekly workflow stays the test of `LinuxClock` under chrony.
