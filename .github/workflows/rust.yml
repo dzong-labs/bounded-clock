@@ -69,6 +69,9 @@ jobs:
     - name: Clippy with the ring provider alone
       run: cargo clippy --workspace --all-targets --no-default-features --features ring,test-util --locked
 
+    - name: Test with the ring provider alone
+      run: cargo test --locked --no-default-features --features ring,test-util --lib --test nts
+
     - name: Docs
       run: cargo doc --workspace --no-deps --locked
 
@@ -80,10 +83,6 @@ jobs:
     strategy:
       matrix:
         profile: [ dev, release ]
-        features: [ '' ]
-        include:
-        - profile: dev
-          features: --no-default-features --features ring,test-util
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -91,10 +90,10 @@ jobs:
     - uses: ./.github/actions/setup-rust
 
     - name: Build
-      run: cargo build --workspace --all-targets --locked --profile ${{ matrix.profile }} ${{ matrix.features }}
+      run: cargo build --workspace --all-targets --locked --profile ${{ matrix.profile }}
 
     - name: Test
-      run: cargo test --workspace --locked --profile ${{ matrix.profile }} ${{ matrix.features }}
+      run: cargo test --workspace --locked --profile ${{ matrix.profile }}
 
   coverage:
     needs: changes

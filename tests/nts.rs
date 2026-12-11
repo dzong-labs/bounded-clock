@@ -205,15 +205,16 @@ fn certificate() -> TestResult<rcgen::CertifiedKey<rcgen::KeyPair>> {
     Ok(rcgen::generate_simple_self_signed(hosts.to_vec())?)
 }
 
-#[cfg(feature = "aws-lc-rs")]
 fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
-}
-
-#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-fn provider() -> rustls::crypto::CryptoProvider {
-    #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
+    #[cfg(feature = "aws-lc-rs")]
+    {
+        rustls::crypto::aws_lc_rs::default_provider()
+    }
+    #[cfg(not(feature = "aws-lc-rs"))]
+    {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+    }
 }
 
 fn tls(certified: &rcgen::CertifiedKey<rcgen::KeyPair>) -> TestResult<Arc<ServerConfig>> {

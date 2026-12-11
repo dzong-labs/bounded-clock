@@ -32,7 +32,7 @@ unwrap_used = "deny"
 
 [features]
 default = ["aws-lc-rs"]
-# rustls's crypto provider for NTS key exchange; with both on, aws-lc-rs is used.
+# With both on, aws-lc-rs is used.
 aws-lc-rs = ["rustls/aws_lc_rs"]
 ring = ["rustls/ring"]
 # ManualClock and ManualTime, which a test sets by hand.

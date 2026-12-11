@@ -55,15 +55,16 @@ pub(crate) fn tls(roots: RootCertStore) -> Result<Arc<ClientConfig>, NtsError> {
     Ok(Arc::new(config))
 }
 
-#[cfg(feature = "aws-lc-rs")]
 fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
-}
-
-#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-fn provider() -> rustls::crypto::CryptoProvider {
-    #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
+    #[cfg(feature = "aws-lc-rs")]
+    {
+        rustls::crypto::aws_lc_rs::default_provider()
+    }
+    #[cfg(not(feature = "aws-lc-rs"))]
+    {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+    }
 }
 
 #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
