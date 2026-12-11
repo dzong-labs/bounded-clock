@@ -39,6 +39,8 @@ cargo run --example watch
 
 NTS needs outbound UDP 123 and TCP 4460. `cargo run --example watch -- <host>...` names other NTS servers; a sync needs three that answer.
 
+NTS uses rustls with aws-lc-rs as its crypto provider, which needs a C compiler to build. An app whose rustls uses ring adds `default-features = false, features = ["ring"]` to the dependency, so only one provider is compiled in. With both features on, aws-lc-rs is used; with neither, the crate doesn't build.
+
 ## Docs
 
 - [The clock](docs/specs/clock.md): the port, the faults, NTP and NTS, the clocks and the tests each requires.
