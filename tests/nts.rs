@@ -206,7 +206,7 @@ fn certificate() -> TestResult<rcgen::CertifiedKey<rcgen::KeyPair>> {
 }
 
 fn tls(certified: &rcgen::CertifiedKey<rcgen::KeyPair>) -> TestResult<Arc<ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?

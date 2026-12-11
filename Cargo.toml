@@ -38,7 +38,7 @@ test-util = ["tokio/sync"]
 aes-siv = "0.8.0"
 getrandom = "0.4.3"
 parking_lot = "0.13.0"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["rt", "time"] }
 webpki-roots = "1.0.9"
@@ -50,7 +50,7 @@ libc = "0.2.190"
 bounded-clock = { path = ".", features = ["test-util"] }
 divan = "0.1.21"
 proptest = "1.11.0"
-rcgen = "0.14.10"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1.53.2", features = ["macros", "rt", "test-util", "time"] }
 
 [[bench]]
