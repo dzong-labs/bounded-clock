@@ -38,7 +38,7 @@ Enable the hooks once per clone:
 git config core.hooksPath .githooks
 ```
 
-The prepare-commit-msg hook signs off each commit. The pre-push hook needs `cargo-llvm-cov`, `cargo-audit` and `cargo-deny`. The Linux clock compiles only on Linux, and CI runs mutation testing there: `scripts/linux.sh` runs clippy, the tests or `cargo mutants` locally in podman.
+The prepare-commit-msg hook signs off each commit. The pre-push hook needs `cargo-llvm-cov`, `cargo-audit` and `cargo-deny`. The Linux clock compiles only on Linux, and CI runs mutation testing there: `scripts/linux.sh` runs clippy, the tests or `cargo mutants` locally in podman. `scripts/linux.sh mutants` tests only the lines changed since the branch left `origin/main`, as CI does. Install cargo-mutants into the container's tools volume once with `scripts/linux.sh install --locked --root /tools cargo-mutants@27.1.0`. The build output goes with the container; only the toolchain, the cargo registry and the tools stay in named volumes.
 
 ## Proofs
 

@@ -58,7 +58,7 @@ git config core.hooksPath .githooks
 
 `deny.toml` allows crates only from crates.io and under permissive licenses, and bans wildcard versions and OpenSSL. The crate's lints deny `unsafe` outside the two libc calls the Linux clock needs, and deny `unwrap`, `expect`, `panic!` and indexing, tests included.
 
-`scripts/linux.sh` runs any cargo command for the Linux target in a podman container, so the Linux-only code compiles, tests and mutates on Windows. Mutation testing runs in CI on each pull request, on the lines it changes.
+`scripts/linux.sh` runs any cargo command for the Linux target in a podman container, so the Linux-only code compiles, tests and mutates on Windows. Mutation testing runs in CI on each pull request, on the lines it changes, and `scripts/linux.sh mutants` runs it locally on the lines the branch changes.
 
 Four fuzz targets under `fuzz/` cover the parsers that read hostile input: the NTP reply, the NTS key exchange response, NTP extension fields, and NTS reply verification. Each pull request fuzzes every target for 30 seconds, and the weekly workflow fuzzes each for ten minutes, runs the property tests with 100,000 cases, and checks that the release package is reproducible: `scripts/reproducible.sh` packages the crate twice, from two clones, and compares them bit for bit. It also measures branch coverage, which needs a nightly toolchain, and shows it in the run's summary. Locally, on Linux, with a nightly toolchain and `cargo-fuzz`:
 
