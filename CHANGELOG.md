@@ -11,6 +11,7 @@ Each release lists what changed for people who build on bounded-clock. Security 
 ### Changed
 
 - `NtpClock` keeps the interval from the lowest to the highest point a majority of servers cover, rather than the overlap of the largest clique. A reading holds actual time whenever most servers are honest, even when a liar's range overlaps theirs, at the cost of a wider bound when servers only partly overlap. A server is a falseticker when its range holds no point a majority covers.
+- NTS key exchange uses aws-lc-rs as rustls's crypto provider, in place of ring, which rustls 0.23.48 deprecates. Building it needs a C compiler, and on some targets cmake. The provider is chosen with the `aws-lc-rs` feature, the default, or the `ring` feature, so an app can match the provider its own rustls uses; rustls with both compiled in and no process default panics in `ClientConfig::builder()`.
 
 ### Fixed
 

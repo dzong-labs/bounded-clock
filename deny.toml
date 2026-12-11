@@ -30,18 +30,12 @@ wildcards = "deny"
 # Two versions of one crate build twice and audit twice. It isn't a fault
 # on its own, since it usually waits on an upstream release, so it warns.
 multiple-versions = "warn"
-# Duplicates that only an upstream release can remove, each the older
-# version. A new duplicate, or a newer version of one of these, still
-# warns.
-skip = [
-    { crate = "getrandom@0.2.17", reason = "ring uses it; the clock uses 0.4" },
-]
-# OpenSSL would be a second TLS and crypto stack beside rustls and ring;
+# OpenSSL would be a second TLS and crypto stack beside rustls and aws-lc-rs;
 # native-tls is how it usually arrives.
 deny = [
-    { crate = "native-tls", reason = "rustls and ring are the clock's TLS and crypto" },
-    { crate = "openssl", reason = "rustls and ring are the clock's TLS and crypto" },
-    { crate = "openssl-sys", reason = "rustls and ring are the clock's TLS and crypto" },
+    { crate = "native-tls", reason = "rustls and aws-lc-rs are the clock's TLS and crypto" },
+    { crate = "openssl", reason = "rustls and aws-lc-rs are the clock's TLS and crypto" },
+    { crate = "openssl-sys", reason = "rustls and aws-lc-rs are the clock's TLS and crypto" },
 ]
 
 [sources]

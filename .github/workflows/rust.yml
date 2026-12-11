@@ -66,6 +66,12 @@ jobs:
     - name: Clippy
       run: cargo clippy --workspace --all-targets --all-features --locked
 
+    - name: Clippy with the ring provider alone
+      run: cargo clippy --workspace --all-targets --no-default-features --features ring,test-util --locked
+
+    - name: Test with the ring provider alone
+      run: cargo test --locked --no-default-features --features ring,test-util --lib --test nts
+
     - name: Docs
       run: cargo doc --workspace --no-deps --locked
 
