@@ -5,8 +5,8 @@ name: DCO
 # on every pull request, whatever it changes. A bot can't certify the DCO,
 # so on a pull request GitHub says Dependabot opened, Dependabot's own
 # commits are exempt; anyone else's commits on it are still checked. In the
-# merge queue the job only reports: the pull request's commits were checked
-# before it could join, and the queue's own commit is GitHub's.
+# merge queue the check only reports success: the pull request's commits
+# passed it before they could be queued.
 on:
   pull_request:
     branches: [ "main" ]
