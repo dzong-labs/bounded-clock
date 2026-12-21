@@ -15,7 +15,7 @@ Each release lists what changed for people who build on bounded-clock. Security 
 
 ### Fixed
 
-- An NTP answer's bound could miss the true offset by a few nanoseconds, because the round trip's half, the root distance and the server's timestamps all rounded down. The bound now rounds up, with 1 ns for the timestamps' lost fractions.
+- An NTP answer's bound could miss the actual offset by a few nanoseconds, because the round trip's half, the root distance and the server's timestamps all rounded down. The bound now rounds up, with 1 ns for the timestamps' lost fractions.
 - An NTP answer's bound left out the server's precision, how finely its clock reads, which RFC 5905 §8 counts. The bound now adds it. A reply claiming a precision coarser than 2^−6 s is refused, including the 0 some SNTP servers send in place of a real precision.
 
 ## 0.1.0
