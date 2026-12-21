@@ -8,7 +8,7 @@ inputs:
 
 outputs:
   changed:
-    description: "'true' when a changed path matches, or when the run isn't a pull request or a push, or its changes can't be listed."
+    description: "'true' when a changed path matches, or when the run isn't a pull request, a merge group or a push, or its changes can't be listed."
     value: ${{ steps.diff.outputs.changed }}
 
 runs:
@@ -21,9 +21,11 @@ runs:
       EVENT: ${{ github.event_name }}
       BASE_REF: ${{ github.base_ref }}
       BEFORE: ${{ github.event.before }}
+      QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
     run: |
       case "$EVENT" in
         pull_request) range="origin/$BASE_REF...HEAD" ;;
+        merge_group) range="$QUEUE_BASE..HEAD" ;;
         push) range="$BEFORE..HEAD" ;;
         *) range= ;;
       esac
