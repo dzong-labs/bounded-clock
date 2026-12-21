@@ -15,6 +15,7 @@ Each release lists what changed for people who build on bounded-clock. Security 
 
 ### Fixed
 
+- `NtpClock` grew its bounds by 500 ppm of monotonic time, but the drift limit is 500 ppm of actual time, and a monotonic clock running that slow counts less time than passed. On such a clock a bound fell short by 0.25 ppm of the time since its sample, 16 µs over a 64 s poll, so a reading could miss actual time. Bounds now grow by 500.251 ppm of monotonic time, rounded up, which the unmeasured drift allowance in `ClockStatus` reports as 500,251 ppb.
 - An NTP answer's bound could miss the actual offset by a few nanoseconds, because the round trip's half, the root distance and the server's timestamps all rounded down. The bound now rounds up, with 1 ns for the timestamps' lost fractions.
 - An NTP answer's bound left out the server's precision, how finely its clock reads, which RFC 5905 §8 counts. The bound now adds it. A reply claiming a precision coarser than 2^−6 s is refused, including the 0 some SNTP servers send in place of a real precision.
 

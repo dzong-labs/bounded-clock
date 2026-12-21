@@ -439,7 +439,7 @@ mod tests {
             answer.aged(moment(52_000_000_000, 3_000_000_000, 3)),
             Sample {
                 offset: -3,
-                bound: 7 + 1_000_000,
+                bound: 7 + 1_000_502,
             }
         );
         assert_eq!(
@@ -447,6 +447,20 @@ mod tests {
             7
         );
         assert_eq!(answer.aged(moment(49_000_000_000, 0, 0)).bound, 7);
+    }
+
+    #[test]
+    fn an_answer_ages_by_the_actual_time_a_slow_monotonic_clock_stands_for() {
+        let answer = Answer {
+            sample: Sample {
+                offset: 0,
+                bound: 7,
+            },
+            leap: None,
+            at: moment(50_000_000_000, 1_000_000_000, 0),
+        };
+        let slow = answer.aged(moment(50_003_998_000, 1_003_998_000, 0));
+        assert_eq!(slow.bound, 7 + 2_001);
     }
 
     #[test]
