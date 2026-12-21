@@ -901,17 +901,17 @@ fn stepping(
 #[test]
 fn a_step_during_a_sync_moves_actual_time_with_the_monotonic_clock() -> TestResult {
     for by in [50_000_000, -50_000_000] {
-        let truth = wall()?;
-        let time = Arc::new(ManualTime::new(truth));
+        let actual = wall()?;
+        let time = Arc::new(ManualTime::new(actual));
         let (first, first_asked) = counting(vec![Answer::Ahead(0)])?;
         let (second, second_asked) = counting(vec![Answer::Ahead(0)])?;
         let third = stepping(time.clone(), by, vec![first_asked, second_asked])?;
         let servers = vec![first, second, third];
         let clock = NtpClock::sync_with(patient(servers), time.clone())?;
-        assert_eq!(time.wall(), truth.wrapping_add_signed(by));
+        assert_eq!(time.wall(), actual.wrapping_add_signed(by));
         let now = clock.now()?;
         assert!(
-            now.earliest.0 <= truth && truth <= now.latest.0,
+            now.earliest.0 <= actual && actual <= now.latest.0,
             "{by}: {now:?}"
         );
         assert!(now.width() <= 2 * DISPERSION + 2, "{by}: {now:?}");

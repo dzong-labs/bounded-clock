@@ -217,15 +217,21 @@ mod tests {
             time.step(8_000_000);
             for _ in 0..3 {
                 time.advance(Duration::from_millis(1));
-                let truth = time.wall() - 8_000_000;
+                let actual = time.wall() - 8_000_000;
                 let now = clock.now()?;
-                assert!(now.earliest.0 <= truth && truth <= now.latest.0, "{now:?}");
+                assert!(
+                    now.earliest.0 <= actual && actual <= now.latest.0,
+                    "{now:?}"
+                );
             }
             time.step(20_000_000);
             assert_eq!(clock.now(), Err(ClockFault::Jumped { by: 20_000_000 }));
-            let truth = time.wall() - 28_000_000;
+            let actual = time.wall() - 28_000_000;
             let now = clock.now()?;
-            assert!(now.earliest.0 <= truth && truth <= now.latest.0, "{now:?}");
+            assert!(
+                now.earliest.0 <= actual && actual <= now.latest.0,
+                "{now:?}"
+            );
             let status = clock.status();
             assert!(status.width.is_some_and(|width| width >= 56_000_000));
         }

@@ -1372,7 +1372,7 @@ mod simulation {
             self.clock.add(sample(offset, MS as u64, error))
         }
 
-        fn contains_truth(&self) -> Result<bool, ClockFault> {
+        fn contains_actual_time(&self) -> Result<bool, ClockFault> {
             let reading = self.clock.now()?;
             let (earliest, latest) = (i128::from(reading.earliest.0), i128::from(reading.latest.0));
             Ok(earliest <= self.now && self.now <= latest)
@@ -1393,12 +1393,12 @@ mod simulation {
                 node.rate += (wander * 1_250.0) as i64;
                 for _ in 0..=outage {
                     node.pass(poll / 2)?;
-                    prop_assert!(node.contains_truth().unwrap_or(true));
+                    prop_assert!(node.contains_actual_time().unwrap_or(true));
                     node.pass(poll / 2)?;
-                    prop_assert!(node.contains_truth().unwrap_or(true));
+                    prop_assert!(node.contains_actual_time().unwrap_or(true));
                 }
                 prop_assert_eq!(node.resync(node.offset()?, error), Ok(()));
-                prop_assert_eq!(node.contains_truth(), Ok(true));
+                prop_assert_eq!(node.contains_actual_time(), Ok(true));
             }
         }
     }
@@ -1414,7 +1414,7 @@ mod simulation {
         assert!(node.clock.drift().allowance < MAX_DRIFT_PPB);
         node.rate = 300_000;
         node.pass(300 * 1_000_000_000)?;
-        assert_eq!(node.contains_truth(), Ok(false));
+        assert_eq!(node.contains_actual_time(), Ok(false));
         assert_eq!(node.resync(node.offset()?, 0.0), Err(ClockFault::Drifted));
         assert_eq!(node.clock.drift(), Drift::UNMEASURED);
         Ok(())
