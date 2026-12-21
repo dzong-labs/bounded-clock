@@ -32,4 +32,4 @@ A model written by hand can drift from the code. [Kani](https://github.com/model
 |---------|--------|
 | `select.rs` | For one to five ranges, in every order their ends can take, `select` returns the lowest and highest points a majority covers, or `None` when no point is covered, as `select_some` and `select_none` state. `holds_a_majority_point` equals `holdsAMajorityPoint`. For three answers, `vote` fails with `Disagree` only when no point is covered by a majority, as `vote_disagree_iff` states; otherwise its sample covers every point a majority covers, as `vote_covers` states, and some answer is a trueticker. The flags and leaps are left to proptests: checking the flags doubles the run, and sorting the leaps, a list of symbolic length, takes past fifteen minutes. |
 
-CI runs `cargo kani` when a Rust file that names `kani` or the build settings change; [CONTRIBUTING.md](../CONTRIBUTING.md#proofs) gives the command that runs it locally.
+CI runs `cargo kani` when any Rust code or the build settings change; [CONTRIBUTING.md](../CONTRIBUTING.md#proofs) gives the command that runs it locally.

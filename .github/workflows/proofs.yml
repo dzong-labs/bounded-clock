@@ -34,39 +34,51 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      kani: ${{ steps.kani.outputs.changed }}
+      rust: ${{ steps.rust.outputs.changed }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
         fetch-depth: 0
-    # Found rather than listed, so a new harness file is covered without
-    # editing this pipeline.
-    - id: harnesses
-      run: echo "pattern=$(git -c core.quotePath=false grep -lw kani -- '*.rs' | sed 's/[][\.^$*+?(){}|]/\\&/g; s/.*/^&$/' | paste -sd '|')" >> "$GITHUB_OUTPUT"
-    - id: kani
+    - id: rust
       uses: ./.github/actions/changes
       with:
-        pattern: '${{ steps.harnesses.outputs.pattern }}|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain\.toml$|^\.github/(workflows/proofs\.yml|actions/changes/)'
+        pattern: '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain\.toml$|^\.github/(workflows/proofs\.yml|actions/)'
 
-  # It takes minutes, so it runs only when a file with harnesses or the
-  # build settings change.
+  # It takes minutes, so it runs only when Rust code or its build settings
+  # change.
   kani:
     needs: changes
-    if: needs.changes.outputs.kani == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      KANI_VERSION: 0.68.0
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+    - uses: ./.github/actions/setup-rust
+    # Setup links ~/.kani to the nightly it installs, so the nightly is kept too.
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        kani-version: '0.68.0'
-        args: --jobs 4 --output-format=terse
+        path: |
+          ~/.cargo/bin/cargo-kani
+          ~/.cargo/bin/kani
+          ~/.kani
+          ~/.rustup/toolchains/nightly-*
+        key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}
+    - name: Install Kani
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        cargo install --locked kani-verifier --version "$KANI_VERSION"
+        cargo kani setup
+    - name: Kani
+      run: cargo kani --jobs 4 --output-format=terse
 
   # The required status check for the proofs. A skipped Kani passes only when
-  # no file it checks changed.
+  # no Rust code or build settings changed.
   proofs-passed:
     name: proofs passed
     if: always()
@@ -74,5 +86,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Require every job to succeed
-      if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || (needs.changes.outputs.kani != 'false' && contains(needs.*.result, 'skipped'))
+      if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || (needs.changes.outputs.rust != 'false' && contains(needs.*.result, 'skipped'))
       run: exit 1
