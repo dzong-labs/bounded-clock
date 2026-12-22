@@ -520,18 +520,18 @@ impl<T: TimeSource> Sampled<T> {
 }
 
 #[cfg(kani)]
-mod verification {
+pub(crate) mod verification {
     use super::*;
 
     // As in ntp/packet.rs: free 64-bit inputs, or a symbolic elapsed time,
     // take the solver past five minutes.
-    fn near<const N: usize>(edges: [i128; N]) -> i128 {
+    pub(crate) fn near<const N: usize>(edges: [i128; N]) -> i128 {
         let at: usize = kani::any();
         kani::assume(at < N);
         edges[at] + i128::from(kani::any::<i8>())
     }
 
-    fn fits<T: TryFrom<i128>>(value: i128) -> T {
+    pub(crate) fn fits<T: TryFrom<i128>>(value: i128) -> T {
         let value = T::try_from(value).ok();
         kani::assume(value.is_some());
         value.unwrap()
@@ -765,6 +765,104 @@ mod verification {
             reading.map(|reading| (reading.earliest.0, reading.latest.0)),
             model
         );
+    }
+
+    fn carried(carry: Carry, now: u64) -> i128 {
+        let steps = i128::from(carry.steps);
+        carry.decaying_since.map_or(steps, |since| {
+            let elapsed = (i128::from(now) - i128::from(since)).max(0);
+            (steps - (elapsed * 83_333 / 1_000_000).min(U64_MAX)).max(0)
+        })
+    }
+
+    fn next(carry: Carry, size: u64, dropped: bool, now: u64) -> Carry {
+        if size > 0 {
+            return Carry {
+                steps: fits((carried(carry, now) + i128::from(size)).min(U64_MAX)),
+                drops: 0,
+                decaying_since: None,
+            };
+        }
+        if !dropped || carry.steps == 0 || carry.decaying_since.is_some() {
+            return carry;
+        }
+        let drops = (i128::from(carry.drops) + 1).min(255);
+        Carry {
+            steps: carry.steps,
+            drops: fits(drops),
+            decaying_since: (drops >= 2).then_some(now),
+        }
+    }
+
+    fn carry() -> Carry {
+        Carry {
+            steps: fits(near([0, U64_MAX])),
+            drops: kani::any(),
+            decaying_since: kani::any::<bool>().then(|| fits(near([0, U64_MAX]))),
+        }
+    }
+
+    #[kani::proof]
+    fn carry_matches_the_model() {
+        let carry = carry();
+        let now = fits(near([0, U64_MAX]));
+        let size = fits(near([0, U64_MAX]));
+        let dropped = kani::any();
+        assert_eq!(i128::from(carry.at(now)), carried(carry, now));
+        assert_eq!(
+            carry.next(size, dropped, now),
+            next(carry, size, dropped, now)
+        );
+    }
+
+    #[kani::proof]
+    fn carry_never_grows_with_time() {
+        let carry = carry();
+        let now: u64 = fits(near([0, U64_MAX]));
+        let later = now.saturating_add(kani::any::<u8>().into());
+        assert!(carry.at(later) <= carry.at(now));
+    }
+
+    #[kani::proof]
+    fn stepped_matches_the_model() {
+        let slack: u64 = fits(near([0, i128::from(MAX_BOUND), U64_MAX]));
+        let limit = i128::from(MAX_STEP) + i128::from(slack);
+        let jump = near([
+            -2 * U64_MAX,
+            -limit,
+            -i128::from(slack),
+            0,
+            i128::from(slack),
+            limit,
+            U64_MAX,
+        ]);
+        let size = jump.abs();
+        let model = if limit < size {
+            i128::from(clamp_i64(jump)).abs()
+        } else {
+            let widen = (size.min(U64_MAX) + i128::from(slack)).min(U64_MAX);
+            let divergence = (widen - i128::from(slack)).max(0);
+            if i128::from(slack) < divergence {
+                divergence
+            } else {
+                0
+            }
+        };
+        assert_eq!(i128::from(stepped(step(jump, slack, 0), slack)), model);
+    }
+
+    #[kani::proof]
+    fn reading_matches_the_model() {
+        let at: u64 = fits(near([0, U64_MAX]));
+        let bound: u64 = fits(near([0, i128::from(MAX_BOUND), U64_MAX]));
+        let (at, bound) = (i128::from(at), i128::from(bound));
+        let model = (bound <= i128::from(MAX_BOUND))
+            .then(|| ((at - bound).max(0), (at + bound).min(U64_MAX)));
+        let reading = reading(fits(at), fits(bound))
+            .ok()
+            .map(|reading| (i128::from(reading.earliest.0), i128::from(reading.latest.0)));
+        assert_eq!(reading, model);
+        assert!(reading.is_none_or(|(earliest, latest)| earliest <= latest));
     }
 }
 
@@ -1798,6 +1896,44 @@ mod simulation {
             let reading = clock.now()?;
             let actual = actual + gaps.0 + gaps.1;
             prop_assert!(reading.earliest.0 <= actual && actual <= reading.latest.0, "{actual} not in {reading:?}");
+        }
+
+        #[test]
+        fn a_carry_holds_a_step_until_the_second_drop_then_decays_at_the_slew_rate(
+            reads in vec(
+                (
+                    prop_oneof![4 => Just(0u64), 2 => 1u64..20_000_000, 1 => Just(u64::MAX)],
+                    any::<bool>(),
+                    prop_oneof![Just(0u64), 0u64..200_000_000, Just(u64::MAX / 4)],
+                ),
+                1..40,
+            ),
+        ) {
+            let mut carry = Carry::default();
+            let (mut now, mut held, mut drops, mut since) = (0u64, 0u64, 0, 0u64);
+            for (size, dropped, after) in reads {
+                now = now.saturating_add(after);
+                let before = carry.at(now);
+                carry = carry.next(size, dropped, now);
+                prop_assert_eq!(carry.at(now), before.saturating_add(size));
+                if size > 0 {
+                    (held, drops) = (before.saturating_add(size), 0);
+                } else if dropped && held > 0 && drops < DROPS_BEFORE_DECAY {
+                    drops += 1;
+                    since = now;
+                }
+                let later = now.saturating_add(after);
+                prop_assert!(carry.at(later) <= carry.at(now));
+                let left = |at: u64| {
+                    if drops < DROPS_BEFORE_DECAY {
+                        held
+                    } else {
+                        held.saturating_sub(slewed(at.saturating_sub(since)))
+                    }
+                };
+                prop_assert_eq!(carry.at(now), left(now));
+                prop_assert_eq!(carry.at(later), left(later));
+            }
         }
     }
 
