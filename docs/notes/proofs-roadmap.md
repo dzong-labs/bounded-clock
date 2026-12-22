@@ -1,7 +1,7 @@
 ---
 title: Proofs roadmap
 type: note
-summary: The order in which the Lean proofs under proofs/ take on the guarantees in docs/assume-guarantee.md; the bracket, G2, is the one everything else rests on, and its chain from NTP answers to a reading is proved, with the Linux path's still open.
+summary: The order in which the Lean proofs under proofs/ take on the guarantees in docs/assume-guarantee.md; the bracket, G2, is the one everything else rests on, and its chain from NTP answers to a reading is proved, as are the Linux path's carry and its readings' form; the Linux path's chain is next.
 status: evolving
 ---
 
@@ -29,21 +29,22 @@ status: evolving
 - `spanning_brackets`, `now_brackets` and `now_brackets_measured`: G2's step from the window to a reading. `Sampled::now` meets the ranges of the window that don't fault and clamps where they meet into a `u64`, `0` below and `u64::MAX` above; since actual time is a `Nanos` (A9), neither clamp excludes it. When each sample held actual time at its moment and rests on A5, A6 and A11 since, the reading holds actual time. `now_wellFormed`: G1 for `Sampled::now`. A9; E8, E9. The model is written by hand; Kani checks `meet` and `spanning` equal it, and a proptest checks readings whose ranges pass either end of the `u64` range.
 - `bracketed`: G1 and G2, end to end, for a clock synced over NTP or NTS. `answered_holds` takes one honest answer from its exchange through `measure` and `Answer::aged`; `sync_holds` takes a sync whose answers are fewer than half false through `vote`; `bracketed` takes every sample of the window through `now_brackets_measured` to a reading `Sampled::now` returns, at an instant during the call, as `Guarantees.Bracketed` states it. A2, A3, A5, A6, A8, A9 and A11 are hypotheses, and `τ` counts the timescale A1 declares; across a UTC leap A5 and A11 fail, and G13 faults instead. A4 enters only as which replies are answers, and A7 only as `may_be_past`, which turns a reading into a fault. Which samples `Sampled::take` keeps doesn't matter: the theorem holds for any window whose samples each meet the hypotheses.
 
-Kani checks the Rust against the models written by hand: `select` and `holds_a_majority_point` for one to five ranges, `vote` for three answers, `Answer::aged` and `Taken::range` near the ends of their inputs, `Drift::of` and `Drift::grown` for one pair of samples and fixed elapsed times, `meet` for up to three ranges, `spanning` near both ends of the `u64` range, and `from_ntp` for any stamp, as [proofs/README.md](../../proofs/README.md#kani) says. CI runs it on any Rust change. A Kani failure fails `proofs passed`, the check a merge requires.
+- `carried_antitone`, `held` and `second_drop_decays`: G2's step on the Linux path, the carry `LinuxClock` adds to the kernel's bound for steps the kernel wasn't told of (A6). `Carry::at` never increases as monotonic time does. `next_carried`: at the reading that sees a step, the step adds to what's carried, saturating at `u64::MAX`, and a reading with none leaves it as it is. `held`: a step stays whole, at every later time, through readings with no step and fewer than two drops of the kernel's bound. `second_drop_decays`: the second drop starts the decay, at `MAX_SLEW_PPM` from what was held. `next_unstepped_le`: a reading with no step never raises the carry later. `widen_covers`: a reading that doesn't fault widens the kernel's bound by at least its own jump and everything still carried (E20). That the kernel's bound covers a step once it has dropped twice, and that chrony slews no faster than `MAX_SLEW_PPM`, are what [the Linux clock](../specs/clock.md#the-linux-clock) takes of chrony; A6 doesn't state them. `reading_wellFormed`: G1 on the Linux path, since `LinuxClock::reading` returns only what `wall::reading` gives. `reading_brackets`: that reading holds actual time when the bound does (A9; E8, E9). The model is written by hand; Kani checks the Rust against it, and a proptest runs random readings through `Carry::next`.
+
+Kani checks the Rust against the models written by hand: `select` and `holds_a_majority_point` for one to five ranges, `vote` for three answers, `Answer::aged` and `Taken::range` near the ends of their inputs, `Drift::of` and `Drift::grown` for one pair of samples and fixed elapsed times, `meet` for up to three ranges, `spanning` near both ends of the `u64` range, `Carry::at`, `Carry::next`, `stepped` and `wall::reading` near the ends of their inputs, `Last::next`'s widening against `widen_covers` for small carries and jumps near zero and `MAX_STEP`, and `from_ntp` for any stamp, as [proofs/README.md](../../proofs/README.md#kani) says. CI runs it on any Rust change. A Kani failure fails `proofs passed`, the check a merge requires.
 
 ## Next, in order
 
 Each item gets a Lean proof, a Kani harness checking the Rust against the Lean model, and a proptest.
 
-1. **G2 on the Linux path: `Carry`** (`wall.rs`). `at(now)` never increases as `now` does, and a step isn't forgotten before the kernel's bound drops twice. A6. The NTP path's chain ends in `bracketed`.
-2. **G1 on the Linux path.** `wall::reading` gives `earliest ≤ latest`, or a fault. `now_wellFormed` covers `Sampled::now`.
-3. **G4 and G6 over `wall::wait`.** It resolves `Ok` only on a reading whose `earliest` is past `until`, strictly (E1), and `Err` on the first fault (E36).
-4. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
+1. **G2 end to end on the Linux path.** State what [the Linux clock](../specs/clock.md#the-linux-clock) takes of chrony as hypotheses, and in A6: the kernel's bound covers the system clock's error but for the steps carried, it covers a step once it has dropped twice since, and chrony slews no faster than `MAX_SLEW_PPM`. Then chain readings through `Last::next` and take `widen_covers` and `reading_brackets` to `Guarantees.Bracketed` for `LinuxClock`, as `bracketed` does for NTP.
+2. **G4 and G6 over `wall::wait`.** It resolves `Ok` only on a reading whose `earliest` is past `until`, strictly (E1), and `Err` on the first fault (E36).
+3. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
    1. Calendar (`ntp/leap.rs`): the steps inlined in `end_of_month` give the next month's start, across year ends and in February of leap and common years, 2000 and 2100 included; `leap_at` guards an inserted leap at month end and a deleted one a second before.
    2. `Sampled::take` (`wall.rs`) past a leap: the window is replaced, and the result is `Drifted` exactly when the old ranges, widened by one second, don't overlap the new sample.
    3. The open question: does G11, commit-wait, hold across the repeated second of an inserted leap?
-5. **G7 and G8: `earliest` never steps back on one clock.** The code doesn't meet G7 yet: when an old, narrow sample leaves the window, `earliest` can step back. It needs a Rust change first, a floor kept with `fetch_max` and reset after a UTC leap, then the proof that the floor never breaks G2. E25, E31, E32.
-6. **G14 and G15.** No `Ok` reading before a sync, and the width cap: the Linux path faults when the kernel's bound exceeds `MAX_BOUND`.
+4. **G7 and G8: `earliest` never steps back on one clock.** The code doesn't meet G7 yet: when an old, narrow sample leaves the window, `earliest` can step back. It needs a Rust change first, a floor kept with `fetch_max` and reset after a UTC leap, then the proof that the floor never breaks G2. E25, E31, E32.
+5. **G14 and G15.** No `Ok` reading before a sync, and the width cap: the Linux path faults when the kernel's bound exceeds `MAX_BOUND`.
 
 ## Lower priority
 

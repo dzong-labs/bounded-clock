@@ -146,6 +146,53 @@ impl<T: TimeSource> Clock for LinuxClock<T> {
     }
 }
 
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::wall::verification::{fits, near};
+
+    #[kani::proof]
+    fn a_reading_widens_by_its_jump_and_the_carry() {
+        let start = 1u64 << 62;
+        let carried: u64 = kani::any::<u32>().into();
+        let carry = Carry::default().next(carried, false, start);
+        let carry = if kani::any() {
+            carry.next(0, true, start).next(0, true, start)
+        } else {
+            carry
+        };
+        let last = Last {
+            moment: Moment {
+                wall: start,
+                monotonic: start,
+                uncertainty: kani::any::<u8>().into(),
+            },
+            kernel: kani::any::<u8>().into(),
+            carry,
+        };
+        let uncertainty: u64 = kani::any::<u8>().into();
+        let slack = i128::from(last.moment.uncertainty) + i128::from(uncertainty);
+        let elapsed: u64 = if kani::any() { 64_000_000_000 } else { 0 };
+        let jump = if kani::any() { 1 } else { -1 } * near([0, 10_000_000]);
+        let now = Moment {
+            wall: fits(i128::from(start + elapsed) + jump),
+            monotonic: start + elapsed,
+            uncertainty,
+        };
+        let (_, advanced) = last.next(kani::any::<u8>().into(), now);
+        let Ok(slack_ok) = advanced.slack else {
+            assert!(jump.abs() > 10_000_000 + slack);
+            return;
+        };
+        assert_eq!(i128::from(slack_ok), slack);
+        let widen = advanced.carried.saturating_add(slack_ok);
+        if widen <= MAX_BOUND {
+            assert!(jump.unsigned_abs() <= u128::from(widen));
+            assert!(last.carry.at(now.monotonic) <= widen);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
