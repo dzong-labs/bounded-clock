@@ -41,7 +41,7 @@ A clock reads two clocks from a `TimeSource`: the system clock, which a time ser
 
 `moment()` reads the system clock between two readings of the monotonic clock, and takes the monotonic time as their middle. The gap between the two is the moment's uncertainty. It tries up to three times for a gap of 1 ms or less, and keeps the narrowest. A thread descheduled between the reads widens the reading by that uncertainty instead of reporting a jump.
 
-After a sample, actual time is read off the monotonic clock, so a step of the system clock doesn't move it. A step of up to 10 ms, plus the uncertainty of the two moments it was measured between, widens the bound by its size. A larger one is a jump. Off Linux, the monotonic clock isn't slewed with the system clock, so a divergence within twice the drift allowance since the sample is excused from the jump check, though it still widens the bound.
+After a sample, actual time is read off the monotonic clock, so a step of the system clock doesn't move it. A step of up to 10 ms, plus the uncertainty of the two moments it was measured between, widens the bound by its size. A larger one is a jump. A pause the monotonic clock misses shows only in that jump. A step or slew of the system clock back across the same span, by more than the drift allowance, hides the pause, and a reading can then miss actual time without a fault. This is a known limitation, A6 in [assume-guarantee](../assume-guarantee.md). Off Linux, the monotonic clock isn't slewed with the system clock, so a divergence within twice the drift allowance since the sample is excused from the jump check, though it still widens the bound.
 
 ## NTP
 

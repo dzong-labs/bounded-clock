@@ -19,7 +19,7 @@ def ρ : Int := 500
 /-- `MAX_DRIFT_PPB`. -/
 def maxDriftPpb : Int := (ρ * 1000000000 + (1000000 - ρ) - 1) / (1000000 - ρ)
 
-example : maxDriftPpb = 500251 := by decide
+theorem maxDriftPpb_eq : maxDriftPpb = 500251 := by decide
 
 /-- `wall::drift_at`. -/
 def driftAt (ppb elapsed : Int) : Int := min u64Max ((elapsed * ppb + 999999999) / 1000000000)
@@ -34,6 +34,26 @@ def A5 (m d : Int) : Prop := (1000000 - ρ) * d ≤ 1000000 * m ∧ 1000000 * m 
 theorem a5_within {m d : Int} (hm : 0 ≤ m) (hu : m ≤ u64Max) (h : A5 m d) :
     d - m ≤ drift m ∧ m - d ≤ drift m := by
   simp only [A5, drift, driftAt, maxDriftPpb, ρ, u64Max] at *
+  omega
+
+/-- `Drift`'s `allowance` and `baseline`. -/
+structure Drifting where
+  allowance : Int
+  baseline : Int
+
+/-- `Drift::grown`: the measured allowance over the baseline, the drift limit
+past it. -/
+def grown (g : Drifting) (e : Int) : Int :=
+  min u64Max (driftAt g.allowance (min e g.baseline) + driftAt maxDriftPpb (max 0 (e - g.baseline)))
+
+/-- `Drift::UNMEASURED`. -/
+def unmeasured : Drifting := ⟨maxDriftPpb, 0⟩
+
+/-- The drift part, as `Drift::UNMEASURED` and the drift past a measured
+baseline have it: at the drift limit, `grown` is at least `drift`. -/
+theorem drift_le_grown {b e : Int} (hb : 0 ≤ b) (he : 0 ≤ e) :
+    drift e ≤ grown ⟨maxDriftPpb, b⟩ e := by
+  simp only [grown, drift, driftAt, maxDriftPpb_eq, u64Max]
   omega
 
 end BoundedClock.Drift
