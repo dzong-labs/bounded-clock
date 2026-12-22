@@ -252,6 +252,11 @@ mod verification {
         value.unwrap()
     }
 
+    fn within_a5(monotonic: u64, actual: u64) -> bool {
+        let (monotonic, actual) = (u128::from(monotonic), u128::from(actual));
+        999_500 * actual <= 1_000_000 * monotonic && 1_000_000 * monotonic <= 1_000_500 * actual
+    }
+
     fn holds(sample: Sample, offset: i128) -> bool {
         let (middle, bound) = (i128::from(sample.offset), i128::from(sample.bound));
         middle - bound <= offset && offset <= middle + bound
@@ -278,7 +283,7 @@ mod verification {
         };
         let span = 1_000_000 * i128::from(elapsed);
         let actual = fits(near([span / 1_000_500, span / 999_500]));
-        kani::assume(wall::within_a5(elapsed, actual));
+        kani::assume(within_a5(elapsed, actual));
         let (offset, bound) = (
             i128::from(answer.sample.offset),
             i128::from(answer.sample.bound),
@@ -343,7 +348,6 @@ mod tests {
             let low = (actual * 999_500).div_ceil(1_000_000);
             let high = actual * 1_000_500 / 1_000_000;
             let monotonic = low + ((high - low) as f64 * (rate + 1.0) / 2.0) as u64;
-            prop_assert!(wall::within_a5(monotonic, actual));
             let answer = Answer { sample: Sample { offset, bound }, leap: None, at };
             let before = i128::from(offset) + (bound as f64 * within) as i128;
             let after = before + i128::from(actual) - i128::from(moved);

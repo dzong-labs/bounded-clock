@@ -11,14 +11,6 @@ use crate::{Moment, TimeSource};
 
 const MAX_DRIFT_PPM: u64 = 500;
 
-#[cfg(any(test, kani))]
-pub(crate) fn within_a5(monotonic: u64, actual: u64) -> bool {
-    let (monotonic, actual) = (u128::from(monotonic), u128::from(actual));
-    let ppm = u128::from(MAX_DRIFT_PPM);
-    (1_000_000 - ppm) * actual <= 1_000_000 * monotonic
-        && 1_000_000 * monotonic <= (1_000_000 + ppm) * actual
-}
-
 // A5 bounds drift per unit of actual time, but bounds grow over monotonic time,
 // which may run slow by that much: ρ / (1 − ρ), rounded up.
 pub(crate) const MAX_DRIFT_PPB: u64 =
