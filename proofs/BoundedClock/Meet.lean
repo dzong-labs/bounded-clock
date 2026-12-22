@@ -1,95 +1,112 @@
-import BoundedClock.Span
-
 /-!
 # Meet
 
-A reading is where a window of samples' spans meet, so one sample with a
-slow round trip doesn't widen it.
+`wall::meet` over ranges of `i128` ends: the later low end and the earlier
+high end, or `none` when there are none or two don't overlap. A reading is
+where a window of samples' ranges meet, so one sample with a slow round trip
+doesn't widen it; `measure` takes the drift where every pair's rate range
+meets.
 -/
 
-namespace BoundedClock
+namespace BoundedClock.Meet
 
-/-- Where two spans overlap: the later `earliest` and the earlier `latest`. -/
-def narrow (acc x : Span) : Span :=
-  ⟨max acc.earliest x.earliest, min acc.latest x.latest⟩
+def narrow (a b : Int × Int) : Int × Int := (max a.1 b.1, min a.2 b.2)
 
-/-- Where every span meets, or `none` when there are none or two don't overlap. -/
-def meet : List Span → Option Span
+def meet : List (Int × Int) → Option (Int × Int)
   | [] => none
-  | s :: ss =>
-    let m := ss.foldl narrow s
-    if m.earliest ≤ m.latest then some m else none
+  | p :: ps =>
+    let m := ps.foldl narrow p
+    if m.1 ≤ m.2 then some m else none
 
-/-- Narrowing spans that each contain actual time leaves a span containing it. -/
-theorem fold_brackets {t : Nat} :
-    ∀ (ss : List Span) (acc : Span),
-      acc.Brackets t → (∀ s ∈ ss, s.Brackets t) → (ss.foldl narrow acc).Brackets t
-  | [], _, hacc, _ => hacc
-  | x :: xs, acc, hacc, sound => by
-    apply fold_brackets xs
-    · have hx := sound x List.mem_cons_self
-      unfold Span.Brackets at *
-      simp only [narrow]
-      omega
-    · exact fun s hs => sound s (List.mem_cons_of_mem _ hs)
+/-- The range holds `t`. -/
+def Holds (t : Int) (p : Int × Int) : Prop := p.1 ≤ t ∧ t ≤ p.2
 
-/-- Narrowing lies within the starting span and within every span narrowed by. -/
+/-- A test of the low end and one of the high end that every range passes,
+where they meet passes, since `max` and `min` each pick one of their two. -/
+theorem fold_ends {L H : Int → Prop} :
+    ∀ (ps : List (Int × Int)) (acc : Int × Int), L acc.1 ∧ H acc.2 →
+      (∀ p ∈ ps, L p.1 ∧ H p.2) → L (ps.foldl narrow acc).1 ∧ H (ps.foldl narrow acc).2
+  | [], _, h, _ => h
+  | p :: ps, acc, h, all => by
+    apply fold_ends ps
+    · have hp := all p List.mem_cons_self
+      simp only [narrow, Int.max_def, Int.min_def]
+      constructor <;> split
+      · exact hp.1
+      · exact h.1
+      · exact h.2
+      · exact hp.2
+    · exact fun q hq => all q (List.mem_cons_of_mem _ hq)
+
+theorem meet_ends {L H : Int → Prop} {ps : List (Int × Int)} {m : Int × Int}
+    (all : ∀ p ∈ ps, L p.1 ∧ H p.2) (h : meet ps = some m) : L m.1 ∧ H m.2 := by
+  match ps, all, h with
+  | p :: ps, all, h =>
+    simp only [meet] at h
+    split at h
+    · cases h
+      exact fold_ends ps p (all p List.mem_cons_self) fun q hq => all q (List.mem_cons_of_mem _ hq)
+    · cases h
+
+theorem meet_le {ps : List (Int × Int)} {m : Int × Int} (h : meet ps = some m) : m.1 ≤ m.2 := by
+  match ps, h with
+  | p :: ps, h =>
+    simp only [meet] at h
+    split at h
+    · cases h; assumption
+    · cases h
+
+/-- Ranges that each hold actual time meet, and where they meet holds it. -/
+theorem meet_brackets {ps : List (Int × Int)} {t : Int} (nonempty : ps ≠ [])
+    (all : ∀ p ∈ ps, Holds t p) : ∃ m, meet ps = some m ∧ Holds t m := by
+  match ps, nonempty, all with
+  | p :: rest, _, all =>
+    have hm := fold_ends (L := (· ≤ t)) (H := (t ≤ ·)) rest p (all p List.mem_cons_self)
+      fun x hx => all x (List.mem_cons_of_mem _ hx)
+    refine ⟨rest.foldl narrow p, ?_, hm⟩
+    have : (rest.foldl narrow p).1 ≤ (rest.foldl narrow p).2 := Int.le_trans hm.1 hm.2
+    simp [meet, this]
+
 theorem fold_within :
-    ∀ (ss : List Span) (acc : Span),
-      (acc.earliest ≤ (ss.foldl narrow acc).earliest ∧
-        (ss.foldl narrow acc).latest ≤ acc.latest) ∧
-      ∀ s ∈ ss, s.earliest ≤ (ss.foldl narrow acc).earliest ∧
-        (ss.foldl narrow acc).latest ≤ s.latest
+    ∀ (ps : List (Int × Int)) (acc : Int × Int),
+      (acc.1 ≤ (ps.foldl narrow acc).1 ∧ (ps.foldl narrow acc).2 ≤ acc.2) ∧
+      ∀ p ∈ ps, p.1 ≤ (ps.foldl narrow acc).1 ∧ (ps.foldl narrow acc).2 ≤ p.2
   | [], acc => by simp
   | x :: xs, acc => by
     have ⟨⟨lo, hi⟩, rest⟩ := fold_within xs (narrow acc x)
     simp only [List.foldl_cons, narrow] at *
-    refine ⟨⟨by omega, by omega⟩, fun s hs => ?_⟩
-    cases List.mem_cons.mp hs with
+    refine ⟨⟨by omega, by omega⟩, fun p hp => ?_⟩
+    cases List.mem_cons.mp hp with
     | inl h => subst h; omega
-    | inr h => exact rest s h
+    | inr h => exact rest p h
 
-/-- Spans that each contain actual time meet, and where they meet contains it. -/
-theorem meet_brackets {ss : List Span} {t : Nat}
-    (nonempty : ss ≠ []) (sound : ∀ s ∈ ss, s.Brackets t) :
-    ∃ m, meet ss = some m ∧ m.Brackets t := by
-  match ss, nonempty, sound with
-  | s :: rest, _, sound =>
-    have hm := fold_brackets rest s (sound s List.mem_cons_self)
-      (fun x hx => sound x (List.mem_cons_of_mem _ hx))
-    refine ⟨rest.foldl narrow s, ?_, hm⟩
-    have hle : (rest.foldl narrow s).earliest ≤ (rest.foldl narrow s).latest := by
-      unfold Span.Brackets at hm; omega
-    simp [meet, hle]
-
-/-- Where spans meet, its `earliest` lies in every one of them. -/
-theorem meet_within {ss : List Span} {m : Span}
-    (h : meet ss = some m) : ∀ s ∈ ss, s.Brackets m.earliest := by
-  match ss, h with
-  | s :: rest, h =>
+/-- Where ranges meet, its low end lies in every one of them. -/
+theorem meet_within {ps : List (Int × Int)} {m : Int × Int}
+    (h : meet ps = some m) : ∀ p ∈ ps, Holds m.1 p := by
+  match ps, h with
+  | p :: rest, h =>
     simp only [meet] at h
     split at h
-    · rename_i hle
-      cases h
-      have ⟨⟨lo, hi⟩, within⟩ := fold_within rest s
+    · cases h
+      have ⟨⟨lo, hi⟩, within⟩ := fold_within rest p
       intro x hx
-      unfold Span.Brackets
+      unfold Holds
       cases List.mem_cons.mp hx with
       | inl hx => subst hx; omega
       | inr hx => have := within x hx; omega
     · cases h
 
-/-- Spans meet exactly when some time lies in all of them. -/
-theorem meet_none_iff {ss : List Span} (nonempty : ss ≠ []) :
-    meet ss = none ↔ ¬ ∃ t, ∀ s ∈ ss, s.Brackets t := by
+/-- Ranges meet exactly when some time lies in all of them. -/
+theorem meet_none_iff {ps : List (Int × Int)} (nonempty : ps ≠ []) :
+    meet ps = none ↔ ¬ ∃ t, ∀ p ∈ ps, Holds t p := by
   constructor
   · intro hnone ⟨t, ht⟩
     obtain ⟨m, hm, _⟩ := meet_brackets nonempty ht
     rw [hnone] at hm
     cases hm
   · intro hno
-    cases hmeet : meet ss with
+    cases hmeet : meet ps with
     | none => rfl
-    | some m => exact absurd ⟨m.earliest, meet_within hmeet⟩ hno
+    | some m => exact absurd ⟨m.1, meet_within hmeet⟩ hno
 
-end BoundedClock
+end BoundedClock.Meet

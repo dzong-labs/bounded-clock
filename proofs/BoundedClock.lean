@@ -10,3 +10,5 @@ import BoundedClock.Drift
 import BoundedClock.Aged
 import BoundedClock.Taken
 import BoundedClock.Measured
+import BoundedClock.Now
+import BoundedClock.Bracket

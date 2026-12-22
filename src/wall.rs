@@ -730,6 +730,42 @@ mod verification {
         assert_eq!(i128::from(grown_by), grown(drift, elapsed.into()));
         assert!(grown_by <= at(later));
     }
+
+    fn end() -> i128 {
+        near([
+            i128::from(i64::MIN) - 3 * U64_MAX,
+            0,
+            U64_MAX,
+            i128::from(i64::MAX) + 3 * U64_MAX,
+        ])
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn meet_matches_the_model() {
+        let ranges = [(end(), end()), (end(), end()), (end(), end())];
+        let count: usize = kani::any();
+        kani::assume(count <= ranges.len());
+        let ranges = &ranges[..count];
+        let low = ranges.iter().map(|range| range.0).max();
+        let high = ranges.iter().map(|range| range.1).min();
+        let model = low.zip(high).filter(|(low, high)| low <= high);
+        assert_eq!(meet(ranges.iter().copied()), model);
+    }
+
+    #[kani::proof]
+    fn spanning_matches_the_model() {
+        let max = i128::from(MAX_BOUND);
+        let low = near([-U64_MAX, -2 * max, 0, U64_MAX - 2 * max, U64_MAX]);
+        let high = low + near([0, 2 * max]);
+        let clamp = |at: i128| fits::<u64>(at.clamp(0, U64_MAX));
+        let model = ((high - low) / 2 <= max).then(|| (clamp(low), clamp(high)));
+        let reading = spanning(low, high).ok();
+        assert_eq!(
+            reading.map(|reading| (reading.earliest.0, reading.latest.0)),
+            model
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1735,6 +1771,33 @@ mod simulation {
             let deviation = i128::from(within) * i128::from(wandered) / SECOND
                 + i128::from(past) * i128::from(beyond) / SECOND;
             prop_assert!(deviation.unsigned_abs() <= u128::from(drift.grown(seconds(read))));
+        }
+
+        #[test]
+        fn a_reading_at_either_end_of_the_range_contains_actual_time(
+            actual in prop_oneof![
+                Just(0u64),
+                0..=SECOND / 2,
+                u64::MAX - 3 * SECOND / 2..=u64::MAX - SECOND,
+                Just(u64::MAX - SECOND),
+            ],
+            offset in prop_oneof![Just(0i64), -1_000 * SECOND as i64..=1_000 * SECOND as i64],
+            bound in prop_oneof![Just(0u64), Just(MAX_BOUND / 2), 0..=MAX_BOUND / 2],
+            errors in (-1.0..=1.0f64, -1.0..=1.0f64),
+            gaps in (0..=SECOND / 2, 0..=SECOND / 2),
+        ) {
+            let highest = i128::from(u64::MAX - SECOND);
+            let offset = i128::from(offset).clamp(i128::from(actual) - highest, i128::from(actual));
+            let wall = u64::try_from(i128::from(actual) - offset)?;
+            let offset = i64::try_from(offset)?;
+            let time = Arc::new(ManualTime::new(wall));
+            let clock = Sampled::new(sample(offset, bound, errors.0), time.clone());
+            time.advance(Duration::from_nanos(gaps.0));
+            prop_assert_eq!(clock.add(sample(offset, bound, errors.1)), Ok(()));
+            time.advance(Duration::from_nanos(gaps.1));
+            let reading = clock.now()?;
+            let actual = actual + gaps.0 + gaps.1;
+            prop_assert!(reading.earliest.0 <= actual && actual <= reading.latest.0, "{actual} not in {reading:?}");
         }
     }
 
