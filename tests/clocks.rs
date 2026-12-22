@@ -429,7 +429,7 @@ fn a_suspend_the_monotonic_clock_counts_widens_the_bound() -> TestResult {
     let before = clock.now()?;
     time.advance(Duration::from_secs(60));
     let after = clock.now()?;
-    assert_eq!(after.width() - before.width(), 60_000_000);
+    assert_eq!(after.width() - before.width(), 60_030_120);
     assert!(after.earliest.0 <= time.wall() && time.wall() <= after.latest.0);
     Ok(())
 }
@@ -440,7 +440,7 @@ fn a_failed_resync_leaves_the_bound_growing_from_each_sample() -> TestResult {
     let before = clock.now()?.width();
     time.advance(Duration::from_secs(10));
     assert!(matches!(clock.resync(), Err(ClockError::Io(_))));
-    assert_eq!(clock.now()?.width() - before, 10_000_000);
+    assert_eq!(clock.now()?.width() - before, 10_005_020);
     Ok(())
 }
 
@@ -741,7 +741,7 @@ fn a_status_reports_the_clock_without_counting_or_disturbing_it() -> TestResult 
     assert_eq!(status.faults, FaultCounts::default());
     assert_eq!(status.since_sample, Some(Duration::ZERO));
     assert_eq!(status.failed_syncs, 0);
-    assert_eq!(status.drift.map(|drift| drift.allowance), Some(500_000));
+    assert_eq!(status.drift.map(|drift| drift.allowance), Some(500_251));
     assert!(
         status
             .last_sync

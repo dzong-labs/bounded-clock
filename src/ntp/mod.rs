@@ -287,30 +287,32 @@ mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Arc, time::Duration};
+
     use super::packet::Answer;
     use super::*;
-    use crate::ntp::fixtures::{TestResult, moment};
+    use crate::{
+        ManualTime,
+        ntp::fixtures::{NOW, TestResult, moment},
+    };
 
-    #[test]
-    fn servers_vote_on_their_answers_moved_to_one_moment() -> TestResult {
-        let ms = 1_000_000;
-        let wall = 50_000_000_000;
-        let reply = |offset: i64, sent: Moment| Reply {
+    const BOUND: u64 = 10_000_000;
+
+    fn reply(offset: i64, sent: Moment) -> Reply {
+        Reply {
             result: Ok(Answer {
                 sample: Sample {
                     offset,
-                    bound: 10 * ms,
+                    bound: BOUND,
                 },
                 leap: None,
                 at: sent,
             }),
             authenticated: false,
-        };
-        let replies = vec![
-            reply(0, moment(wall, 0, 0)),
-            reply(0, moment(wall, 0, 0)),
-            reply(-50 * ms as i64, moment(wall + 50 * ms, 0, 0)),
-        ];
+        }
+    }
+
+    fn agreed(replies: Vec<Reply>, stamped: Moment) -> (Result<Sample, ClockError>, SyncReport) {
         let servers = Servers::new(["a", "b", "c"]);
         let mut peers: Vec<Peer> = (0..3).map(|_| Peer::default()).collect();
         let mut asked: Vec<_> = servers
@@ -320,10 +322,42 @@ mod tests {
             .map(|(server, peer)| Asked { server, peer })
             .collect();
         let mut report = SyncReport::default();
-        let stamped = moment(wall + 50 * ms, 0, 0);
         let sample = agree(&mut asked, replies, 0, stamped, &mut report);
+        (sample, report)
+    }
+
+    #[test]
+    fn servers_vote_on_their_answers_moved_to_one_moment() -> TestResult {
+        let ms = 1_000_000;
+        let wall = 50_000_000_000;
+        let replies = vec![
+            reply(0, moment(wall, 0, 0)),
+            reply(0, moment(wall, 0, 0)),
+            reply(-50 * ms as i64, moment(wall + 50 * ms, 0, 0)),
+        ];
+        let (sample, report) = agreed(replies, moment(wall + 50 * ms, 0, 0));
         assert!(report.falsetickers.is_empty(), "{report:?}");
         assert_eq!(sample?.offset, -50 * ms as i64);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reading_holds_actual_time_at_the_bound_edge_on_a_clock_500_ppm_slow() -> TestResult {
+        let slow = |actual: u64| Duration::from_nanos(actual * 9_995 / 10_000);
+        let time = Arc::new(ManualTime::new(NOW));
+        let sent = time.moment();
+        time.advance(slow(4_000_000));
+        let at = time.moment();
+        let replies = (0..3).map(|_| reply(-(BOUND as i64), sent)).collect();
+        let sample = agreed(replies, at).0?;
+        let sampled = Sampled::taking(Taken { sample, at }, None, time.clone());
+        time.advance(slow(64_000_000_000));
+        let reading = sampled.now()?;
+        let now = NOW + 64_004_000_000;
+        assert!(
+            reading.earliest.0 <= now && now <= reading.latest.0,
+            "{reading:?} {now}"
+        );
         Ok(())
     }
 }

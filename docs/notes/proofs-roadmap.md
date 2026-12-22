@@ -31,7 +31,7 @@ Each item gets a Lean proof, a Kani harness checking the Rust against the Lean m
 1. **G2: the bracket, end to end.** The chain from NTP answers to a reading, each step a lemma, ending in `Bracketed`, which `Meets` requires and every guarantee in `Guarantees` rests on:
    1. `Answer::aged` (`ntp/packet.rs`): aging never moves actual time, and the bound grows only by drift. A5.
    2. `Taken::range` (`wall.rs`): the range read at any later moment contains actual time, including the widening for a system-clock step. A5, A6; E20–E23. The hardest proof here.
-   3. Drift (`wall.rs`): the allowance never exceeds 500 ppm, `grown` never shrinks as elapsed time grows, and the rate range from each pair of samples contains the actual rate. A5; E35.
+   3. Drift (`wall.rs`): the allowance never exceeds 500 ppm of actual time, 500.251 ppm of monotonic time, `grown` never shrinks as elapsed time grows, and the rate range from each pair of samples contains the actual rate. A5; E35.
    4. Saturation (`spanning`, and `measure`'s bound at `u64::MAX`): no saturating add or clamp excludes actual time. E8, E9.
    5. `Carry` (`wall.rs`, the Linux path): `at(now)` never increases as `now` does, and a step isn't forgotten before the kernel's bound drops twice. A6.
 2. **G1: well-formed.** `spanning` gives `earliest ≤ latest`, or a fault.

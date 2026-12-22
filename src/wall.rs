@@ -9,7 +9,12 @@ use crate::{Clock, ClockFault, Leap, Nanos, Reading};
 
 use crate::{Moment, TimeSource};
 
-const MAX_DRIFT_PPM: u128 = 500;
+const MAX_DRIFT_PPM: u64 = 500;
+
+// A5 bounds drift per unit of actual time, but bounds grow over monotonic time,
+// which may run slow by that much: ρ / (1 − ρ), rounded up.
+pub(crate) const MAX_DRIFT_PPB: u64 =
+    (MAX_DRIFT_PPM * 1_000_000_000).div_ceil(1_000_000 - MAX_DRIFT_PPM);
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const MAX_SLEW_PPM: u128 = 83_333;
@@ -40,10 +45,15 @@ fn saturate(nanos: u128) -> u64 {
 }
 
 pub(crate) fn drift(elapsed: Duration) -> u64 {
-    saturate(elapsed.as_nanos() * MAX_DRIFT_PPM / 1_000_000)
+    drift_at(elapsed, MAX_DRIFT_PPB)
 }
 
-pub(crate) const MAX_DRIFT_PPB: u64 = MAX_DRIFT_PPM as u64 * 1_000;
+// The system clock's slew against the monotonic clock, not A5's drift against actual time.
+const EXCUSED_SLEW_PPM: u128 = 500;
+
+fn excused(elapsed: Duration) -> u64 {
+    saturate(elapsed.as_nanos() * EXCUSED_SLEW_PPM / 1_000_000).saturating_mul(2)
+}
 
 const MARGIN_PERCENT: u64 = 50;
 
@@ -311,8 +321,7 @@ impl Taken {
         let elapsed_nanos = nanos(elapsed);
         let moved = i128::from(now.wall) - i128::from(self.at.wall);
         let slack = self.at.uncertainty.saturating_add(now.uncertainty);
-        let excused = drift(elapsed).saturating_mul(2);
-        let widen = step(moved - elapsed_nanos, slack, excused)?;
+        let widen = step(moved - elapsed_nanos, slack, excused(elapsed))?;
         let center = i128::from(self.at.wall) + i128::from(self.sample.offset) + elapsed_nanos;
         let drifted = drifting.grown(elapsed);
         let bound = i128::from(self.sample.bound) + i128::from(drifted) + i128::from(widen);
@@ -738,7 +747,7 @@ mod tests {
             drift.grown(Duration::from_secs(100)),
             drift_at(Duration::from_secs(100), drift.allowance)
         );
-        assert_eq!(Drift::UNMEASURED.grown(Duration::from_secs(2)), 1_000_000);
+        assert_eq!(Drift::UNMEASURED.grown(Duration::from_secs(2)), 1_000_502);
         Ok(())
     }
 
@@ -751,10 +760,26 @@ mod tests {
     }
 
     #[test]
-    fn drift_is_500_parts_per_million() {
-        assert_eq!(drift(Duration::from_secs(2)), 1_000_000);
+    fn the_drift_rate_over_monotonic_time_is_500_ppm_of_actual_time_rounded_up() {
+        assert_eq!(MAX_DRIFT_PPB, 500_251);
+    }
+
+    #[test]
+    fn drift_grows_by_at_least_the_actual_time_a_slow_monotonic_clock_stands_for() {
+        assert_eq!(drift(Duration::from_nanos(3_998_000)), 2_001);
+        assert_eq!(drift(Duration::from_nanos(63_968_000_000)), 32_000_056);
+        assert_eq!(drift(Duration::from_secs(2)), 1_000_502);
+        assert_eq!(drift(Duration::from_nanos(1)), 1);
         assert_eq!(drift(Duration::ZERO), 0);
         assert_eq!(drift(Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn the_jump_check_excuses_the_system_clocks_slew_at_500_ppm_each_way() {
+        assert_eq!(excused(Duration::from_secs(2)), 2_000_000);
+        assert_eq!(excused(Duration::from_nanos(3_999)), 2);
+        assert_eq!(excused(Duration::from_nanos(4_000)), 4);
+        assert_eq!(excused(Duration::MAX), u64::MAX);
     }
 
     #[test]
@@ -866,11 +891,11 @@ mod tests {
         };
         assert_eq!(
             taken.range(at(11_000, 10_500, 3), Drift::UNMEASURED),
-            Ok((11_083, 11_117))
+            Ok((11_082, 11_118))
         );
         assert_eq!(
             taken.range(at(1_011_000, 10_500, 3), Drift::UNMEASURED),
-            Ok((11_083 - 1_000_000, 11_117 + 1_000_000))
+            Ok((11_082 - 1_000_000, 11_118 + 1_000_000))
         );
         assert_eq!(
             taken.range(at(1_000 + 11 * MS, 500, 0), Drift::UNMEASURED),
@@ -1163,7 +1188,7 @@ mod simulation {
     const START: i128 = 1_791_417_600_000_000_000;
 
     fn honest_drift(elapsed: u64) -> u64 {
-        elapsed * 499 / 1_000_000
+        elapsed * MAX_DRIFT_PPM / 1_000_000
     }
 
     struct Node {
@@ -1253,7 +1278,7 @@ mod simulation {
                     }
                 }
                 let elapsed = node.time.monotonic() - newest.1;
-                let allowed = newest.0 + (elapsed * 500).div_ceil(1_000_000) + 1 + stepped.unsigned_abs();
+                let allowed = newest.0 + (elapsed * MAX_DRIFT_PPB).div_ceil(1_000_000_000) + 1 + stepped.unsigned_abs();
                 let jumps = MAX_STEP + 2 * (elapsed * 500 / 1_000_000);
                 match node.clock.now() {
                     Ok(reading) => {
