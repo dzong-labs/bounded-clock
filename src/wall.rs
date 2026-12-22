@@ -608,9 +608,9 @@ mod verification {
     }
 
     const MEASURED: Drift = Drift {
+        measured: None,
         allowance: FLOOR_PPB,
         baseline: 32_000_000_000,
-        ..Drift::UNMEASURED
     };
 
     range_harnesses!(
