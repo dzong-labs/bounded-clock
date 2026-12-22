@@ -1,3 +1,5 @@
+import BoundedClock.Sample
+
 /-!
 # One NTP exchange (RFC 5905)
 
@@ -159,5 +161,72 @@ and everything else is instant. -/
 theorem truncated_misses :
     ∃ x θ, Allows x 0 θ ∧ ¬ InRange x (boundTruncated x 0) θ :=
   ⟨⟨5, 10, 10, 6⟩, 5, by unfold Allows; decide, by unfold InRange; decide⟩
+
+/-- `from_ntp`: the stamp's seconds, put in the era that lands them within
+`2^31` s of `near`'s, and its fraction floored to a nanosecond. 2,208,988,800
+is `UNIX_EPOCH_SECONDS`. -/
+def fromNtp (stamp near : Int) : Int :=
+  let seconds := stamp / 4294967296
+  let era := (near / 1000000000 + 2208988800 - seconds + 2147483648) / 4294967296
+  (seconds + era * 4294967296 - 2208988800) * 1000000000 +
+    stamp % 4294967296 * 1000000000 / 4294967296
+
+/-- `2^31 + 1` s, in nanoseconds. -/
+def eraNanos : Int := 2147483649000000000
+
+/-- A stamp resolves to within `eraNanos` of `near`, whatever the server
+sent. -/
+theorem fromNtp_near (stamp near : Int) :
+    fromNtp stamp near - near ≤ eraNanos ∧ near - fromNtp stamp near ≤ eraNanos := by
+  unfold fromNtp eraNanos
+  dsimp only
+  omega
+
+theorem ceilDiv_le (a b : Nat) : ceilDiv a b ≤ a / b + 1 := by
+  unfold ceilDiv
+  split <;> omega
+
+/-- `measure`'s `u64::try_from(bound).unwrap_or(u64::MAX)` never saturates:
+the client's wall clock is a `u64`, both server stamps resolve near it, and
+the root delay and dispersion are `u32`s, so the bound fits a `u64`. -/
+theorem bound_fits {x : Exchange} {delay dispersion n : Nat} {r2 r3 : Int}
+    (sent : 0 ≤ x.t1 ∧ x.t1 ≤ Sample.u64Max) (received : 0 ≤ x.t4 ∧ x.t4 ≤ Sample.u64Max)
+    (t2 : x.t2 = fromNtp r2 x.t1) (t3 : x.t3 = fromNtp r3 x.t1)
+    (words : delay < 4294967296 ∧ dispersion < 4294967296) :
+    let b := bound x (rootDistance delay dispersion + precision n + 1)
+    0 ≤ b ∧ b ≤ Sample.u64Max := by
+  have n2 := fromNtp_near r2 x.t1
+  have n3 := fromNtp_near r3 x.t1
+  have r := ceilDiv_le ((delay + 2 * dispersion) * 1000000000) 131072
+  have p := ceilDiv_le 1000000000 (2 ^ min n 127)
+  have := Nat.div_le_self 1000000000 (2 ^ min n 127)
+  rw [← t2, ← t3] at *
+  simp only [bound, roundTrip, rootDistance, precision, Sample.u64Max, eraNanos] at *
+  omega
+
+/-- The sample `measure` returns: `none` when the offset doesn't fit an
+`i64`, and the bound cast to `u64`. -/
+def sample (x : Exchange) (delay dispersion n : Nat) : Option Sample.Sample :=
+  if Sample.i64Min ≤ offset x ∧ offset x ≤ Sample.i64Max then
+    some ⟨offset x, Sample.toU64 (bound x (rootDistance delay dispersion + precision n + 1))⟩
+  else none
+
+/-- `measure_contains` of the sample `measure` returns, for actual time in
+whole nanoseconds. -/
+theorem sample_contains {x : Exchange} {θ : Int} {delay dispersion n : Nat} {r2 r3 : Int}
+    {s : Sample.Sample} (sent : 0 ≤ x.t1 ∧ x.t1 ≤ Sample.u64Max)
+    (received : 0 ≤ x.t4 ∧ x.t4 ≤ Sample.u64Max) (t2 : x.t2 = fromNtp r2 x.t1)
+    (t3 : x.t3 = fromNtp r3 x.t1) (words : delay < 4294967296 ∧ dispersion < 4294967296)
+    (h : Honest x 1 (claimW n) (claimC delay dispersion n) θ)
+    (measured : sample x delay dispersion n = some s) : s.Valid ∧ Sample.InRange s θ := by
+  obtain ⟨lo, hi⟩ := bound_fits (n := n) sent received t2 t3 words
+  have m := measure_contains (q := 1) (by decide) h
+  unfold sample at measured
+  split at measured
+  · rename_i fits
+    cases measured
+    simp only [Sample.toU64, lo, hi, and_self, ite_true, Int.one_mul] at m ⊢
+    exact ⟨⟨fits.1, fits.2, lo, hi⟩, m⟩
+  · cases measured
 
 end BoundedClock.Ntp

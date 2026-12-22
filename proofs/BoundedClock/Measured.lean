@@ -1,4 +1,5 @@
 import BoundedClock.Taken
+import BoundedClock.Meet
 
 /-!
 # The measured allowance
@@ -17,7 +18,7 @@ lies in `[low, high]` when `low * den ≤ num ≤ high * den`.
 
 namespace BoundedClock.Measured
 
-open Sample Drift Taken
+open Sample Drift Taken Meet
 
 def floorPpb : Int := 20000
 
@@ -48,15 +49,6 @@ def pairRange (earlier later : Taken) : Option (Int × Int) :=
 def pairsAfter (earlier : List Taken) : List Taken → List (Int × Int)
   | [] => []
   | later :: rest => earlier.filterMap (pairRange · later) ++ pairsAfter (earlier ++ [later]) rest
-
-def narrow (a b : Int × Int) : Int × Int := (max a.1 b.1, min a.2 b.2)
-
-/-- `wall::meet`. -/
-def meet : List (Int × Int) → Option (Int × Int)
-  | [] => none
-  | p :: ps =>
-    let m := ps.foldl narrow p
-    if m.1 ≤ m.2 then some m else none
 
 /-- `wall::measure`. -/
 def measure (samples : List Taken) : Option (Int × Int) := meet (pairsAfter [] samples)
@@ -153,35 +145,11 @@ theorem mem_pairsAfter {p : Int × Int} :
       · exact .inr (List.mem_cons_of_mem _ ha)
 
 /-- Over the window, actual time runs at a steady rate `num / den` against
-the monotonic clock: every pair of samples moved by it. This is the
-measure's assumption, `docs/specs/clock.md` says; a sudden change shows as
-a `Drifted` sample, which restarts the window. -/
+the monotonic clock: every pair of samples moved by it. This is A11's
+steady rate across the window; a sudden change shows as a `Drifted`
+sample, which restarts the window. -/
 def Steady (q : Int) (τ : Taken → Int) (num den : Int) (samples : List Taken) : Prop :=
   ∀ a ∈ samples, ∀ b ∈ samples, 1000000000 * deviation q τ a b * den = num * (q * span a b)
-
-theorem narrow_inRate {num den : Int} (hd : 0 < den) :
-    ∀ (ps : List (Int × Int)) (acc : Int × Int), InRate acc.1 acc.2 num den →
-      (∀ p ∈ ps, InRate p.1 p.2 num den) → InRate (ps.foldl narrow acc).1 (ps.foldl narrow acc).2 num den
-  | [], _, h, _ => h
-  | p :: ps, acc, h, all => by
-    apply narrow_inRate hd ps
-    · have hp := all p List.mem_cons_self
-      unfold InRate at *
-      simp only [narrow]
-      grind
-    · exact fun q hq => all q (List.mem_cons_of_mem _ hq)
-
-/-- A rate in every pair's range is in their meet. -/
-theorem meet_inRate {ps : List (Int × Int)} {m : Int × Int} {num den : Int} (hd : 0 < den)
-    (all : ∀ p ∈ ps, InRate p.1 p.2 num den) (h : meet ps = some m) : InRate m.1 m.2 num den := by
-  match ps, all, h with
-  | p :: ps, all, h =>
-    simp only [meet] at h
-    split at h
-    · cases h
-      exact narrow_inRate hd ps p (all p List.mem_cons_self) fun q hq =>
-        all q (List.mem_cons_of_mem _ hq)
-    · cases h
 
 /-- G2's step through `measure`: when every sample held actual time and the
 rate was steady across the window, the measured range holds the rate. -/
@@ -189,7 +157,7 @@ theorem measure_contains {q : Int} {τ : Taken → Int} {samples : List Taken} {
     {m : Int × Int} (hq : 0 < q) (hd : 0 < den) (held : ∀ t ∈ samples, Held q t (τ t))
     (steady : Steady q τ num den samples) (h : measure samples = some m) :
     InRate m.1 m.2 num den := by
-  refine meet_inRate hd (fun p hp => ?_) h
+  refine meet_ends (L := (· * den ≤ num)) (H := (num ≤ · * den)) (fun p hp => ?_) h
   obtain ⟨a, b, ha, hb, hp⟩ := mem_pairsAfter hp
   simp only [List.not_mem_nil, false_or] at ha
   obtain ⟨hs, lo, hi⟩ := pair_contains hq (held a ha) (held b hb) hp
@@ -202,7 +170,7 @@ theorem measure_contains {q : Int} {τ : Taken → Int} {samples : List Taken} {
   · apply Int.le_of_mul_le_mul_right (a := q * span a b) _ hqs; grind
 
 /-- Over monotonic time `e`, the monotonic clock counted actual time `d` at
-a rate within the floor of `num / den`. -/
+a rate within the floor of `num / den`: A11 during a read. -/
 def Wander (num den e d : Int) : Prop :=
   1000000000 * (d - e) * den - num * e ≤ floorPpb * e * den ∧
     num * e - 1000000000 * (d - e) * den ≤ floorPpb * e * den
@@ -298,8 +266,8 @@ private def at' (wall monotonic : Int) : Taken.Moment := ⟨⟨wall, monotonic�
 /-- Two exact samples 1,000 s apart measure a rate of 0, so the allowance is
 the floor. Over the next second the monotonic clock counts 30 ppm slow,
 within A5 but past the floor, and `grown` falls short of it: the floor is
-an assumption on how far the rate wanders, not something the clock checks
-before a resync. -/
+an assumption on how far the rate wanders, A11, not something the clock
+checks before a resync. E40. -/
 theorem wander_past_floor_misses :
     ∃ samples, measure samples = some (0, 0) ∧ (of samples).allowance = floorPpb ∧
       A5 1000000000 1000030000 ∧

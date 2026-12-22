@@ -315,6 +315,13 @@ mod verification {
         aged_over_a_poll: 64_000_000_000,
         aged_over_the_whole_monotonic_range: u64::MAX
     );
+
+    #[kani::proof]
+    fn a_stamp_resolves_within_an_era_of_the_wall_clock() {
+        let wall: u64 = fits(near([0, u64::MAX.into()]));
+        let away = from_ntp(kani::any(), wall) - i128::from(wall);
+        assert!(away.abs() <= ((1 << 31) + 1) * NANOS);
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +397,31 @@ mod tests {
             let near = nanos.saturating_add_signed(away * 1_000_000_000);
             let back = from_ntp(to_ntp(nanos), near);
             prop_assert!((back - i128::from(nanos)).abs() <= 1);
+        }
+
+        #[test]
+        fn a_bound_never_saturates(
+            fields in vec(any::<u8>(), PACKET),
+            sent in prop_oneof![Just(0u64), Just(u64::MAX), any::<u64>()],
+            received in prop_oneof![Just(0u64), Just(u64::MAX), any::<u64>()],
+            widest in any::<bool>(),
+            away in (-2i32..=2, -2i32..=2),
+        ) {
+            let mut packet: [u8; PACKET] = fields.as_slice().try_into()?;
+            packet[0] &= 0b0011_1111;
+            packet[1] = 1;
+            packet[3] = packet[3].cast_signed().min(COARSEST_PRECISION).cast_unsigned();
+            if widest {
+                packet[3] = COARSEST_PRECISION.cast_unsigned();
+                packet[Header::ROOT_DELAY..Header::REFERENCE_ID].fill(u8::MAX);
+            }
+            let edge = (i128::from(sent) / NANOS + UNIX_EPOCH_SECONDS + (1 << 31)) as u32;
+            let seconds = |away: i32| u64::from(edge.wrapping_add_signed(away)) << 32;
+            packet[Header::RECEIVE..Header::TRANSMIT].copy_from_slice(&(seconds(away.0) | u64::from(u32::MAX)).to_be_bytes());
+            packet[Header::TRANSMIT..].copy_from_slice(&seconds(away.1).to_be_bytes());
+            if let Ok(answer) = measure(&Header(&packet), moment(sent, 0, 0), received) {
+                prop_assert!(answer.sample.bound < u64::MAX);
+            }
         }
 
         #[test]
