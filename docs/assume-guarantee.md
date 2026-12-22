@@ -27,13 +27,13 @@ G11, commit-wait, is the guarantee the clock exists for: a cluster of machines o
 
 G1. **Well-formed.** If `now` returns `Ok r`, then `r.earliest ≤ r.latest`. Rests on no assumption. Uses: all.
 
-G2. **Bracket.** If call `c` returns `Ok r`, then `r.earliest ≤ τ t ≤ r.latest` for some instant `t` with `inv c ≤ t ≤ ret c`. The caller doesn't learn which instant. Rests on A1–A9. Uses: all.
+G2. **Bracket.** If call `c` returns `Ok r`, then `r.earliest ≤ τ t ≤ r.latest` for some instant `t` with `inv c ≤ t ≤ ret c`. The caller doesn't learn which instant. Rests on A1–A9 and A11. Uses: all.
 
-G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`. Rests on A1–A9. Uses: 2, 3, 5.
+G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`. Rests on A1–A9 and A11. Uses: 2, 3, 5.
 
-G4. **Wait soundness.** If `wait u` resolves `Ok` at `res w`, then `τ (res w) > u`. The inequality is strict. Rests on A1–A9. Uses: 1, 2, 5.
+G4. **Wait soundness.** If `wait u` resolves `Ok` at `res w`, then `τ (res w) > u`. The inequality is strict. Rests on A1–A9 and A11. Uses: 1, 2, 5.
 
-G5. **Wait progress.** Suppose `wait u` is pending, `u < NANOS_MAX`, and from instant `t₀` on every `now` call would return `Ok` with width at most `W`. Then the wait resolves by the first instant `t` with `τ t > u + W`, plus the scheduling slack `σ` of A10. If `r.earliest > u` already holds for the first reading the wait takes, the wait resolves `Ok` on its first poll without sleeping. Rests on A1–A10. Uses: 1, 2, 5.
+G5. **Wait progress.** Suppose `wait u` is pending, `u < NANOS_MAX`, and from instant `t₀` on every `now` call would return `Ok` with width at most `W`. Then the wait resolves by the first instant `t` with `τ t > u + W`, plus the scheduling slack `σ` of A10. If `r.earliest > u` already holds for the first reading the wait takes, the wait resolves `Ok` on its first poll without sleeping. Rests on A1–A11. Uses: 1, 2, 5.
 
 G6. **Wait faults.** If `wait u` resolves `Err`, the clock faulted at some instant in `[inv w, res w]`. A wait that reads a fault resolves `Err` at once; the caller decides whether to wait again. Rests on no assumption. Uses: 1, 2.
 
@@ -79,20 +79,24 @@ A9. **Range.** `NANOS_MIN ≤ τ t ≤ NANOS_MAX` at every instant the clock is 
 
 A10. **Scheduling.** The process runs, and the executor polls a woken future within slack `σ`. Trusted. Used only for progress (G5).
 
+A11. **Steady rate.** A clock that measures its drift allowance from its window, as `NtpClock` does, assumes two things of the monotonic source's rate beyond A5. *Steady across the window*: between the window's samples, `m` runs at one rate `ν` against actual time. For the instants `a`, `b` at which any two samples were taken, `(τ b − τ a) − (m b − m a) = ν · (m b − m a)`. A steady line needn't pass through whole nanoseconds, so here `τ` is read more finely than `ℤ`, as the Lean statement reads it in units of `1/q` ns. *Within the floor during a read*: the `baseline` is the monotonic span from the window's oldest sample to its newest. Over that much monotonic time past the newest sample, the rate stays within 20 ppm (`FLOOR_PPB`) of `ν`. For a read at monotonic time `e` past the newest sample, let `e′ = min(e, baseline)` and let `d` be the actual time that passes while `m` counts `e′`. Then `|(d − e′) − ν · e′| ≤ 20 ppm · e′`. Past the baseline, A5 alone bounds the rate. A window that can't measure has no baseline, and A5 alone covers it. `LinuxClock` needs only A5, since the kernel grows its bound at 500 ppm.
+
+A violation can make a reading miss actual time without a fault (E40). A rate that changes within the window can put the measured range off the actual rate, and one that wanders past the floor during a read outgrows the allowance. Trusted. Detectable in part, and only after the fact. When the next sample doesn't overlap the window, that resync faults `Drifted`, restarts the window and returns the allowance to the drift limit. Readings taken before it may already have missed. A miss too small to take the next sample off the window isn't seen. The jump check doesn't see a rate change: it compares the system clock with the monotonic source and excuses a slew of 500 ppm each way.
+
 | Guarantee | Assumptions |
 | --- | --- |
 | G1 | none |
-| G2 | A1–A9 |
-| G3 | A1–A9 |
-| G4 | A1–A9 |
-| G5 | A1–A10 |
+| G2 | A1–A9, A11 |
+| G3 | A1–A9, A11 |
+| G4 | A1–A9, A11 |
+| G5 | A1–A11 |
 | G6 | none |
-| G7 | A1–A9 |
-| G8 | A1–A9 |
-| G9 | A1–A9 on both clocks, one timescale |
-| G10 | A1–A9 on both clocks, one timescale |
-| G11 | A1–A9 on both clocks, one timescale |
-| G12 | A1–A9 on both clocks, one timescale |
+| G7 | A1–A9, A11 |
+| G8 | A1–A9, A11 |
+| G9 | A1–A9 and A11 on both clocks, one timescale |
+| G10 | A1–A9 and A11 on both clocks, one timescale |
+| G11 | A1–A9 and A11 on both clocks, one timescale |
+| G12 | A1–A9 and A11 on both clocks, one timescale |
 | G13 | none |
 | G14 | none |
 | G15 | none |
@@ -177,6 +181,8 @@ E38. **Mixed timescales across machines.** A UTC clock and a smeared clock compa
 
 E39. **Pause hidden by the system clock moving back.** The monotonic source misses a pause, and over the same span the system clock moves back by more than the drift allowance. A 5 ms pause followed by a 5 ms step back leaves `latest` 4,999,000 ns short of actual time. A 1 ms pause within 10 s of monotonic time, with the system clock slewed back 1 ms and a measured allowance of 20 ppm, misses by 800,000 ns. Neither faults. A known limitation of A6. Tests G2 under A6.
 
+E40. **Wander past the floor.** Two exact samples 1,000 s apart measure 0 ppm, so the allowance is the 20 ppm floor. Over the next second the monotonic source counts 30 ppm slow, within A5. The bound grows by 20,000 ns while 30,000 ns more actual time passes than the monotonic source counted, so `latest` falls about 10,000 ns short of actual time. Nothing faults until a resync whose sample doesn't overlap the window. Tests G2 under A11.
+
 ## Non-guarantees
 
 - No reading says anything about instants after its call returns. The caller owns the gap between reading and action, including pauses.
@@ -191,7 +197,7 @@ E39. **Pause hidden by the system clock moving back.** The monotonic source miss
 - On UTC, no reading across a leap second. The clock faults instead, from when a leap may lie within a reading until it syncs after it.
 - No conversion between timescales. Readings from clocks on different timescales can't be compared near a leap.
 - The clock neither reads nor sets the system clock.
-- Nothing holds when a trusted assumption fails undetected: more than `f` consistent liars, an uncounted pause, drift outside `ρ`.
+- Nothing holds when a trusted assumption fails undetected: more than `f` consistent liars, an uncounted pause, drift outside `ρ`, a rate that wanders past the floor.
 - Snapshot safety covers only writes that start after the moment has passed. Writes in flight before that are the store's concern, handled by commit-wait.
 
 ## Open questions
