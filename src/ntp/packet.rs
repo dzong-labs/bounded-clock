@@ -233,6 +233,85 @@ fn from_ntp(stamp: u64, near: u64) -> i128 {
     seconds * NANOS + ((i128::from(stamp & 0xffff_ffff) * NANOS) >> 32)
 }
 
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    // Every input is one of a few edges plus an i8: free 64-bit inputs take
+    // the solver past five minutes, as does a symbolic elapsed time, through
+    // the division in `drift`.
+    fn near<const N: usize>(edges: [i128; N]) -> i128 {
+        let at: usize = kani::any();
+        kani::assume(at < N);
+        edges[at] + i128::from(kani::any::<i8>())
+    }
+
+    fn fits<T: TryFrom<i128>>(value: i128) -> T {
+        let value = T::try_from(value).ok();
+        kani::assume(value.is_some());
+        value.unwrap()
+    }
+
+    fn holds(sample: Sample, offset: i128) -> bool {
+        let (middle, bound) = (i128::from(sample.offset), i128::from(sample.bound));
+        middle - bound <= offset && offset <= middle + bound
+    }
+
+    fn aged_holds_actual_time_under_a5(elapsed: u64) {
+        let (i64_min, i64_max, u64_max) = (i64::MIN.into(), i64::MAX.into(), u64::MAX.into());
+        let answer = Answer {
+            sample: Sample {
+                offset: fits(near([i64_min, 0, i64_max])),
+                bound: fits(near([0, u64_max])),
+            },
+            leap: None,
+            at: Moment {
+                wall: fits(near([0, u64_max])),
+                monotonic: 0,
+                uncertainty: 0,
+            },
+        };
+        let stamped = Moment {
+            wall: fits(near([0, u64_max])),
+            monotonic: elapsed,
+            uncertainty: 0,
+        };
+        let span = 1_000_000 * i128::from(elapsed);
+        let actual = fits(near([span / 1_000_500, span / 999_500]));
+        kani::assume(wall::within_a5(elapsed, actual));
+        let (offset, bound) = (
+            i128::from(answer.sample.offset),
+            i128::from(answer.sample.bound),
+        );
+        let before = near([offset - bound, offset + bound]);
+        kani::assume(holds(answer.sample, before));
+        let after =
+            before + i128::from(actual) - (i128::from(stamped.wall) - i128::from(answer.at.wall));
+        kani::assume(i64_min <= after && after <= i64_max);
+        let aged = answer.aged(stamped);
+        assert!(holds(aged, after));
+        let grown = aged.bound - answer.sample.bound;
+        assert!(grown <= wall::drift(Duration::from_nanos(elapsed)));
+    }
+
+    macro_rules! aged_harnesses {
+        ($($name:ident: $elapsed:expr),*) => {$(
+            #[kani::proof]
+            fn $name() {
+                aged_holds_actual_time_under_a5($elapsed);
+            }
+        )*};
+    }
+
+    aged_harnesses!(
+        aged_at_once: 0,
+        aged_over_a_nanosecond: 1,
+        aged_where_500_ppm_of_monotonic_time_misses: 3_998_000,
+        aged_over_a_poll: 64_000_000_000,
+        aged_over_the_whole_monotonic_range: u64::MAX
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::{collection::vec, prelude::*};
@@ -242,11 +321,39 @@ mod tests {
 
     const LATER: u64 = 4_102_444_800_000_000_000;
 
+    fn edge_or_between() -> impl Strategy<Value = f64> {
+        prop_oneof![Just(-1.0), Just(1.0), -1.0f64..=1.0]
+    }
+
     fn measured(packet: &[u8], sent: u64, received: u64) -> Option<Result<Answer, ClockError>> {
         answer(packet, moment(sent, 0, 0), received)
     }
 
     proptest! {
+        #[test]
+        fn an_aged_answer_holds_actual_time_while_drift_stays_within_a5(
+            offset in -1_000_000_000_000i64..1_000_000_000_000,
+            bound in 0u64..1_000_000_000,
+            within in edge_or_between(),
+            actual in 0u64..1_000_000_000_000,
+            rate in edge_or_between(),
+            moved in -1_000_000_000_000i64..1_000_000_000_000,
+        ) {
+            let at = moment(NOW, 1_000_000_000, 0);
+            let low = (actual * 999_500).div_ceil(1_000_000);
+            let high = actual * 1_000_500 / 1_000_000;
+            let monotonic = low + ((high - low) as f64 * (rate + 1.0) / 2.0) as u64;
+            prop_assert!(wall::within_a5(monotonic, actual));
+            let answer = Answer { sample: Sample { offset, bound }, leap: None, at };
+            let before = i128::from(offset) + (bound as f64 * within) as i128;
+            let after = before + i128::from(actual) - i128::from(moved);
+            let stamped = moment(NOW.wrapping_add_signed(moved), at.monotonic + monotonic, 0);
+            let aged = answer.aged(stamped);
+            let (offset, bound) = (i128::from(aged.offset), i128::from(aged.bound));
+            prop_assert!(offset - bound <= after && after <= offset + bound, "{after} not in {offset}±{bound}");
+            prop_assert!(aged.bound - answer.sample.bound <= wall::drift(Duration::from_nanos(monotonic)));
+        }
+
         #[test]
         fn an_exchange_bounds_every_offset_its_timestamps_allow(
             sent in NOW..LATER,
