@@ -565,18 +565,7 @@ mod verification {
     }
 
     fn matches_the_model(from: u64, to: u64, drift: Drift) {
-        let (i64_min, i64_max) = (i64::MIN.into(), i64::MAX.into());
-        let taken = Taken {
-            sample: Sample {
-                offset: fits(near([i64_min, 0, i64_max])),
-                bound: fits(near([0, U64_MAX])),
-            },
-            at: Moment {
-                wall: fits(near([0, U64_MAX])),
-                monotonic: from,
-                uncertainty: fits(near([0, U64_MAX])),
-            },
-        };
+        let taken = far(from);
         let uncertainty: u64 = fits(near([0, U64_MAX]));
         let elapsed = i128::from(to.saturating_sub(from));
         let slack = (i128::from(taken.at.uncertainty) + i128::from(uncertainty)).min(U64_MAX);
@@ -620,6 +609,127 @@ mod verification {
         range_over_a_poll_past_a_measured_baseline: 0, 64_000_000_000, MEASURED,
         range_over_the_whole_monotonic_range: 0, u64::MAX, Drift::UNMEASURED
     );
+
+    fn pair(earlier: &Taken, later: &Taken) -> Option<(i128, i128)> {
+        let span = i128::from(later.at.monotonic) - i128::from(earlier.at.monotonic);
+        if span <= 0 {
+            return None;
+        }
+        let offset = |taken: &Taken| {
+            i128::from(taken.at.wall) + i128::from(taken.sample.offset)
+                - i128::from(taken.at.monotonic)
+        };
+        let moved = offset(later) - offset(earlier);
+        let slop = i128::from(earlier.sample.bound)
+            + i128::from(later.sample.bound)
+            + i128::from(earlier.at.uncertainty)
+            + i128::from(later.at.uncertainty);
+        let floor = |nanos: i128| nanos.div_euclid(span);
+        Some((
+            floor(1_000_000_000 * (moved - slop)),
+            -floor(1_000_000_000 * -(moved + slop)),
+        ))
+    }
+
+    fn drift_of(samples: &[Taken]) -> Drift {
+        let mut met: Option<(i128, i128)> = None;
+        for (at, later) in samples.iter().enumerate() {
+            for earlier in &samples[..at] {
+                if let Some((low, high)) = pair(earlier, later) {
+                    met = Some(met.map_or((low, high), |(l, h)| (l.max(low), h.min(high))));
+                }
+            }
+        }
+        let Some((low, high)) = met.filter(|&(low, high)| low <= high) else {
+            return Drift::UNMEASURED;
+        };
+        let worst = low.abs().max(high.abs()).min(U64_MAX);
+        let margined = (worst * i128::from(100 + MARGIN_PERCENT)).min(U64_MAX) / 100;
+        let allowance = (margined + i128::from(FLOOR_PPB))
+            .min(U64_MAX)
+            .min(i128::from(MAX_DRIFT_PPB));
+        let monotonic = |taken: Option<&Taken>| taken.map_or(0, |taken| taken.at.monotonic);
+        let baseline =
+            i128::from(monotonic(samples.last())) - i128::from(monotonic(samples.first()));
+        Drift {
+            measured: Some((clamp_i64(low), clamp_i64(high))),
+            allowance: fits(allowance),
+            baseline: fits(baseline.max(0)),
+        }
+    }
+
+    fn far(monotonic: u64) -> Taken {
+        Taken {
+            sample: Sample {
+                offset: fits(near([i64::MIN.into(), 0, i64::MAX.into()])),
+                bound: fits(near([0, U64_MAX])),
+            },
+            at: Moment {
+                wall: fits(near([0, U64_MAX])),
+                monotonic,
+                uncertainty: fits(near([0, U64_MAX])),
+            },
+        }
+    }
+
+    // Far samples measure rates past the drift limit; these reach the
+    // allowance's margin and floor.
+    fn exact(monotonic: u64) -> Taken {
+        Taken {
+            sample: Sample {
+                offset: kani::any::<i8>().into(),
+                bound: kani::any::<u8>().into(),
+            },
+            at: Moment {
+                wall: monotonic,
+                monotonic,
+                uncertainty: 0,
+            },
+        }
+    }
+
+    fn of_matches_the_model(samples: &[Taken]) {
+        let drift = Drift::of(samples.iter());
+        assert_eq!(drift, drift_of(samples));
+        assert!(drift.allowance <= MAX_DRIFT_PPB);
+    }
+
+    macro_rules! of_harnesses {
+        ($($name:ident: $samples:expr),*) => {$(
+            #[kani::proof]
+            #[kani::solver(kissat)]
+            fn $name() {
+                of_matches_the_model(&$samples);
+            }
+        )*};
+    }
+
+    of_harnesses!(
+        of_one_sample: [far(64_000_000_000)],
+        of_samples_at_one_moment: [far(64_000_000_000), far(64_000_000_000)],
+        of_far_samples_a_nanosecond_apart: [far(0), far(1)],
+        of_samples_a_poll_apart: [exact(0), exact(64_000_000_000)]
+    );
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn grown_never_shrinks() {
+        let drift = Drift {
+            measured: None,
+            allowance: if kani::any() {
+                FLOOR_PPB
+            } else {
+                MAX_DRIFT_PPB
+            },
+            baseline: 32_000_000_000,
+        };
+        let elapsed: u64 = fits(near([0, 32_000_000_000, U64_MAX]));
+        let later = elapsed.saturating_add(kani::any::<u8>().into());
+        let at = |elapsed| drift.grown(Duration::from_nanos(elapsed));
+        let grown_by = at(elapsed);
+        assert_eq!(i128::from(grown_by), grown(drift, elapsed.into()));
+        assert!(grown_by <= at(later));
+    }
 }
 
 #[cfg(test)]
@@ -1580,6 +1690,51 @@ mod simulation {
                 prop_assert_eq!(node.resync(node.offset()?, error), Ok(()));
                 prop_assert_eq!(node.contains_actual_time(), Ok(true));
             }
+        }
+
+        // Whole seconds keep each rate exact in nanoseconds, as the proof's
+        // steady rate is.
+        #[test]
+        fn the_measured_allowance_covers_a_steady_rate(
+            rate in prop_oneof![Just(-499_750i64), Just(500_250), Just(0), -499_750i64..=500_250],
+            wander in prop_oneof![Just(-20_000i64), Just(20_000), -20_000i64..=20_000],
+            beyond in prop_oneof![Just(-499_750i64), Just(500_250)],
+            samples in vec((1u64..=64, -1.0..1.0f64, prop_oneof![1u64..1_000, 1u64..100_000_000], 0u64..1_000), 1..=WINDOW),
+            read in 0u64..1_000,
+            later in 0u64..1_000,
+        ) {
+            const SECOND: i128 = 1_000_000_000;
+            let mut monotonic = 0;
+            let window: Vec<Taken> = samples
+                .into_iter()
+                .map(|(gap, error, bound, uncertainty)| {
+                    monotonic += gap * 1_000_000_000;
+                    let actual = START + i128::from(monotonic) * (SECOND + i128::from(rate)) / SECOND;
+                    let wall = START - 5 * i128::from(MS) + i128::from(monotonic);
+                    Ok(Taken {
+                        sample: sample(i64::try_from(actual - wall)?, bound, error),
+                        at: Moment {
+                            wall: u64::try_from(wall)?,
+                            monotonic,
+                            uncertainty,
+                        },
+                    })
+                })
+                .collect::<Result<_, TryFromIntError>>()?;
+            let drift = Drift::of(window.iter());
+            prop_assert!(drift.allowance <= MAX_DRIFT_PPB);
+            if let Some((low, high)) = drift.measured {
+                prop_assert!(low <= rate && rate <= high, "{low} {high}");
+            }
+            let seconds = |of: u64| Duration::from_secs(of);
+            let (read, later) = (read.min(later), read.max(later));
+            prop_assert!(drift.grown(seconds(read)) <= drift.grown(seconds(later)));
+            let within = (read * 1_000_000_000).min(drift.baseline);
+            let past = read * 1_000_000_000 - within;
+            let wandered = (rate + wander).clamp(-499_750, 500_250);
+            let deviation = i128::from(within) * i128::from(wandered) / SECOND
+                + i128::from(past) * i128::from(beyond) / SECOND;
+            prop_assert!(deviation.unsigned_abs() <= u128::from(drift.grown(seconds(read))));
         }
     }
 

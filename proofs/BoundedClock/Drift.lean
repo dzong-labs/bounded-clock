@@ -56,4 +56,20 @@ theorem drift_le_grown {b e : Int} (hb : 0 ≤ b) (he : 0 ≤ e) :
   simp only [grown, drift, driftAt, maxDriftPpb_eq, u64Max]
   omega
 
+theorem driftAt_mono {p e e' : Int} (hp : 0 ≤ p) (h : e ≤ e') : driftAt p e ≤ driftAt p e' := by
+  have := Int.ediv_le_ediv (c := 1000000000) (by decide)
+    (Int.add_le_add_right (Int.mul_le_mul_of_nonneg_right h hp) 999999999)
+  unfold driftAt
+  omega
+
+/-- `grown` never shrinks as elapsed time grows, for any allowance that
+isn't negative. -/
+theorem grown_mono {g : Drifting} {e e' : Int} (ha : 0 ≤ g.allowance) (h : e ≤ e') :
+    grown g e ≤ grown g e' := by
+  have := driftAt_mono (e := min e g.baseline) (e' := min e' g.baseline) ha (by omega)
+  have := driftAt_mono (p := maxDriftPpb) (e := max 0 (e - g.baseline))
+    (e' := max 0 (e' - g.baseline)) (by rw [maxDriftPpb_eq]; decide) (by omega)
+  unfold grown
+  omega
+
 end BoundedClock.Drift

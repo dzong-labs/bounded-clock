@@ -9,3 +9,4 @@ import BoundedClock.Vote
 import BoundedClock.Drift
 import BoundedClock.Aged
 import BoundedClock.Taken
+import BoundedClock.Measured
