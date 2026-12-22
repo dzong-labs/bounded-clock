@@ -519,6 +519,109 @@ impl<T: TimeSource> Sampled<T> {
     }
 }
 
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    // As in ntp/packet.rs: free 64-bit inputs, or a symbolic elapsed time,
+    // take the solver past five minutes.
+    fn near<const N: usize>(edges: [i128; N]) -> i128 {
+        let at: usize = kani::any();
+        kani::assume(at < N);
+        edges[at] + i128::from(kani::any::<i8>())
+    }
+
+    fn fits<T: TryFrom<i128>>(value: i128) -> T {
+        let value = T::try_from(value).ok();
+        kani::assume(value.is_some());
+        value.unwrap()
+    }
+
+    const U64_MAX: i128 = u64::MAX as i128;
+
+    fn drift_at(elapsed: i128, ppb: u64) -> i128 {
+        ((elapsed * i128::from(ppb) + 999_999_999) / 1_000_000_000).min(U64_MAX)
+    }
+
+    fn grown(drift: Drift, elapsed: i128) -> i128 {
+        let baseline = i128::from(drift.baseline);
+        let measured = drift_at(elapsed.min(baseline), drift.allowance);
+        let beyond = drift_at((elapsed - baseline).max(0), MAX_DRIFT_PPB);
+        (measured + beyond).min(U64_MAX)
+    }
+
+    fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
+        let elapsed = (i128::from(now.monotonic) - i128::from(taken.at.monotonic)).max(0);
+        let jump = i128::from(now.wall) - i128::from(taken.at.wall) - elapsed;
+        let slack = (i128::from(taken.at.uncertainty) + i128::from(now.uncertainty)).min(U64_MAX);
+        let excused = (2 * (elapsed * 500 / 1_000_000).min(U64_MAX)).min(U64_MAX);
+        if i128::from(MAX_STEP) + slack + excused < jump.abs() {
+            return None;
+        }
+        let widen = (jump.abs().min(U64_MAX) + slack).min(U64_MAX);
+        let center = i128::from(taken.at.wall) + i128::from(taken.sample.offset) + elapsed;
+        let bound = i128::from(taken.sample.bound) + grown(drift, elapsed) + widen;
+        Some((center - bound, center + bound))
+    }
+
+    fn matches_the_model(from: u64, to: u64, drift: Drift) {
+        let (i64_min, i64_max) = (i64::MIN.into(), i64::MAX.into());
+        let taken = Taken {
+            sample: Sample {
+                offset: fits(near([i64_min, 0, i64_max])),
+                bound: fits(near([0, U64_MAX])),
+            },
+            at: Moment {
+                wall: fits(near([0, U64_MAX])),
+                monotonic: from,
+                uncertainty: fits(near([0, U64_MAX])),
+            },
+        };
+        let uncertainty: u64 = fits(near([0, U64_MAX]));
+        let elapsed = i128::from(to.saturating_sub(from));
+        let slack = (i128::from(taken.at.uncertainty) + i128::from(uncertainty)).min(U64_MAX);
+        let limit = i128::from(MAX_STEP)
+            + slack
+            + i128::from(excused(Duration::from_nanos(to.saturating_sub(from))));
+        let unmoved = i128::from(taken.at.wall) + elapsed;
+        let now = Moment {
+            wall: fits(near([
+                0,
+                unmoved - limit,
+                unmoved,
+                unmoved + limit,
+                U64_MAX,
+            ])),
+            monotonic: to,
+            uncertainty,
+        };
+        assert_eq!(taken.range(now, drift).ok(), range(&taken, now, drift));
+    }
+
+    macro_rules! range_harnesses {
+        ($($name:ident: $from:expr, $to:expr, $drift:expr),*) => {$(
+            #[kani::proof]
+            fn $name() {
+                matches_the_model($from, $to, $drift);
+            }
+        )*};
+    }
+
+    const MEASURED: Drift = Drift {
+        measured: Some((-1_000, 1_000)),
+        allowance: FLOOR_PPB,
+        baseline: 32_000_000_000,
+    };
+
+    range_harnesses!(
+        range_at_once: 0, 0, Drift::UNMEASURED,
+        range_over_a_nanosecond: 0, 1, Drift::UNMEASURED,
+        range_over_a_poll: 0, 64_000_000_000, Drift::UNMEASURED,
+        range_over_a_poll_past_a_measured_baseline: 0, 64_000_000_000, MEASURED,
+        range_over_the_whole_monotonic_range: 0, u64::MAX, Drift::UNMEASURED
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,6 +1339,14 @@ mod simulation {
         Resync(f64, u64),
     }
 
+    #[derive(Clone, Debug)]
+    enum Lapse {
+        Pass(u64),
+        Pause(i64),
+        Step(i64),
+        Resync(f64, u64),
+    }
+
     fn events() -> impl Strategy<Value = Vec<Event>> {
         let event = prop_oneof![
             (0u64..600_000).prop_map(Event::Pass),
@@ -1296,6 +1407,50 @@ mod simulation {
                         prop_assert!(stepped.unsigned_abs() <= jumps);
                         prop_assert!(allowed > MAX_BOUND, "{allowed} is within a second");
                     }
+                    Err(other) => prop_assert!(false, "{other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn a_reading_contains_actual_time_across_pauses(
+            offset in -10_000 * MS..10_000 * MS,
+            bound in 1_000u64..100_000_000,
+            error in -1.0..1.0f64,
+            drift in prop_oneof![Just(-1.0), Just(1.0), -1.0..1.0f64],
+            events in vec(prop_oneof![
+                (0u64..10_000).prop_map(Lapse::Pass),
+                (0..12 * MS).prop_map(Lapse::Pause),
+                (-12 * MS..12 * MS).prop_map(Lapse::Step),
+                (-1.0..1.0, 1_000u64..100_000_000).prop_map(|(e, b)| Lapse::Resync(e, b)),
+            ], 1..30),
+        ) {
+            let mut now = START;
+            let node = Node::new(now, offset, bound, error, drift)?;
+            let paused = events.iter().any(|event| matches!(event, Lapse::Pause(_)));
+            for event in events {
+                match event {
+                    Lapse::Pass(ms) => {
+                        node.pass(ms * 1_000_000);
+                        now += i128::from(ms) * 1_000_000;
+                    }
+                    Lapse::Pause(by) => {
+                        node.time.step(by);
+                        now += i128::from(by);
+                    }
+                    // A step back can hide a pause, past A6.
+                    Lapse::Step(by) => node.time.step(if paused { by.abs() } else { by }),
+                    Lapse::Resync(error, bound) => {
+                        let fresh = sample(node.offset(now)?, bound, error);
+                        prop_assert_eq!(node.clock.add(fresh), Ok(()));
+                    }
+                }
+                match node.clock.now() {
+                    Ok(reading) => {
+                        let (earliest, latest) = (reading.earliest.0, reading.latest.0);
+                        prop_assert!(i128::from(earliest) <= now && now <= i128::from(latest));
+                    }
+                    Err(ClockFault::Jumped { .. } | ClockFault::Unsynchronized) => {}
                     Err(other) => prop_assert!(false, "{other:?}"),
                 }
             }
