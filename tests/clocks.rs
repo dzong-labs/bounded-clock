@@ -14,8 +14,8 @@ use std::{
 
 use bounded_clock::{Clock, ClockFault, Nanos, Reading};
 use bounded_clock::{
-    ClockError, DevClock, FaultCounts, Leap, ManualClock, ManualTime, NtpClock, Refresh, Servers,
-    SystemClock, TimeSource,
+    ClockError, DevClock, FaultCounts, Leap, ManualClock, ManualTime, Mode, NtpClock, Refresh,
+    Servers, SystemClock, TimeSource,
 };
 use parking_lot::Mutex;
 use tokio::time::timeout;
@@ -326,7 +326,9 @@ async fn an_ntp_clock_waits_until_earliest_passes() -> TestResult {
 
 #[tokio::test]
 async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
-    let clock = SystemClock::detect(patient(trio("127.0.0.1:0", vec![0])?))?;
+    let clock = SystemClock::detect(Mode::Chrony {
+        fallback: Some(patient(trio("127.0.0.1:0", vec![0])?)),
+    })?;
     let before = wall()?;
     let now = clock.now()?;
     assert!(
@@ -353,8 +355,15 @@ fn a_system_clock_over_ntp_refreshes_with_a_new_sample() -> TestResult {
 
 #[test]
 fn a_system_clock_refresh_keeps_it_reading() -> TestResult {
-    let clock = SystemClock::detect(patient(trio("127.0.0.1:0", vec![0, 0])?))?;
+    let clock = SystemClock::detect(Mode::Chrony {
+        fallback: Some(patient(trio("127.0.0.1:0", vec![0, 0])?)),
+    })?;
     clock.refresh()?;
+    assert_eq!(clock.refresh_interval(), bounded_clock::POLL);
+    assert_eq!(
+        bounded_clock::Refresh::refresh_interval(&clock),
+        bounded_clock::POLL
+    );
     let before = wall()?;
     let now = clock.now()?;
     assert!(

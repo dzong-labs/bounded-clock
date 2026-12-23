@@ -74,7 +74,7 @@ fn manual_now() -> Result<Reading, ClockFault> {
 fn linux_now() -> Option<Result<Reading, ClockFault>> {
     static CLOCK: OnceLock<Option<bounded_clock::LinuxClock>> = OnceLock::new();
     let clock = CLOCK
-        .get_or_init(bounded_clock::LinuxClock::detect)
+        .get_or_init(|| bounded_clock::LinuxClock::detect().ok())
         .as_ref()?;
     Some(clock.now())
 }

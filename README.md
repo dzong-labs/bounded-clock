@@ -14,8 +14,8 @@ clock.wait(reading.latest).await?;
 
 ## Clocks
 
-- `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, and NTP where it doesn't.
-- `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and catches steps the kernel's bound doesn't cover.
+- `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, and NTP where it doesn't and the configuration names servers to fall back on.
+- `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and catches steps the kernel's bound doesn't cover. It holds each until chrony, asked over its command port on localhost, has measured after it. Only `refresh` asks, so releasing a step needs `refresher` running, which refreshes every second while a step is held, or a caller refreshing as `refresh_interval` says.
 - `NtpClock` asks NTP servers directly, over NTS where they offer it, keeps the interval from the lowest to the highest point a majority of them cover, and grows the bound by the drift it measures between syncs.
 - `DevClock` is a counter for a single process, and `ManualClock`, behind the `test-util` feature, is set by hand.
 
@@ -30,7 +30,16 @@ The crate isn't on crates.io. Depend on a release's tag through Git:
 bounded-clock = { git = "https://github.com/dzong-labs/bounded-clock", tag = "v0.1.0" }
 ```
 
-Or clone the repository and run the example. It takes the production clock, `SystemClock`, syncing from four public NTS servers when it needs NTP, and prints a reading and the clock's status every five seconds:
+The operator chooses whether the clock may reach NTP servers. `SystemClock::detect` takes a `Mode`:
+
+```rust
+// chrony, or NTP from these servers when chrony can't be read
+let clock = SystemClock::detect(Mode::Chrony { fallback: Some(servers) })?;
+// chrony only, no network: an error when chrony can't be read
+let clock = SystemClock::detect(Mode::Chrony { fallback: None })?;
+```
+
+Or clone the repository and run the example, which takes the production clock, `SystemClock`, syncing from four public NTS servers when chrony can't be read, and prints a reading and the clock's status every five seconds:
 
 ```sh
 git clone https://github.com/dzong-labs/bounded-clock && cd bounded-clock
@@ -62,7 +71,7 @@ git config core.hooksPath .githooks
 
 `scripts/linux.sh` runs any cargo command for the Linux target in a podman container, so the Linux-only code compiles, tests and mutates on Windows. Mutation testing runs in CI on each pull request, on the lines it changes, and `scripts/linux.sh mutants` runs it locally on the lines the branch changes.
 
-Four fuzz targets under `fuzz/` cover the parsers that read hostile input: the NTP reply, the NTS key exchange response, NTP extension fields, and NTS reply verification. Each pull request fuzzes every target for 30 seconds, and the weekly workflow fuzzes each for ten minutes, runs the property tests with 100,000 cases, and checks that the release package is reproducible: `scripts/reproducible.sh` packages the crate twice, from two clones, and compares them bit for bit. It also measures branch coverage, which needs a nightly toolchain, and shows it in the run's summary. Locally, on Linux, with a nightly toolchain and `cargo-fuzz`:
+Five fuzz targets under `fuzz/` cover the parsers that read hostile input: the NTP reply, the NTS key exchange response, NTP extension fields, NTS reply verification, and chrony's command replies. Each pull request fuzzes every target for 30 seconds, and the weekly workflow fuzzes each for ten minutes, runs the property tests with 100,000 cases, and checks that the release package is reproducible: `scripts/reproducible.sh` packages the crate twice, from two clones, and compares them bit for bit. It also measures branch coverage, which needs a nightly toolchain, and shows it in the run's summary. Locally, on Linux, with a nightly toolchain and `cargo-fuzz`:
 
 ```sh
 NIGHTLY=nightly-2026-10-01 scripts/fuzz.sh 60

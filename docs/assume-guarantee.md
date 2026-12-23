@@ -27,13 +27,13 @@ G11, commit-wait, is the guarantee the clock exists for: a cluster of machines o
 
 G1. **Well-formed.** If `now` returns `Ok r`, then `r.earliest ≤ r.latest`. Rests on no assumption. Uses: all.
 
-G2. **Bracket.** If call `c` returns `Ok r`, then `r.earliest ≤ τ t ≤ r.latest` for some instant `t` with `inv c ≤ t ≤ ret c`. The caller doesn't learn which instant. Rests on A1–A9 and A11. Uses: all.
+G2. **Bracket.** If call `c` returns `Ok r`, then `r.earliest ≤ τ t ≤ r.latest` for some instant `t` with `inv c ≤ t ≤ ret c`. The caller doesn't learn which instant. Rests on A1–A9 and A11, and on A12 for `LinuxClock`. Uses: all.
 
-G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`. Rests on A1–A9 and A11. Uses: 2, 3, 5.
+G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`. Rests on A1–A9 and A11, and on A12 for `LinuxClock`. Uses: 2, 3, 5.
 
-G4. **Wait soundness.** If `wait u` resolves `Ok` at `res w`, then `τ (res w) > u`. The inequality is strict. Rests on A1–A9 and A11. Uses: 1, 2, 5.
+G4. **Wait soundness.** If `wait u` resolves `Ok` at `res w`, then `τ (res w) > u`. The inequality is strict. Rests on A1–A9 and A11, and on A12 for `LinuxClock`. Uses: 1, 2, 5.
 
-G5. **Wait progress.** Suppose `wait u` is pending, `u < NANOS_MAX`, and from instant `t₀` on every `now` call would return `Ok` with width at most `W`. Then the wait resolves by the first instant `t` with `τ t > u + W`, plus the scheduling slack `σ` of A10. If `r.earliest > u` already holds for the first reading the wait takes, the wait resolves `Ok` on its first poll without sleeping. Rests on A1–A11. Uses: 1, 2, 5.
+G5. **Wait progress.** Suppose `wait u` is pending, `u < NANOS_MAX`, and from instant `t₀` on every `now` call would return `Ok` with width at most `W`. Then the wait resolves by the first instant `t` with `τ t > u + W`, plus the scheduling slack `σ` of A10. If `r.earliest > u` already holds for the first reading the wait takes, the wait resolves `Ok` on its first poll without sleeping. Rests on A1–A11, and on A12 for `LinuxClock`. Uses: 1, 2, 5.
 
 G6. **Wait faults.** If `wait u` resolves `Err`, the clock faulted at some instant in `[inv w, res w]`. A wait that reads a fault resolves `Err` at once; the caller decides whether to wait again. Rests on no assumption. Uses: 1, 2.
 
@@ -83,20 +83,22 @@ A11. **Steady rate.** A clock that measures its drift allowance from its window,
 
 A violation can make a reading miss actual time without a fault (E40). A rate that changes within the window can put the measured range off the actual rate, and one that wanders past the floor during a read outgrows the allowance. Trusted. Detectable in part, and only after the fact. When the next sample doesn't overlap the window, that resync faults `Drifted`, restarts the window and returns the allowance to the drift limit. Readings taken before it may already have missed. A miss too small to take the next sample off the window isn't seen. The jump check doesn't see a rate change: it compares the system clock with the monotonic source and excuses a slew of 500 ppm each way.
 
+A12. **Kernel bound.** On Linux, `LinuxClock` takes the kernel's `maxerror`, which chrony writes, as the bound of the system clock's error, but for the steps it carries. chrony doesn't detect a step it didn't make that is under 10 s, and rewrites `maxerror` from its own estimate before it has measured the step, so the kernel's bound gives no sign of when a step is measured. The clock carries each step it sees, whole, until chrony shows it has measured after it. First, chrony selects a source, and every sample of every source it could combine, each one reachable or deemed selectable, was taken after the latest step: in chrony's `sources` and `sourcestats` reports, the age of a source's latest sample plus its regression's span is short of the step's age by more than 2 s and the step carried, rounded up to a second. chrony reports both in whole seconds, and dates a sample taken before a step back by the stepped clock, so the sample looks younger by the step. Then chrony has made a reference update since, as `tracking`'s `Last offset`, `RMS offset` and `Update interval`, which chrony sets only at a reference update show. Every read from the first to this one, each ending within 2 s of the start of the one before, finds the same of the sources it could then combine, each among those the first checked. The sources chrony marks combined don't say what its latest update combined, since chrony reselects without an update; a source it combines at an update is reachable or selectable then, and stays reachable for eight polls, so a read within 2 s checks it. `Ref time` is no such mark: chrony fuzzes it by up to a second, and moves it at any change of frequency or offset, measured or not. Trusted: an estimate chrony makes only from samples taken after the last step is within the `maxerror` it writes; chrony combines at an update only sources that are reachable or that it deems selectable, and a source turns unreachable only after eight polls without an answer, so no source polled eight times within 2 s, at `minpoll` −3 or lower, is combined and then dropped between two reads; and what answers on `127.0.0.1:323` or `[::1]:323` is chronyd. Detectable in part: chrony unreachable at construction fails `SystemClock::detect` and `LinuxClock::detect`, and unreachable later, the clock keeps the carry and `ClockStatus` says since when. A reply that doesn't parse counts as unreachable, never as a report. Known limitation: a process that starts after a step chrony hasn't yet measured has no earlier reading to compare with, so it can't know of the step, and its readings can miss actual time by up to the step, without a fault, until chrony measures it (E41). Known cost: a step chrony makes itself is carried as another's would be, and chrony corrects its samples on its own step instead of dropping them, so the carry lasts until every source's regression has passed the step, at chrony's longest polls for hours, and a step of 1 s or more faults readings `Unsynchronized` for that time; operators limit `makestep` to startup, as `makestep 1 3`. Releasing a carry needs the refresher running, or `refresh` called as `refresh_interval` says: a second apart while a step is carried. A12 holds only where chrony keeps the kernel's clock; another time service, such as ntpd or systemd-timesyncd, has no chrony to ask, and `SystemClock` takes NTP or fails at construction.
+
 | Guarantee | Assumptions |
 | --- | --- |
 | G1 | none |
-| G2 | A1–A9, A11 |
-| G3 | A1–A9, A11 |
-| G4 | A1–A9, A11 |
-| G5 | A1–A11 |
+| G2 | A1–A9, A11; A12 for `LinuxClock` |
+| G3 | A1–A9, A11; A12 for `LinuxClock` |
+| G4 | A1–A9, A11; A12 for `LinuxClock` |
+| G5 | A1–A11; A12 for `LinuxClock` |
 | G6 | none |
-| G7 | A1–A9, A11 |
-| G8 | A1–A9, A11 |
-| G9 | A1–A9 and A11 on both clocks, one timescale |
-| G10 | A1–A9 and A11 on both clocks, one timescale |
-| G11 | A1–A9 and A11 on both clocks, one timescale |
-| G12 | A1–A9 and A11 on both clocks, one timescale |
+| G7 | A1–A9, A11; A12 for `LinuxClock` |
+| G8 | A1–A9, A11; A12 for `LinuxClock` |
+| G9 | A1–A9 and A11 on both clocks, A12 on a `LinuxClock`, one timescale |
+| G10 | A1–A9 and A11 on both clocks, A12 on a `LinuxClock`, one timescale |
+| G11 | A1–A9 and A11 on both clocks, A12 on a `LinuxClock`, one timescale |
+| G12 | A1–A9 and A11 on both clocks, A12 on a `LinuxClock`, one timescale |
 | G13 | none |
 | G14 | none |
 | G15 | none |
@@ -183,6 +185,8 @@ E39. **Pause hidden by the system clock moving back.** The monotonic source miss
 
 E40. **Wander past the floor.** Two exact samples 1,000 s apart measure 0 ppm, so the allowance is the 20 ppm floor. Over the next second the monotonic source counts 30 ppm slow, within A5. The bound grows by 20,000 ns while 30,000 ns more actual time passes than the monotonic source counted, so `latest` falls about 10,000 ns short of actual time. Nothing faults until a resync whose sample doesn't overlap the window. Tests G2 under A11.
 
+E41. **Started after an unmeasured step.** `date -s` steps the system clock 5 ms ahead, and chrony's next write restores its old `maxerror` of 0.3 ms. A process that starts then builds a `LinuxClock` whose first reading has no earlier one to compare with, so it carries nothing, and its `earliest` stays about 4.7 ms past actual time until chrony measures the step. Nothing faults. A known limitation of A12. Tests G2 under A12.
+
 ## Non-guarantees
 
 - No reading says anything about instants after its call returns. The caller owns the gap between reading and action, including pauses.
@@ -197,7 +201,7 @@ E40. **Wander past the floor.** Two exact samples 1,000 s apart measure 0 ppm, s
 - On UTC, no reading across a leap second. The clock faults instead, from when a leap may lie within a reading until it syncs after it.
 - No conversion between timescales. Readings from clocks on different timescales can't be compared near a leap.
 - The clock neither reads nor sets the system clock.
-- Nothing holds when a trusted assumption fails undetected: more than `f` consistent liars, an uncounted pause, drift outside `ρ`, a rate that wanders past the floor.
+- Nothing holds when a trusted assumption fails undetected: more than `f` consistent liars, an uncounted pause, drift outside `ρ`, a rate that wanders past the floor, a step chrony hasn't measured in a process that started after it.
 - Snapshot safety covers only writes that start after the moment has passed. Writes in flight before that are the store's concern, handled by commit-wait.
 
 ## Open questions

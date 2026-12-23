@@ -6,17 +6,30 @@ use crate::{Clock, ClockFault, Nanos, Reading};
 use libc::{c_int, c_long};
 
 use crate::{
-    ClockStatus, Moment, OsTime, TimeSource,
+    ClockError, ClockStatus, Moment, OsTime, TimeSource,
+    chrony::{Address, Chrony, Report, Update},
     status::Faults,
-    wall::{self, Carry, MAX_BOUND},
+    wall::{self, Carry, MAX_BOUND, SECOND},
 };
 
 const PHASE_LIMIT_MICROS: u64 = 16_000_000;
 
+// chrony reports sample ages and spans in whole seconds, and dates a sample
+// taken before a step back by the stepped clock, so it looks younger.
+const SLACK_SECONDS: u64 = 2;
+
+// A source chrony combines at an update is reachable or selectable at a
+// read this close to it, unless polled eight times in this span.
+const READ_GAP: u64 = 2 * SECOND;
+
 #[derive(Debug)]
 pub struct LinuxClock<T = OsTime> {
     time: T,
-    last: Mutex<Last>,
+    state: Mutex<State>,
+    // Held across a whole read of chrony, so an older report can't settle
+    // after a newer one.
+    refreshing: Mutex<()>,
+    chrony: Chrony,
     faults: Faults,
 }
 
@@ -30,74 +43,189 @@ struct Advanced {
 #[derive(Clone, Copy, Debug)]
 struct Last {
     moment: Moment,
-    kernel: u64,
     carry: Carry,
 }
 
 impl Last {
-    fn next(self, kernel: u64, now: Moment) -> (Self, Advanced) {
+    fn next(self, now: Moment) -> (Self, Advanced) {
         let moved = i128::from(now.wall) - i128::from(self.moment.wall);
         let elapsed = Duration::from_nanos(now.monotonic.saturating_sub(self.moment.monotonic));
         let slack = self.moment.uncertainty.saturating_add(now.uncertainty);
         let step = wall::step(moved - wall::nanos(elapsed), slack, SLEWED_TOGETHER);
-        let dropped = kernel < self.kernel;
-        let carry = self
-            .carry
-            .next(wall::stepped(step, slack), dropped, now.monotonic);
-        let next = Self {
-            moment: now,
-            kernel,
-            carry,
-        };
+        let carry = self.carry.next(wall::stepped(step, slack), now.monotonic);
         let advanced = Advanced {
             slack: step.map(|_| slack),
-            carried: carry.at(now.monotonic),
+            carried: carry.steps(),
         };
-        (next, advanced)
+        (Self { moment: now, carry }, advanced)
     }
+}
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Watch {
+    since: u64,
+    read: u64,
+    update: Update,
+    sources: Vec<Address>,
+}
+
+#[derive(Debug)]
+struct State {
+    last: Last,
+    watch: Option<Watch>,
+    unreachable_since: Option<u64>,
+}
+
+impl State {
     fn advance(&mut self, time: &impl TimeSource) -> (c_int, c_int, c_long, Moment, Advanced) {
         let (state, status, maxerror) = read();
         let now = time.moment();
-        let (next, advanced) = self.next(bound(state, maxerror), now);
-        *self = next;
+        let (next, advanced) = self.last.next(now);
+        self.last = next;
         (state, status, maxerror, now, advanced)
     }
 }
 
+fn settle(
+    carry: Carry,
+    watch: Option<Watch>,
+    report: &Report,
+    started: u64,
+    ended: u64,
+) -> (Carry, Option<Watch>) {
+    if carry.steps() == 0 {
+        return (carry, None);
+    }
+    let age = started.saturating_sub(carry.since()) / SECOND;
+    let slack = SLACK_SECONDS.saturating_add(carry.steps().div_ceil(SECOND));
+    let postdated = report.synced
+        && report
+            .sources
+            .iter()
+            .all(|source| source.oldest.saturating_add(slack) < age);
+    if !postdated {
+        return (carry, None);
+    }
+    let kept = watch.filter(|watch| {
+        watch.since == carry.since()
+            && ended.saturating_sub(watch.read) <= READ_GAP
+            && report
+                .sources
+                .iter()
+                .all(|source| watch.sources.contains(&source.address))
+    });
+    match kept {
+        Some(watch) if watch.update == report.update => (
+            carry,
+            Some(Watch {
+                read: started,
+                ..watch
+            }),
+        ),
+        Some(_) => (Carry::default(), None),
+        None => {
+            let watch = Watch {
+                since: carry.since(),
+                read: started,
+                update: report.update,
+                sources: report.sources.iter().map(|source| source.address).collect(),
+            };
+            (carry, Some(watch))
+        }
+    }
+}
+
 impl LinuxClock {
-    pub fn detect() -> Option<Self> {
+    pub fn detect() -> Result<Self, ClockError> {
         Self::detect_with(OsTime)
     }
 }
 
 impl<T: TimeSource> LinuxClock<T> {
-    pub fn detect_with(time: T) -> Option<Self> {
+    pub fn detect_with(time: T) -> Result<Self, ClockError> {
+        Self::detect_from(time, Chrony::local())
+    }
+
+    fn detect_from(time: T, chrony: Chrony) -> Result<Self, ClockError> {
+        chrony.tracking()?;
         let (state, status, maxerror) = read();
-        assess(state, status, maxerror, 0).ok()?;
-        let last = Mutex::new(Last {
-            moment: time.moment(),
-            kernel: bound(state, maxerror),
-            carry: Carry::default(),
+        assess(state, status, maxerror, 0)?;
+        Ok(Self::new(time, chrony))
+    }
+
+    fn new(time: T, chrony: Chrony) -> Self {
+        let state = Mutex::new(State {
+            last: Last {
+                moment: time.moment(),
+                carry: Carry::default(),
+            },
+            watch: None,
+            unreachable_since: None,
         });
-        Some(Self {
+        Self {
             time,
-            last,
+            state,
+            refreshing: Mutex::new(()),
+            chrony,
             faults: Faults::default(),
-        })
+        }
     }
 
     pub fn status(&self) -> ClockStatus {
         let (state, status, maxerror) = read();
-        let last = *self.last.lock();
-        let carried = last.carry.at(self.time.monotonic());
+        let (carried, unreachable_since) = {
+            let state = self.state.lock();
+            (state.last.carry.steps(), state.unreachable_since)
+        };
         let reading = assess(state, status, maxerror, carried)
             .and_then(|bound| wall::reading(self.time.wall(), bound));
-        ClockStatus::of(reading, self.faults.counts())
+        let monotonic = self.time.monotonic();
+        ClockStatus {
+            carried: Some(carried),
+            chrony_unreachable: unreachable_since
+                .map(|since| Duration::from_nanos(monotonic.saturating_sub(since))),
+            ..ClockStatus::of(reading, self.faults.counts())
+        }
+    }
+
+    pub fn refresh(&self) -> Result<(), ClockError> {
+        let _refreshing = self.refreshing.lock();
+        let started = self.time.monotonic();
+        let held = self.state.lock().last.carry.steps() > 0;
+        let read = if held {
+            self.chrony.report().map(Some)
+        } else {
+            self.chrony.tracking().map(|_| None)
+        };
+        let ended = self.time.monotonic();
+        let mut state = self.state.lock();
+        let watch = state.watch.take();
+        let report = match read {
+            Ok(report) => report,
+            Err(error) => {
+                state.unreachable_since.get_or_insert(started);
+                return Err(error.into());
+            }
+        };
+        state.unreachable_since = None;
+        if let Some(report) = report {
+            (state.last.carry, state.watch) =
+                settle(state.last.carry, watch, &report, started, ended);
+        }
+        Ok(())
+    }
+
+    pub fn refresh_interval(&self) -> Duration {
+        let state = self.state.lock();
+        if state.last.carry.steps() > 0 && state.unreachable_since.is_none() {
+            crate::HELD_POLL
+        } else {
+            crate::POLL
+        }
     }
 
     fn reading(&self) -> Result<Reading, ClockFault> {
-        let (state, status, maxerror, now, advanced) = self.last.lock().advance(&self.time);
+        let (state, status, maxerror, now, advanced) = self.state.lock().advance(&self.time);
         let widen = advanced.carried.saturating_add(advanced.slack?);
         wall::reading(now.wall, assess(state, status, maxerror, widen)?)
     }
@@ -155,19 +283,13 @@ mod verification {
     fn a_reading_widens_by_its_jump_and_the_carry() {
         let start = 1u64 << 62;
         let carried: u64 = kani::any::<u32>().into();
-        let carry = Carry::default().next(carried, false, start);
-        let carry = if kani::any() {
-            carry.next(0, true, start).next(0, true, start)
-        } else {
-            carry
-        };
+        let carry = Carry::default().next(carried, start);
         let last = Last {
             moment: Moment {
                 wall: start,
                 monotonic: start,
                 uncertainty: kani::any::<u8>().into(),
             },
-            kernel: kani::any::<u8>().into(),
             carry,
         };
         let uncertainty: u64 = kani::any::<u8>().into();
@@ -179,7 +301,7 @@ mod verification {
             monotonic: start + elapsed,
             uncertainty,
         };
-        let (_, advanced) = last.next(kani::any::<u8>().into(), now);
+        let (_, advanced) = last.next(now);
         let Ok(slack_ok) = advanced.slack else {
             assert!(jump.abs() > 10_000_000 + slack);
             return;
@@ -188,7 +310,7 @@ mod verification {
         let widen = advanced.carried.saturating_add(slack_ok);
         if widen <= MAX_BOUND {
             assert!(jump.unsigned_abs() <= u128::from(widen));
-            assert!(last.carry.at(now.monotonic) <= widen);
+            assert!(last.carry.steps() <= widen);
         }
     }
 }
@@ -197,10 +319,28 @@ mod verification {
 mod tests {
     use super::*;
 
+    use std::sync::Arc;
+
+    use crate::{
+        ManualTime,
+        chrony::{
+            ChronyError, Source,
+            fake::{self, Chronyd, chronyd},
+        },
+    };
+
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+    fn detected(time: &Arc<ManualTime>) -> TestResult<Option<LinuxClock<Arc<ManualTime>>>> {
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        Ok(LinuxClock::detect_from(time.clone(), chrony).ok())
+    }
+
+    fn built(time: &Arc<ManualTime>, chrony: Chrony) -> LinuxClock<Arc<ManualTime>> {
+        LinuxClock::new(time.clone(), chrony)
+    }
+
     const MS: u64 = 1_000_000;
-    const SECOND: u64 = wall::SECOND;
     const START: u64 = 1_766_000_000 * SECOND;
 
     #[test]
@@ -231,33 +371,6 @@ mod tests {
             assess(libc::TIME_OK, libc::STA_UNSYNC, 1_500, 0),
             Err(ClockFault::Unsynchronized)
         );
-    }
-
-    #[test]
-    fn a_step_is_carried_until_the_kernels_bound_drops_twice() {
-        let ms = 1_000_000;
-        let at = |millis: u64, stepped: u64| Moment {
-            wall: (millis + stepped) * ms,
-            monotonic: millis * ms,
-            uncertainty: 0,
-        };
-        let mut last = Last {
-            moment: at(0, 0),
-            kernel: 2 * ms,
-            carry: Carry::default(),
-        };
-        let mut read = |kernel: u64, now: Moment| {
-            let (next, advanced) = last.next(kernel, now);
-            last = next;
-            assert_eq!(advanced.slack, Ok(0));
-            advanced.carried
-        };
-        assert_eq!(read(2 * ms, at(1, 5)), 5 * ms);
-        assert_eq!(read(2 * ms, at(101, 5)), 5 * ms);
-        assert_eq!(read(3 * ms, at(201, 5)), 5 * ms);
-        assert_eq!(read(2 * ms, at(301, 5)), 5 * ms);
-        assert_eq!(read(ms, at(401, 5)), 5 * ms);
-        assert_eq!(read(ms, at(501, 5)), 0);
     }
 
     mod kernel {
@@ -369,10 +482,8 @@ mod tests {
             monotonic,
             uncertainty: 0,
         };
-        let (_, _, maxerror) = kernel.adjtimex_read(0);
         let mut last = Last {
             moment: moment(0, 0),
-            kernel: bound(libc::TIME_OK, maxerror),
             carry: Carry::default(),
         };
         let stepped_at = 2 * SECOND + 500 * MS;
@@ -391,7 +502,7 @@ mod tests {
             }
             let error = if now > stepped_at { step } else { 0 };
             let (state, status, maxerror) = kernel.adjtimex_read(now);
-            let (next, advanced) = last.next(bound(state, maxerror), moment(now, error));
+            let (next, advanced) = last.next(moment(now, error));
             last = next;
             let widen = advanced.carried.saturating_add(advanced.slack?);
             let reading = assess(state, status, maxerror, widen)
@@ -412,8 +523,8 @@ mod tests {
     #[test]
     fn every_reading_after_a_step_contains_actual_time() -> TestResult {
         let start = wall::wall_nanos();
-        let time = std::sync::Arc::new(crate::ManualTime::new(start));
-        if let Some(clock) = LinuxClock::detect_with(time.clone()) {
+        let time = Arc::new(ManualTime::new(start));
+        if let Some(clock) = detected(&time)? {
             time.step(8_000_000);
             for _ in 0..3 {
                 time.advance(Duration::from_millis(1));
@@ -439,16 +550,249 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_is_detected_when_the_kernel_is_synchronized() {
+    fn a_clock_is_detected_when_chrony_answers_and_the_kernel_is_synchronized() -> TestResult {
         let (state, status, maxerror) = read();
-        let trusted = assess(state, status, maxerror, 0).is_ok();
-        assert_eq!(LinuxClock::detect().is_some(), trusted);
+        let time = Arc::new(ManualTime::new(wall::wall_nanos()));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        match LinuxClock::detect_from(time.clone(), chrony) {
+            Ok(_) => assert!(assess(state, status, maxerror, 0).is_ok()),
+            Err(error) => assert!(
+                matches!(error, ClockError::Fault(ClockFault::Unsynchronized)),
+                "{error}"
+            ),
+        }
+        let (silent, _) = chronyd(Chronyd {
+            silent: true,
+            ..Chronyd::default()
+        })?;
+        assert!(matches!(
+            LinuxClock::detect_from(time, silent),
+            Err(ClockError::Chrony(ChronyError::Io(_)))
+        ));
+        Ok(())
+    }
+
+    fn source(last: u8, oldest: u64) -> Source {
+        Source {
+            address: fake::address(last),
+            oldest,
+        }
+    }
+
+    fn report(seconds: u32, sources: Vec<Source>) -> Report {
+        Report {
+            update: Update::at(seconds),
+            synced: true,
+            sources,
+        }
     }
 
     #[test]
-    fn a_step_of_the_system_clock_faults_a_detected_clock() {
-        let time = std::sync::Arc::new(crate::ManualTime::new(wall::wall_nanos()));
-        if let Some(clock) = LinuxClock::detect_with(time.clone()) {
+    fn a_carry_is_held_until_every_sample_chrony_could_combine_postdates_the_step() {
+        let carry = Carry::default().next(5 * MS, 10 * SECOND);
+        let at = 20 * SECOND;
+        let early = report(100, vec![source(1, 3), source(2, 9)]);
+        assert_eq!(settle(carry, None, &early, at, at), (carry, None));
+        let edge = report(100, vec![source(1, 3), source(2, 7)]);
+        let late = at + SECOND - 1;
+        assert_eq!(settle(carry, None, &edge, late, late), (carry, None));
+        let (held, watch) = settle(carry, None, &edge, at + SECOND, at + SECOND);
+        assert_eq!(held, carry);
+        assert!(watch.is_some());
+        let unsynchronized = Report {
+            synced: false,
+            ..report(101, vec![source(1, 0)])
+        };
+        assert_eq!(settle(carry, watch, &unsynchronized, at, at), (carry, None));
+        assert_eq!(
+            settle(Carry::default(), None, &edge, at, at),
+            (Carry::default(), None)
+        );
+        let back = Carry::default().next(3 * SECOND, 10 * SECOND);
+        assert_eq!(
+            settle(back, None, &edge, at + SECOND, at + SECOND),
+            (back, None)
+        );
+        let later = at + 3 * SECOND;
+        assert!(settle(back, None, &edge, later, later).1.is_some());
+    }
+
+    #[test]
+    fn a_carry_is_released_at_the_next_update_that_rests_on_those_samples() {
+        let carry = Carry::default().next(5 * MS, 10 * SECOND);
+        let at = 30 * SECOND;
+        let measured = report(100, vec![source(1, 3), source(2, 5)]);
+        let (held, watch) = settle(carry, None, &measured, at, at);
+        assert_eq!(held, carry);
+        let (held, watch) = settle(held, watch, &measured, at + SECOND, at + SECOND);
+        assert_eq!(held, carry);
+        let updated = report(101, vec![source(2, 0)]);
+        let next = at + 2 * SECOND;
+        assert_eq!(
+            settle(held, watch, &updated, next, next + READ_GAP - SECOND),
+            (Carry::default(), None)
+        );
+    }
+
+    #[test]
+    fn a_source_seen_since_the_watch_began_restarts_it() {
+        let carry = Carry::default().next(5 * MS, 10 * SECOND);
+        let at = 30 * SECOND;
+        let (_, watch) = settle(carry, None, &report(100, vec![source(1, 3)]), at, at);
+        let joined = report(101, vec![source(1, 0), source(3, 4)]);
+        let (held, again) = settle(carry, watch.clone(), &joined, at, at);
+        assert_eq!(held, carry);
+        assert_ne!(again, watch);
+        let restepped = carry.next(MS, 29 * SECOND);
+        let (held, _) = settle(restepped, watch, &report(101, vec![source(1, 3)]), at, at);
+        assert_eq!(held, restepped);
+    }
+
+    #[test]
+    fn reads_further_apart_than_the_gap_restart_the_watch() {
+        let carry = Carry::default().next(5 * MS, 10 * SECOND);
+        let at = 30 * SECOND;
+        let (_, watch) = settle(carry, None, &report(100, vec![source(1, 3)]), at, at);
+        let updated = report(101, vec![source(1, 0)]);
+        let ended = at + 2 * SECOND;
+        assert_eq!(
+            settle(carry, watch.clone(), &updated, at + SECOND, ended),
+            (Carry::default(), None)
+        );
+        let (held, again) = settle(carry, watch, &updated, at + SECOND, ended + 1);
+        assert_eq!(held, carry);
+        assert_eq!(again.map(|watch| watch.read), Some(at + SECOND));
+    }
+
+    #[test]
+    fn a_refresh_releases_a_step_once_chrony_has_measured_it() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let measuring = |since_sample| Chronyd {
+            update: [0, 0, 100],
+            sources: vec![fake::Source {
+                address: fake::address(1),
+                since_sample,
+                ..fake::Source::default()
+            }],
+            ..Chronyd::default()
+        };
+        let (chrony, state) = chronyd(measuring(0))?;
+        let clock = built(&time, chrony);
+        time.advance(Duration::from_millis(1));
+        let _ = clock.now();
+        time.step(5_000_000);
+        let _ = clock.now();
+        assert_eq!(clock.status().carried, Some(5 * MS));
+        time.advance(Duration::from_secs(10));
+        if let Ok(mut chronyd) = state.lock() {
+            *chronyd = measuring(9);
+        }
+        clock.refresh()?;
+        assert_eq!(clock.status().carried, Some(5 * MS));
+        if let Ok(mut chronyd) = state.lock() {
+            *chronyd = measuring(3);
+        }
+        clock.refresh()?;
+        assert_eq!(clock.status().carried, Some(5 * MS));
+        if let Ok(mut chronyd) = state.lock() {
+            chronyd.update = [0, 0, 110];
+        }
+        clock.refresh()?;
+        assert_eq!(clock.status().carried, Some(0));
+        clock.refresh()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_chrony_misses_restarts_the_watch() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, state) = chronyd(Chronyd {
+            update: [0, 0, 100],
+            sources: vec![fake::Source {
+                address: fake::address(1),
+                ..fake::Source::default()
+            }],
+            ..Chronyd::default()
+        })?;
+        let clock = built(&time, chrony);
+        assert_eq!(clock.refresh_interval(), crate::POLL);
+        time.step(5_000_000);
+        let _ = clock.now();
+        assert_eq!(clock.refresh_interval(), crate::HELD_POLL);
+        assert_eq!(crate::Refresh::refresh_interval(&clock), crate::HELD_POLL);
+        time.advance(Duration::from_secs(10));
+        clock.refresh()?;
+        let set = |change: &dyn Fn(&mut Chronyd)| {
+            if let Ok(mut chronyd) = state.lock() {
+                change(&mut chronyd);
+            }
+        };
+        set(&|chronyd| chronyd.silent = true);
+        assert!(clock.refresh().is_err());
+        assert_eq!(clock.refresh_interval(), crate::POLL);
+        set(&|chronyd| {
+            chronyd.silent = false;
+            chronyd.update = [0, 0, 110];
+        });
+        clock.refresh()?;
+        assert_eq!(clock.status().carried, Some(5 * MS));
+        set(&|chronyd| chronyd.update = [0, 0, 120]);
+        clock.refresh()?;
+        assert_eq!(clock.status().carried, Some(0));
+        assert_eq!(clock.refresh_interval(), crate::POLL);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreachable_chrony_holds_the_carry_and_says_since_when() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, state) = chronyd(Chronyd {
+            silent: true,
+            ..Chronyd::default()
+        })?;
+        let clock = built(&time, chrony);
+        assert!(matches!(
+            crate::Refresh::refresh(&clock),
+            Err(ClockError::Chrony(_))
+        ));
+        time.step(5_000_000);
+        let _ = clock.now();
+        time.advance(Duration::from_secs(30));
+        assert!(matches!(clock.refresh(), Err(ClockError::Chrony(_))));
+        let status = clock.status();
+        assert_eq!(status.carried, Some(5 * MS));
+        assert_eq!(status.chrony_unreachable, Some(Duration::from_secs(30)));
+        if let Ok(mut chronyd) = state.lock() {
+            chronyd.silent = false;
+        }
+        clock.refresh()?;
+        let status = clock.status();
+        assert_eq!(
+            (status.carried, status.chrony_unreachable),
+            (Some(5 * MS), None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refresh_with_nothing_carried_reads_only_tracking() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd {
+            sources: vec![fake::Source::default(); 257],
+            ..Chronyd::default()
+        })?;
+        let clock = built(&time, chrony);
+        clock.refresh()?;
+        time.step(5_000_000);
+        let _ = clock.now();
+        assert!(matches!(clock.refresh(), Err(ClockError::Chrony(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_of_the_system_clock_faults_a_detected_clock() -> TestResult {
+        let time = Arc::new(ManualTime::new(wall::wall_nanos()));
+        if let Some(clock) = detected(&time)? {
             time.advance(Duration::from_millis(1));
             assert!(clock.now().is_ok());
             time.step(20_000_000);
@@ -456,12 +800,13 @@ mod tests {
             time.advance(Duration::from_millis(1));
             assert!(clock.now().is_ok());
         }
+        Ok(())
     }
 
     #[test]
-    fn a_status_reads_the_kernel_without_disturbing_jump_detection() {
-        let time = std::sync::Arc::new(crate::ManualTime::new(wall::wall_nanos()));
-        if let Some(clock) = LinuxClock::detect_with(time.clone()) {
+    fn a_status_reads_the_kernel_without_disturbing_jump_detection() -> TestResult {
+        let time = Arc::new(ManualTime::new(wall::wall_nanos()));
+        if let Some(clock) = detected(&time)? {
             time.step(20_000_000);
             let status = clock.status();
             assert!(status.width.is_some_and(|width| width > 0));
@@ -469,11 +814,12 @@ mod tests {
             assert_eq!(clock.now(), Err(ClockFault::Jumped { by: 20_000_000 }));
             assert_eq!(clock.status().faults.jumped, 1);
         }
+        Ok(())
     }
 
     #[tokio::test]
     async fn a_detected_clock_reads_the_system_clock_and_waits_it_out() -> TestResult {
-        if let Some(clock) = LinuxClock::detect() {
+        if let Ok(clock) = LinuxClock::detect() {
             let before = wall::wall_nanos();
             let now = clock.now()?;
             let after = wall::wall_nanos();
