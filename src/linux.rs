@@ -199,6 +199,10 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+    const MS: u64 = 1_000_000;
+    const SECOND: u64 = wall::SECOND;
+    const START: u64 = 1_766_000_000 * SECOND;
+
     #[test]
     fn a_clock_is_synchronized_unless_the_kernel_says_otherwise() {
         assert!(synchronized(libc::TIME_OK, 0));
@@ -254,6 +258,155 @@ mod tests {
         assert_eq!(read(2 * ms, at(301, 5)), 5 * ms);
         assert_eq!(read(ms, at(401, 5)), 5 * ms);
         assert_eq!(read(ms, at(501, 5)), 0);
+    }
+
+    mod kernel {
+        pub(super) const NTP_PHASE_LIMIT: i64 = 16_000_000;
+        pub(super) const MAXFREQ_MICROS_PER_SECOND: i64 = 500;
+
+        #[derive(Clone, Copy)]
+        pub(super) struct Ntp {
+            pub(super) status: libc::c_int,
+            pub(super) time_maxerror: i64,
+            pub(super) written_at: u64,
+        }
+
+        impl Ntp {
+            pub(super) fn ntp_clear(&mut self, now: u64) {
+                self.status |= libc::STA_UNSYNC;
+                self.time_maxerror = NTP_PHASE_LIMIT;
+                self.written_at = now;
+            }
+
+            pub(super) fn adjtimex_mod_status_maxerror(
+                &mut self,
+                status: libc::c_int,
+                maxerror: i64,
+                now: u64,
+            ) {
+                self.status = status;
+                self.time_maxerror = maxerror;
+                self.written_at = now;
+            }
+
+            pub(super) fn adjtimex_read(
+                self,
+                now: u64,
+            ) -> (libc::c_int, libc::c_int, libc::c_long) {
+                let seconds = i64::try_from(now.saturating_sub(self.written_at) / super::SECOND)
+                    .unwrap_or(i64::MAX);
+                let second_overflow = self
+                    .time_maxerror
+                    .saturating_add(seconds.saturating_mul(MAXFREQ_MICROS_PER_SECOND));
+                let (status, maxerror) = if second_overflow > NTP_PHASE_LIMIT {
+                    (self.status | libc::STA_UNSYNC, NTP_PHASE_LIMIT)
+                } else {
+                    (self.status, second_overflow)
+                };
+                let state = if status & libc::STA_UNSYNC == 0 {
+                    libc::TIME_OK
+                } else {
+                    libc::TIME_ERROR
+                };
+                (state, status, maxerror)
+            }
+        }
+    }
+
+    mod chronyd {
+        use super::kernel::Ntp;
+
+        pub(super) const SCHED_C_JUMP_DETECT_THRESHOLD: u64 = 10_000_000_000;
+        const CONF_C_MAX_CLOCK_ERROR_PPM: f64 = 1.0;
+
+        pub(super) struct Reference {
+            pub(super) our_root_distance_micros: f64,
+            pub(super) our_ref_time: u64,
+            pub(super) sys_timex_c_sys_status: libc::c_int,
+        }
+
+        impl Reference {
+            fn reference_c_update_sync_status_max_error(&self, now: u64) -> f64 {
+                let elapsed = now.saturating_sub(self.our_ref_time) as f64 / 1e9;
+                self.our_root_distance_micros + elapsed * CONF_C_MAX_CLOCK_ERROR_PPM
+            }
+
+            fn sys_timex_c_set_sync_status(&self, kernel: &mut Ntp, max_error: f64, now: u64) {
+                let offset_register = 0.0;
+                let maxerror = (max_error + offset_register) as i64;
+                kernel.adjtimex_mod_status_maxerror(self.sys_timex_c_sys_status, maxerror, now);
+            }
+
+            pub(super) fn sources_c_src_update_status_synced_unselected(
+                &self,
+                kernel: &mut Ntp,
+                now: u64,
+            ) {
+                let max_error = self.reference_c_update_sync_status_max_error(now);
+                self.sys_timex_c_set_sync_status(kernel, max_error, now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_foreign_step_is_carried_until_chrony_has_measured_it() -> TestResult {
+        let step = 5 * MS;
+        assert!(step < chronyd::SCHED_C_JUMP_DETECT_THRESHOLD);
+        let actual_at = |monotonic: u64| START + monotonic;
+        let chrony = chronyd::Reference {
+            our_root_distance_micros: 300.0,
+            our_ref_time: 0,
+            sys_timex_c_sys_status: libc::STA_PLL,
+        };
+        let mut kernel = kernel::Ntp {
+            status: libc::STA_UNSYNC,
+            time_maxerror: kernel::NTP_PHASE_LIMIT,
+            written_at: 0,
+        };
+        chrony.sources_c_src_update_status_synced_unselected(&mut kernel, 0);
+        let moment = |monotonic: u64, error: u64| Moment {
+            wall: actual_at(monotonic) + error,
+            monotonic,
+            uncertainty: 0,
+        };
+        let (_, _, maxerror) = kernel.adjtimex_read(0);
+        let mut last = Last {
+            moment: moment(0, 0),
+            kernel: bound(libc::TIME_OK, maxerror),
+            carry: Carry::default(),
+        };
+        let stepped_at = 2 * SECOND + 500 * MS;
+        let source_b_packet_at = 10 * SECOND + 500 * MS;
+        let source_c_packet_at = 26 * SECOND + 500 * MS;
+        let mut missed = Vec::new();
+        for second in 1..=40 {
+            let now = second * SECOND;
+            if (now - SECOND..now).contains(&stepped_at) {
+                kernel.ntp_clear(stepped_at);
+            }
+            for packet in [source_b_packet_at, source_c_packet_at] {
+                if (now - SECOND..now).contains(&packet) {
+                    chrony.sources_c_src_update_status_synced_unselected(&mut kernel, packet);
+                }
+            }
+            let error = if now > stepped_at { step } else { 0 };
+            let (state, status, maxerror) = kernel.adjtimex_read(now);
+            let (next, advanced) = last.next(bound(state, maxerror), moment(now, error));
+            last = next;
+            let widen = advanced.carried.saturating_add(advanced.slack?);
+            let reading = assess(state, status, maxerror, widen)
+                .and_then(|bound| wall::reading(moment(now, error).wall, bound));
+            if let Ok(reading) = reading {
+                let actual = actual_at(now);
+                let by = reading.earliest.0.saturating_sub(actual)
+                    + actual.saturating_sub(reading.latest.0);
+                if by > 0 {
+                    missed.push((second, by));
+                }
+            }
+        }
+        assert_eq!(missed, Vec::new());
+        Ok(())
     }
 
     #[test]
