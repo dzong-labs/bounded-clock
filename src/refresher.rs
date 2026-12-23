@@ -63,7 +63,9 @@ pub fn refresher<C: Refresh>(
             let (refreshed, interval) =
                 refreshed.unwrap_or_else(|failed| (Err(panicked(failed)), POLL));
             report(refreshed);
-            next = (next + interval).max(Instant::now());
+            next = next
+                .checked_add(interval.max(HELD_POLL))
+                .map_or(next, |due| due.max(Instant::now()));
         }
     })
 }
