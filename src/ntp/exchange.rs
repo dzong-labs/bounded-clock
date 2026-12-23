@@ -61,7 +61,7 @@ impl Datagrams for UdpSocket {
     }
 }
 
-fn connected(server: SocketAddr) -> io::Result<UdpSocket> {
+pub(crate) fn connected(server: SocketAddr) -> io::Result<UdpSocket> {
     let local: SocketAddr = match server {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),

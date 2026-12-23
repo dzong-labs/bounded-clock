@@ -16,14 +16,6 @@ const MAX_DRIFT_PPM: u64 = 500;
 pub(crate) const MAX_DRIFT_PPB: u64 =
     (MAX_DRIFT_PPM * 1_000_000_000).div_ceil(1_000_000 - MAX_DRIFT_PPM);
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const MAX_SLEW_PPM: u128 = 83_333;
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn slewed(elapsed: u64) -> u64 {
-    saturate(u128::from(elapsed) * MAX_SLEW_PPM / 1_000_000)
-}
-
 pub(crate) const MAX_BOUND: u64 = 1_000_000_000;
 
 const MAX_STEP: u64 = 10_000_000;
@@ -172,41 +164,30 @@ pub(crate) async fn wait(clock: &(impl Clock + Sync), until: Nanos) -> Result<()
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const DROPS_BEFORE_DECAY: u8 = 2;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct Carry {
     steps: u64,
-    drops: u8,
-    decaying_since: Option<u64>,
+    since: u64,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Carry {
-    pub(crate) fn at(self, now: u64) -> u64 {
-        match self.decaying_since {
-            Some(since) => self.steps.saturating_sub(slewed(now.saturating_sub(since))),
-            None => self.steps,
-        }
+    pub(crate) fn steps(self) -> u64 {
+        self.steps
     }
 
-    pub(crate) fn next(self, size: u64, dropped: bool, now: u64) -> Self {
-        if size > 0 {
-            return Self {
-                steps: self.at(now).saturating_add(size),
-                ..Self::default()
-            };
-        }
-        if !dropped || self.steps == 0 || self.decaying_since.is_some() {
+    pub(crate) fn since(self) -> u64 {
+        self.since
+    }
+
+    pub(crate) fn next(self, size: u64, now: u64) -> Self {
+        if size == 0 {
             return self;
         }
-        let drops = self.drops.saturating_add(1);
         Self {
-            drops,
-            decaying_since: (drops >= DROPS_BEFORE_DECAY).then_some(now),
-            ..self
+            steps: self.steps.saturating_add(size),
+            since: now,
         }
     }
 }
@@ -767,60 +748,25 @@ pub(crate) mod verification {
         );
     }
 
-    fn carried(carry: Carry, now: u64) -> i128 {
-        let steps = i128::from(carry.steps);
-        carry.decaying_since.map_or(steps, |since| {
-            let elapsed = (i128::from(now) - i128::from(since)).max(0);
-            (steps - (elapsed * 83_333 / 1_000_000).min(U64_MAX)).max(0)
-        })
-    }
-
-    fn next(carry: Carry, size: u64, dropped: bool, now: u64) -> Carry {
-        if size > 0 {
-            return Carry {
-                steps: fits((carried(carry, now) + i128::from(size)).min(U64_MAX)),
-                drops: 0,
-                decaying_since: None,
-            };
-        }
-        if !dropped || carry.steps == 0 || carry.decaying_since.is_some() {
+    fn next(carry: Carry, size: u64, now: u64) -> Carry {
+        if size == 0 {
             return carry;
         }
-        let drops = (i128::from(carry.drops) + 1).min(255);
         Carry {
-            steps: carry.steps,
-            drops: fits(drops),
-            decaying_since: (drops >= 2).then_some(now),
-        }
-    }
-
-    fn carry() -> Carry {
-        Carry {
-            steps: fits(near([0, U64_MAX])),
-            drops: kani::any(),
-            decaying_since: kani::any::<bool>().then(|| fits(near([0, U64_MAX]))),
+            steps: fits((i128::from(carry.steps) + i128::from(size)).min(U64_MAX)),
+            since: now,
         }
     }
 
     #[kani::proof]
     fn carry_matches_the_model() {
-        let carry = carry();
+        let carry = Carry {
+            steps: fits(near([0, U64_MAX])),
+            since: fits(near([0, U64_MAX])),
+        };
         let now = fits(near([0, U64_MAX]));
         let size = fits(near([0, U64_MAX]));
-        let dropped = kani::any();
-        assert_eq!(i128::from(carry.at(now)), carried(carry, now));
-        assert_eq!(
-            carry.next(size, dropped, now),
-            next(carry, size, dropped, now)
-        );
-    }
-
-    #[kani::proof]
-    fn carry_never_grows_with_time() {
-        let carry = carry();
-        let now: u64 = fits(near([0, U64_MAX]));
-        let later = now.saturating_add(kani::any::<u8>().into());
-        assert!(carry.at(later) <= carry.at(now));
+        assert_eq!(carry.next(size, now), next(carry, size, now));
     }
 
     #[kani::proof]
@@ -880,38 +826,13 @@ mod tests {
     }
 
     #[test]
-    fn a_step_holds_until_the_second_drop_then_decays_at_the_slew_rate() {
-        let carry = Carry::default().next(8 * MS, false, 0);
-        assert_eq!((carry.at(1_000 * MS), carry.drops), (8 * MS, 0));
-        assert_eq!(carry.next(0, false, 10), carry);
-        assert_eq!(Carry::default().next(0, true, 10), Carry::default());
-        let once = carry.next(0, true, 10);
-        assert_eq!((once.drops, once.decaying_since), (1, None));
-        assert_eq!(once.at(1_000 * MS), 8 * MS);
-        let twice = once.next(0, true, 20 * MS);
-        assert_eq!(twice.decaying_since, Some(20 * MS));
-        assert_eq!(twice.at(20 * MS), 8 * MS);
-        assert_eq!(twice.at(68 * MS), 4_000_016);
-        assert_eq!(twice.at(117 * MS), 0);
-        assert_eq!(twice.next(0, true, 30 * MS), twice);
-    }
-
-    #[test]
-    fn a_step_during_a_decay_adds_to_what_is_left() {
-        let decaying = Carry {
-            steps: 8 * MS,
-            drops: 2,
-            decaying_since: Some(0),
-        };
-        let carry = decaying.next(2 * MS, false, 48 * MS);
-        assert_eq!(
-            carry,
-            Carry {
-                steps: 4_000_016 + 2 * MS,
-                drops: 0,
-                decaying_since: None,
-            }
-        );
+    fn a_step_is_held_whole_from_the_latest_step() {
+        let carry = Carry::default().next(8 * MS, 10);
+        assert_eq!((carry.steps(), carry.since()), (8 * MS, 10));
+        assert_eq!(carry.next(0, 1_000 * MS), carry);
+        let more = carry.next(2 * MS, 48 * MS);
+        assert_eq!((more.steps(), more.since()), (10 * MS, 48 * MS));
+        assert_eq!(more.next(u64::MAX, 50 * MS).steps(), u64::MAX);
     }
 
     #[test]
@@ -1899,40 +1820,25 @@ mod simulation {
         }
 
         #[test]
-        fn a_carry_holds_a_step_until_the_second_drop_then_decays_at_the_slew_rate(
+        fn a_carry_holds_every_step_from_the_latest(
             reads in vec(
                 (
                     prop_oneof![4 => Just(0u64), 2 => 1u64..20_000_000, 1 => Just(u64::MAX)],
-                    any::<bool>(),
                     prop_oneof![Just(0u64), 0u64..200_000_000, Just(u64::MAX / 4)],
                 ),
                 1..40,
             ),
         ) {
             let mut carry = Carry::default();
-            let (mut now, mut held, mut drops, mut since) = (0u64, 0u64, 0, 0u64);
-            for (size, dropped, after) in reads {
+            let (mut now, mut held, mut since) = (0u64, 0u64, 0u64);
+            for (size, after) in reads {
                 now = now.saturating_add(after);
-                let before = carry.at(now);
-                carry = carry.next(size, dropped, now);
-                prop_assert_eq!(carry.at(now), before.saturating_add(size));
+                carry = carry.next(size, now);
                 if size > 0 {
-                    (held, drops) = (before.saturating_add(size), 0);
-                } else if dropped && held > 0 && drops < DROPS_BEFORE_DECAY {
-                    drops += 1;
+                    held = held.saturating_add(size);
                     since = now;
                 }
-                let later = now.saturating_add(after);
-                prop_assert!(carry.at(later) <= carry.at(now));
-                let left = |at: u64| {
-                    if drops < DROPS_BEFORE_DECAY {
-                        held
-                    } else {
-                        held.saturating_sub(slewed(at.saturating_sub(since)))
-                    }
-                };
-                prop_assert_eq!(carry.at(now), left(now));
-                prop_assert_eq!(carry.at(later), left(later));
+                prop_assert_eq!((carry.steps(), carry.since()), (held, since));
             }
         }
     }

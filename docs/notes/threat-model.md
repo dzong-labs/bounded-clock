@@ -42,7 +42,7 @@ A key exchange server is authenticated by TLS 1.3 against Mozilla's roots, or a 
 
 ## The calling service and the host
 
-The service chooses the servers, the roots and whether NTS is used. `Servers::new` asks plain NTP servers, which an attacker on the path can answer; a production list is all NTS. The host's clocks, its kernel and its time service are trusted: `LinuxClock` takes the kernel's bound as given, and adds only the steps it can see against the monotonic clock. Anyone who controls the host controls the clock.
+The service chooses the servers, the roots and whether NTS is used. `Servers::new` asks plain NTP servers, which an attacker on the path can answer; a production list is all NTS. The host's clocks, its kernel and its time service are trusted: `LinuxClock` takes the kernel's bound as given, and adds only the steps it can see against the monotonic clock, which it holds until chrony's reports show chrony has measured after them. Those reports come over UDP from `127.0.0.1:323` or `[::1]:323`, on a socket connected to that address, and a reply must echo a random sequence number. A local process that can bind port 323 while chronyd isn't running, as where unprivileged ports start at 0 in a container, can answer in chrony's place and release a carry early. Anyone who controls the host controls the clock.
 
 ## Errors
 

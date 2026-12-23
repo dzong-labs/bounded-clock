@@ -1,7 +1,7 @@
 use std::{env, error::Error, sync::Arc, time::Duration};
 
 use bounded_clock::{Clock, Reading};
-use bounded_clock::{ClockStatus, Servers, SystemClock, refresher};
+use bounded_clock::{ClockStatus, Mode, Servers, SystemClock, refresher};
 
 const SERVERS: [&str; 4] = [
     "time.cloudflare.com",
@@ -18,7 +18,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         Servers::nts(hosts)?
     };
-    let clock = Arc::new(tokio::task::spawn_blocking(move || SystemClock::detect(servers)).await??);
+    let mode = Mode::Chrony {
+        fallback: Some(servers),
+    };
+    let clock = Arc::new(tokio::task::spawn_blocking(move || SystemClock::detect(mode)).await??);
     match clock.as_ref() {
         #[cfg(target_os = "linux")]
         SystemClock::Linux(_) => println!("clock: the Linux kernel's, synced by chrony"),
@@ -54,6 +57,15 @@ fn status(status: &ClockStatus) -> String {
         faults.unsynchronized
     ));
     parts.push(format!("failed syncs {}", status.failed_syncs));
+    if let Some(carried) = status.carried.filter(|&carried| carried > 0) {
+        parts.push(format!("carrying a step of {:.3} ms", carried as f64 / 1e6));
+    }
+    if let Some(since) = status.chrony_unreachable {
+        parts.push(format!(
+            "chrony unreachable for {:.0} s",
+            since.as_secs_f64()
+        ));
+    }
     if let Some(drift) = status.drift {
         let ppm = |ppb: i64| ppb as f64 / 1_000.0;
         let allowance = ppm(drift.allowance as i64);

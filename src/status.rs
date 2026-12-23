@@ -23,6 +23,8 @@ pub struct ClockStatus {
     pub failed_syncs: u64,
     pub last_sync: Option<SyncReport>,
     pub drift: Option<Drift>,
+    pub carried: Option<u64>,
+    pub chrony_unreachable: Option<Duration>,
 }
 
 impl ClockStatus {
@@ -35,6 +37,8 @@ impl ClockStatus {
             failed_syncs: 0,
             last_sync: None,
             drift: None,
+            carried: None,
+            chrony_unreachable: None,
         }
     }
 }

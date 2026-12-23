@@ -8,9 +8,9 @@ bounded-clock is one Rust library crate. A service links it, picks a clock, and 
 
 ## Clocks and where their bounds come from
 
-- `LinuxClock` reads the kernel's error bound, `maxerror`, through `adjtimex`. chrony or another time service keeps that bound current; the clock adds the steps the kernel's bound doesn't cover.
+- `LinuxClock` reads the kernel's error bound, `maxerror`, through `adjtimex`. chrony keeps that bound current; the clock adds the steps the kernel's bound doesn't cover, and holds each until chrony's reports, read over its command port on localhost, show chrony has measured after it.
 - `NtpClock` measures its own bound. It asks NTP servers directly, over NTS where they offer it, keeps the interval from the lowest to the highest point a majority of them cover, and holds the last eight samples in a window whose bounds grow by the drift it measures between syncs.
-- `SystemClock` picks one at startup: `LinuxClock` when the kernel reports a synchronized clock, and `NtpClock` otherwise, on Windows always.
+- `SystemClock` picks one at startup, in the `Mode` the operator configures. In chrony mode it takes `LinuxClock` when chrony answers and the kernel reports a synchronized clock. Otherwise it takes `NtpClock` when the mode names fallback servers, on Windows always, and fails when it doesn't.
 - `DevClock` and `ManualClock` are test clocks, the second behind the `test-util` feature.
 
 ## Time sources
@@ -30,13 +30,14 @@ A clock reads the system clock and a monotonic clock through a `TimeSource`. `Os
   - `ntp::leap`: the month's end and the last-day rule for leap seconds.
 - `nts`: NTS key exchange over TLS 1.3, cookies, and the authenticated extension fields of a query and its reply.
 - `servers`: the server list, its trust roots, and name lookups.
-- `linux`: `LinuxClock` and the kernel's status.
+- `linux`: `LinuxClock`, the kernel's status, and when a carried step is released.
+- `chrony`: a client for chrony's command protocol over UDP, for its `tracking`, `sources` and `sourcestats` reports.
 - `system`, `refresher` and `status`: `SystemClock`, the background resync, and the status a service exports as metrics.
 - `dev` and `manual`: the test clocks.
 
 ## Threads and blocking
 
-`now()` never touches the network: it reads the window or the kernel under a short lock. A sync blocks, so a caller runs it off the async runtime. `refresher` does that every 64 seconds with Tokio's `spawn_blocking`, and reports each result to a callback.
+`now()` never touches the network: it reads the window or the kernel under a short lock. `LinuxClock` asks chrony only from `detect` and `refresh`, never from `now()`. A sync blocks, so a caller runs it off the async runtime. `refresher` does that every 64 seconds with Tokio's `spawn_blocking`, or as often as the clock's `refresh_interval` asks, every second while a `LinuxClock` carries a step, and reports each result to a callback. A `LinuxClock` releases a carried step only from `refresh`, so it needs the refresher running, or a caller refreshing as `refresh_interval` says.
 
 A sync asks every server at once, each on a scoped thread of its own, and every query has a 1 s deadline. Name lookups run on threads of their own, since a system lookup can't be interrupted, at most three for a name. A thread that panics fails only its own query, as `ClockError::Panicked`.
 

@@ -27,7 +27,7 @@ use crate::{
     status::Faults,
     wall::{self, Sample, Sampled, Taken},
 };
-pub(crate) use exchange::share;
+pub(crate) use exchange::{connected, share};
 pub use leap::Leap;
 pub(crate) use packet::PACKET;
 #[cfg(fuzzing)]
