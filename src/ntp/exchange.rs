@@ -32,7 +32,13 @@ impl Reply {
 }
 
 fn received(sent: Moment, time: &impl TimeSource) -> u64 {
-    let elapsed = time.monotonic().saturating_sub(sent.monotonic);
+    let received = time.moment();
+    // The moment's unslewed time may be short by its uncertainty, and an early
+    // T4 would shorten the round trip the bound covers.
+    let elapsed = received
+        .unslewed
+        .saturating_add(received.uncertainty)
+        .saturating_sub(sent.unslewed);
     sent.wall.saturating_add(elapsed)
 }
 
@@ -261,7 +267,10 @@ fn nak(reply: &[u8], sent: u64, unique: &[u8; 32]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::{
+        cell::{Cell, RefCell},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use super::*;
     use crate::ntp::fixtures::{NOW, TestResult, reply};
@@ -495,9 +504,40 @@ mod tests {
     fn a_reply_comes_on_the_system_clock_as_it_read_at_the_request() {
         let time = crate::ManualTime::new(50_000_000_000);
         let sent = time.moment();
-        time.advance(Duration::from_millis(30));
+        time.advance_slewed(Duration::from_millis(30), Duration::from_millis(27));
         time.step(-1_000_000_000);
         assert_eq!(received(sent, &time), 50_030_000_000);
+    }
+
+    // Preempted inside each composed read of the unslewed clock: it comes out
+    // short by the 5 ms the monotonic clock shows passing around it.
+    struct Preempted(AtomicU64);
+
+    impl TimeSource for Preempted {
+        fn wall(&self) -> u64 {
+            0
+        }
+
+        fn monotonic(&self) -> u64 {
+            let read = self.0.fetch_add(1, Ordering::SeqCst);
+            read / 2 * 100_000_000 + read % 2 * 5_000_000
+        }
+
+        fn unslewed(&self) -> u64 {
+            25_000_000
+        }
+    }
+
+    #[test]
+    fn a_reply_is_never_received_before_it_came() {
+        let sent = Moment {
+            wall: 50_000_000_000,
+            monotonic: 0,
+            unslewed: 0,
+            uncertainty: 0,
+        };
+        let received = received(sent, &Preempted(AtomicU64::new(0)));
+        assert!(received >= 50_030_000_000, "{received}");
     }
 
     #[test]

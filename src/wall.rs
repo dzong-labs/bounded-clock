@@ -11,10 +11,16 @@ use crate::{Moment, TimeSource};
 
 const MAX_DRIFT_PPM: u64 = 500;
 
-// A5 bounds drift per unit of actual time, but bounds grow over monotonic time,
+// A5 bounds drift per unit of actual time, but bounds grow over unslewed time,
 // which may run slow by that much: ρ / (1 − ρ), rounded up.
 pub(crate) const MAX_DRIFT_PPB: u64 =
     (MAX_DRIFT_PPM * 1_000_000_000).div_ceil(1_000_000 - MAX_DRIFT_PPM);
+
+// A5 holds actual time per unit of unslewed time within 1 / (1 + ρ) and
+// 1 / (1 − ρ), rounded here toward the rate of 0: a range rounded outward that
+// misses these whole ppb misses the limits themselves.
+const FASTEST_PPB: i64 = (MAX_DRIFT_PPM * 1_000_000_000 / (1_000_000 - MAX_DRIFT_PPM)) as i64;
+const SLOWEST_PPB: i64 = -((MAX_DRIFT_PPM * 1_000_000_000 / (1_000_000 + MAX_DRIFT_PPM)) as i64);
 
 pub(crate) const MAX_BOUND: u64 = 1_000_000_000;
 
@@ -32,7 +38,7 @@ fn since_epoch(time: SystemTime) -> u64 {
         .map_or(0, |since| saturate(since.as_nanos()))
 }
 
-fn saturate(nanos: u128) -> u64 {
+pub(crate) fn saturate(nanos: u128) -> u64 {
     u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 
@@ -69,6 +75,11 @@ impl Drift {
         baseline: 0,
     };
 
+    fn breaks_limit(&self) -> bool {
+        self.measured
+            .is_some_and(|(low, high)| low > FASTEST_PPB || high < SLOWEST_PPB)
+    }
+
     pub(crate) fn grown(&self, elapsed: Duration) -> u64 {
         let baseline = Duration::from_nanos(self.baseline);
         let measured = drift_at(elapsed.min(baseline), self.allowance);
@@ -81,7 +92,7 @@ impl Drift {
             return Self::UNMEASURED;
         };
         let measured = Some(measured);
-        let span = |taken: Option<&Taken>| taken.map_or(0, |taken| taken.at.monotonic);
+        let span = |taken: Option<&Taken>| taken.map_or(0, |taken| taken.at.unslewed);
         let baseline = span(samples.clone().last()).saturating_sub(span(samples.clone().next()));
         let allowance = measured.map_or(MAX_DRIFT_PPB, |(low, high)| {
             let worst = low.unsigned_abs().max(high.unsigned_abs());
@@ -103,12 +114,12 @@ pub(crate) fn clamp_i64(value: i128) -> i64 {
 
 fn measure<'a>(samples: impl Iterator<Item = &'a Taken> + Clone) -> Option<(i128, i128)> {
     let offset = |taken: &Taken| {
-        i128::from(taken.at.wall) + i128::from(taken.sample.offset) - i128::from(taken.at.monotonic)
+        i128::from(taken.at.wall) + i128::from(taken.sample.offset) - i128::from(taken.at.unslewed)
     };
     let mut pairs = Vec::new();
     for (at, later) in samples.clone().enumerate() {
         for earlier in samples.clone().take(at) {
-            let span = i128::from(later.at.monotonic) - i128::from(earlier.at.monotonic);
+            let span = i128::from(later.at.unslewed) - i128::from(earlier.at.unslewed);
             if span <= 0 {
                 continue;
             }
@@ -298,12 +309,13 @@ impl Taken {
     }
 
     fn range(&self, now: Moment, drifting: Drift) -> Result<(i128, i128), ClockFault> {
-        let elapsed = Duration::from_nanos(now.monotonic.saturating_sub(self.at.monotonic));
-        let elapsed_nanos = nanos(elapsed);
+        let elapsed = Duration::from_nanos(now.unslewed.saturating_sub(self.at.unslewed));
+        // Slewed as the system clock is, so a slew isn't taken for a jump.
+        let counted = Duration::from_nanos(now.monotonic.saturating_sub(self.at.monotonic));
         let moved = i128::from(now.wall) - i128::from(self.at.wall);
         let slack = self.at.uncertainty.saturating_add(now.uncertainty);
-        let widen = step(moved - elapsed_nanos, slack, excused(elapsed))?;
-        let center = i128::from(self.at.wall) + i128::from(self.sample.offset) + elapsed_nanos;
+        let widen = step(moved - nanos(counted), slack, excused(counted))?;
+        let center = i128::from(self.at.wall) + i128::from(self.sample.offset) + nanos(elapsed);
         let drifted = drifting.grown(elapsed);
         let bound = i128::from(self.sample.bound) + i128::from(drifted) + i128::from(widen);
         Ok((center - bound, center + bound))
@@ -441,7 +453,7 @@ impl<T: TimeSource> Sampled<T> {
 
     pub(crate) fn since_newest(&self) -> Duration {
         let newest = self.window.lock().newest;
-        Duration::from_nanos(self.time.monotonic().saturating_sub(newest.at.monotonic))
+        Duration::from_nanos(self.time.unslewed().saturating_sub(newest.at.unslewed))
     }
 
     pub(crate) fn time(&self) -> &T {
@@ -469,14 +481,22 @@ impl<T: TimeSource> Sampled<T> {
             meet(moved.chain([ours])).is_some()
         };
         let (leaps, agreement) = window.leaps.judge(&fresh, leap, agrees_moved_by);
-        if agreement != Agreement::AsIs {
-            samples.clear();
-        }
         if samples.len() == WINDOW {
             samples.pop_front();
         }
-        *window = Window::of(samples, fresh, leaps);
-        if agreement == Agreement::Neither {
+        let mut next = Window::of(samples, fresh, leaps);
+        let restarts = match agreement {
+            Agreement::AsIs => false,
+            // Alone, the fresh sample would be unmeasured and read again.
+            Agreement::Neither => !next.drift.breaks_limit(),
+            Agreement::Moved | Agreement::Both => true,
+        };
+        if restarts {
+            next = Window::of(VecDeque::new(), fresh, leaps);
+        }
+        let broken = next.drift.breaks_limit();
+        *window = next;
+        if agreement == Agreement::Neither || broken {
             Err(ClockFault::Drifted)
         } else {
             Ok(())
@@ -488,6 +508,9 @@ impl<T: TimeSource> Sampled<T> {
         let window = self.window.lock();
         let drift = window.drift;
         window.newest.range(now, drift)?;
+        if drift.breaks_limit() {
+            return Err(ClockFault::Drifted);
+        }
         let ranges = window
             .samples()
             .filter_map(|taken| taken.range(now, drift).ok());
@@ -532,10 +555,11 @@ pub(crate) mod verification {
     }
 
     fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
-        let elapsed = (i128::from(now.monotonic) - i128::from(taken.at.monotonic)).max(0);
-        let jump = i128::from(now.wall) - i128::from(taken.at.wall) - elapsed;
+        let elapsed = (i128::from(now.unslewed) - i128::from(taken.at.unslewed)).max(0);
+        let counted = (i128::from(now.monotonic) - i128::from(taken.at.monotonic)).max(0);
+        let jump = i128::from(now.wall) - i128::from(taken.at.wall) - counted;
         let slack = (i128::from(taken.at.uncertainty) + i128::from(now.uncertainty)).min(U64_MAX);
-        let excused = (2 * (elapsed * 500 / 1_000_000).min(U64_MAX)).min(U64_MAX);
+        let excused = (2 * (counted * 500 / 1_000_000).min(U64_MAX)).min(U64_MAX);
         if i128::from(MAX_STEP) + slack + excused < jump.abs() {
             return None;
         }
@@ -545,15 +569,14 @@ pub(crate) mod verification {
         Some((center - bound, center + bound))
     }
 
-    fn matches_the_model(from: u64, to: u64, drift: Drift) {
-        let taken = far(from);
+    fn matches_the_model(to: u64, slewed: u64, drift: Drift) {
+        let taken = far(0);
         let uncertainty: u64 = fits(near([0, U64_MAX]));
-        let elapsed = i128::from(to.saturating_sub(from));
+        let counted = i128::from(slewed);
         let slack = (i128::from(taken.at.uncertainty) + i128::from(uncertainty)).min(U64_MAX);
-        let limit = i128::from(MAX_STEP)
-            + slack
-            + i128::from(excused(Duration::from_nanos(to.saturating_sub(from))));
-        let unmoved = i128::from(taken.at.wall) + elapsed;
+        let limit =
+            i128::from(MAX_STEP) + slack + i128::from(excused(Duration::from_nanos(slewed)));
+        let unmoved = i128::from(taken.at.wall) + counted;
         let now = Moment {
             wall: fits(near([
                 0,
@@ -562,17 +585,18 @@ pub(crate) mod verification {
                 unmoved + limit,
                 U64_MAX,
             ])),
-            monotonic: to,
+            monotonic: slewed,
+            unslewed: to,
             uncertainty,
         };
         assert_eq!(taken.range(now, drift).ok(), range(&taken, now, drift));
     }
 
     macro_rules! range_harnesses {
-        ($($name:ident: $from:expr, $to:expr, $drift:expr),*) => {$(
+        ($($name:ident: $to:expr, $slewed:expr, $drift:expr),*) => {$(
             #[kani::proof]
             fn $name() {
-                matches_the_model($from, $to, $drift);
+                matches_the_model($to, $slewed, $drift);
             }
         )*};
     }
@@ -585,20 +609,22 @@ pub(crate) mod verification {
 
     range_harnesses!(
         range_at_once: 0, 0, Drift::UNMEASURED,
-        range_over_a_nanosecond: 0, 1, Drift::UNMEASURED,
-        range_over_a_poll: 0, 64_000_000_000, Drift::UNMEASURED,
-        range_over_a_poll_past_a_measured_baseline: 0, 64_000_000_000, MEASURED,
-        range_over_the_whole_monotonic_range: 0, u64::MAX, Drift::UNMEASURED
+        range_over_a_nanosecond: 1, 1, Drift::UNMEASURED,
+        range_over_a_poll: 64_000_000_000, 64_000_000_000, Drift::UNMEASURED,
+        range_over_a_poll_past_a_measured_baseline: 64_000_000_000, 64_000_000_000, MEASURED,
+        range_over_a_poll_slewed_slow: 64_000_000_000, 58_666_667_000, MEASURED,
+        range_over_a_poll_slewed_fast: 64_000_000_000, 69_333_333_000, MEASURED,
+        range_over_the_whole_range: u64::MAX, u64::MAX, Drift::UNMEASURED
     );
 
     fn pair(earlier: &Taken, later: &Taken) -> Option<(i128, i128)> {
-        let span = i128::from(later.at.monotonic) - i128::from(earlier.at.monotonic);
+        let span = i128::from(later.at.unslewed) - i128::from(earlier.at.unslewed);
         if span <= 0 {
             return None;
         }
         let offset = |taken: &Taken| {
             i128::from(taken.at.wall) + i128::from(taken.sample.offset)
-                - i128::from(taken.at.monotonic)
+                - i128::from(taken.at.unslewed)
         };
         let moved = offset(later) - offset(earlier);
         let slop = i128::from(earlier.sample.bound)
@@ -629,9 +655,8 @@ pub(crate) mod verification {
         let allowance = (margined + i128::from(FLOOR_PPB))
             .min(U64_MAX)
             .min(i128::from(MAX_DRIFT_PPB));
-        let monotonic = |taken: Option<&Taken>| taken.map_or(0, |taken| taken.at.monotonic);
-        let baseline =
-            i128::from(monotonic(samples.last())) - i128::from(monotonic(samples.first()));
+        let unslewed = |taken: Option<&Taken>| taken.map_or(0, |taken| taken.at.unslewed);
+        let baseline = i128::from(unslewed(samples.last())) - i128::from(unslewed(samples.first()));
         Drift {
             measured: Some((clamp_i64(low), clamp_i64(high))),
             allowance: fits(allowance),
@@ -639,7 +664,7 @@ pub(crate) mod verification {
         }
     }
 
-    fn far(monotonic: u64) -> Taken {
+    fn far(unslewed: u64) -> Taken {
         Taken {
             sample: Sample {
                 offset: fits(near([i64::MIN.into(), 0, i64::MAX.into()])),
@@ -647,7 +672,8 @@ pub(crate) mod verification {
             },
             at: Moment {
                 wall: fits(near([0, U64_MAX])),
-                monotonic,
+                monotonic: unslewed,
+                unslewed,
                 uncertainty: fits(near([0, U64_MAX])),
             },
         }
@@ -655,15 +681,16 @@ pub(crate) mod verification {
 
     // Far samples measure rates past the drift limit; these reach the
     // allowance's margin and floor.
-    fn exact(monotonic: u64) -> Taken {
+    fn exact(unslewed: u64) -> Taken {
         Taken {
             sample: Sample {
                 offset: kani::any::<i8>().into(),
                 bound: kani::any::<u8>().into(),
             },
             at: Moment {
-                wall: monotonic,
-                monotonic,
+                wall: unslewed,
+                monotonic: unslewed,
+                unslewed,
                 uncertainty: 0,
             },
         }
@@ -672,6 +699,12 @@ pub(crate) mod verification {
     fn of_matches_the_model(samples: &[Taken]) {
         let drift = Drift::of(samples.iter());
         assert_eq!(drift, drift_of(samples));
+        // 500 ppm of actual time, per unit of unslewed time.
+        let broken = drift.measured.is_some_and(|(low, high)| {
+            i128::from(low) * 999_500 > 500 * 1_000_000_000
+                || i128::from(high) * 1_000_500 < -500 * 1_000_000_000
+        });
+        assert_eq!(drift.breaks_limit(), broken);
         assert!(drift.allowance <= MAX_DRIFT_PPB);
     }
 
@@ -934,6 +967,7 @@ mod tests {
             at: Moment {
                 wall,
                 monotonic,
+                unslewed: monotonic,
                 uncertainty: 0,
             },
         }
@@ -949,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_measures_the_monotonic_clocks_rate() {
+    fn the_window_measures_the_unslewed_clocks_rate() {
         let second = 1_000_000_000;
         let samples: VecDeque<_> = (0..3)
             .map(|n| taken(n * 100 * second, n * 100 * second, (n * MS) as i64, MS))
@@ -960,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_is_of_actual_time_against_the_monotonic_clock() {
+    fn the_rate_is_of_actual_time_against_the_unslewed_clock() {
         let second = 1_000_000_000;
         let samples: VecDeque<_> = [
             taken(0, 0, 0, MS / 10),
@@ -1005,6 +1039,7 @@ mod tests {
         let later = Moment {
             wall: newest.at.wall + 1_000 * second,
             monotonic: newest.at.monotonic + 1_000 * second,
+            unslewed: newest.at.unslewed + 1_000 * second,
             uncertainty: 0,
         };
         let (low, high) = newest.range(later, drift)?;
@@ -1020,6 +1055,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_range_wholly_past_the_drift_limit_breaks_it() {
+        let second = 1_000_000_000;
+        // Exact samples 1 s apart measure `rate` ppb, give or take `bound`.
+        let breaks = |rate: i64, bound: u64| {
+            let first = taken(0, 0, 0, 0);
+            let later = taken(second, second, rate, bound);
+            Drift::of([first, later].iter()).breaks_limit()
+        };
+        assert!(!breaks(500_250, 0));
+        assert!(breaks(500_251, 0));
+        assert!(!breaks(500_251, 1));
+        assert!(!breaks(-499_750, 0));
+        assert!(breaks(-499_751, 0));
+        assert!(!breaks(-499_751, 1));
+        assert!(!Drift::UNMEASURED.breaks_limit());
+    }
+
+    #[test]
     fn drift_at_a_rate_rounds_up() {
         assert_eq!(drift_at(Duration::from_secs(2), 50_000), 100_000);
         assert_eq!(drift_at(Duration::from_nanos(1), 1), 1);
@@ -1028,12 +1081,12 @@ mod tests {
     }
 
     #[test]
-    fn the_drift_rate_over_monotonic_time_is_500_ppm_of_actual_time_rounded_up() {
+    fn the_drift_rate_over_unslewed_time_is_500_ppm_of_actual_time_rounded_up() {
         assert_eq!(MAX_DRIFT_PPB, 500_251);
     }
 
     #[test]
-    fn drift_grows_by_at_least_the_actual_time_a_slow_monotonic_clock_stands_for() {
+    fn drift_grows_by_at_least_the_actual_time_a_slow_unslewed_clock_stands_for() {
         assert_eq!(drift(Duration::from_nanos(3_998_000)), 2_001);
         assert_eq!(drift(Duration::from_nanos(63_968_000_000)), 32_000_056);
         assert_eq!(drift(Duration::from_secs(2)), 1_000_502);
@@ -1147,10 +1200,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sample_reads_off_the_monotonic_clock_and_widens_with_drift() {
+    fn a_sample_reads_off_the_unslewed_clock_and_widens_with_drift() {
         let at = |wall, monotonic, uncertainty| Moment {
             wall,
             monotonic,
+            unslewed: monotonic,
             uncertainty,
         };
         let taken = Taken {
@@ -1176,18 +1230,66 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_ages_unslewed_and_the_jump_check_follows_the_slewed_clock() -> TestResult {
+        let second = 1_000_000_000;
+        let first = taken(0, 0, 0, MS);
+        let later = Moment {
+            wall: 2 * second - 100 * MS,
+            monotonic: 2 * second - 100 * MS,
+            unslewed: 2 * second,
+            uncertainty: 0,
+        };
+        let (low, high) = first.range(later, Drift::UNMEASURED)?;
+        let grown = i128::from(MS + drift_at(Duration::from_secs(2), MAX_DRIFT_PPB));
+        let actual = i128::from(2 * second);
+        assert_eq!((low, high), (actual - grown, actual + grown));
+        let stepped = Moment {
+            monotonic: 2 * second,
+            ..later
+        };
+        assert_eq!(
+            first.range(stepped, Drift::UNMEASURED),
+            Err(ClockFault::Jumped {
+                by: -100 * MS as i64
+            })
+        );
+        Ok(())
+    }
+
+    // A6's known limitation.
+    #[test]
+    fn a_step_back_over_a_pause_can_hide_it_behind_the_unslewed_clocks_drift() -> TestResult {
+        let second = 1_000_000_000;
+        let first = taken(0, 0, 0, 0);
+        let (counted, unslewed) = (1_000 * second, 1_000 * second - second / 2);
+        let (pause, step_back) = (5 * MS, 5 * MS);
+        let later = Moment {
+            wall: counted + pause - step_back,
+            monotonic: counted,
+            unslewed,
+            uncertainty: 0,
+        };
+        let (_, high) = first.range(later, Drift::UNMEASURED)?;
+        let actual = i128::from(counted + pause);
+        assert_eq!(actual - high, 4_999_125);
+        Ok(())
+    }
+
+    #[test]
     fn a_system_clock_slewed_against_the_monotonic_one_isnt_a_jump() -> TestResult {
         let taken = Taken {
             sample: sample(0, 0),
             at: Moment {
                 wall: 0,
                 monotonic: 0,
+                unslewed: 0,
                 uncertainty: 0,
             },
         };
         let after = |wall| Moment {
             wall,
             monotonic: 100 * 1_000 * MS,
+            unslewed: 100 * 1_000 * MS,
             uncertainty: 0,
         };
         let slewed = 100 * 1_000 * MS + 40 * MS;
@@ -1401,15 +1503,37 @@ mod tests {
 
     #[test]
     fn a_sample_that_disagrees_resets_the_window() -> TestResult {
-        let sampled = Sampled::new(sample(0, MS), OsTime);
+        let time = std::sync::Arc::new(crate::ManualTime::new(5_000 * MS));
+        let sampled = Sampled::new(sample(0, MS), time.clone());
+        time.advance(Duration::from_secs(1));
+        sampled.add(sample(0, MS))?;
+        time.advance(Duration::from_secs(1));
         assert_eq!(
             sampled.add(sample(1_000 * MS as i64, MS)),
             Err(ClockFault::Drifted)
         );
         let now = sampled.now()?;
-        let ahead = wall_nanos() + 1_000 * MS;
-        assert!(now.earliest.0.abs_diff(ahead) < 10 * MS, "{now:?}");
+        assert!(
+            now.earliest.0.abs_diff(time.wall() + 1_000 * MS) <= MS,
+            "{now:?}"
+        );
         assert!(now.width() < 3 * MS);
+        Ok(())
+    }
+
+    // One older sample can't tell a clock outside A5 from a wrong sample, so
+    // the pair stays until a later one leaves them no rate in common.
+    #[test]
+    fn a_second_sample_that_disagrees_faults_until_the_next() -> TestResult {
+        let time = std::sync::Arc::new(crate::ManualTime::new(5_000 * MS));
+        let sampled = Sampled::new(sample(0, MS), time.clone());
+        let ahead = sample(1_000 * MS as i64, MS);
+        time.advance(Duration::from_secs(1));
+        assert_eq!(sampled.add(ahead), Err(ClockFault::Drifted));
+        assert_eq!(sampled.now(), Err(ClockFault::Drifted));
+        time.advance(Duration::from_secs(1));
+        assert_eq!(sampled.add(ahead), Err(ClockFault::Drifted));
+        assert!(sampled.now().is_ok());
         Ok(())
     }
 
@@ -1535,7 +1659,7 @@ mod simulation {
             let mut now = START;
             let node = Node::new(now, offset, bound, error, drift)?;
             let mut stepped = 0i64;
-            let mut newest = (bound, node.time.monotonic());
+            let mut newest = (bound, node.time.unslewed());
             for event in events {
                 match event {
                     Event::Pass(ms) => {
@@ -1550,10 +1674,10 @@ mod simulation {
                         let fresh = sample(node.offset(now)?, bound, error);
                         prop_assert_eq!(node.clock.add(fresh), Ok(()));
                         stepped = 0;
-                        newest = (bound, node.time.monotonic());
+                        newest = (bound, node.time.unslewed());
                     }
                 }
-                let elapsed = node.time.monotonic() - newest.1;
+                let elapsed = node.time.unslewed() - newest.1;
                 let allowed = newest.0 + (elapsed * MAX_DRIFT_PPB).div_ceil(1_000_000_000) + 1 + stepped.unsigned_abs();
                 let jumps = MAX_STEP + 2 * (elapsed * 500 / 1_000_000);
                 match node.clock.now() {
@@ -1593,6 +1717,9 @@ mod simulation {
             let mut now = START;
             let node = Node::new(now, offset, bound, error, drift)?;
             let paused = events.iter().any(|event| matches!(event, Lapse::Pause(_)));
+            // A pause is actual time the clock didn't count, which can put
+            // the measured range past the drift limit.
+            let mut uncounted = false;
             for event in events {
                 match event {
                     Lapse::Pass(ms) => {
@@ -1600,6 +1727,7 @@ mod simulation {
                         now += i128::from(ms) * 1_000_000;
                     }
                     Lapse::Pause(by) => {
+                        uncounted |= by > 0;
                         node.time.step(by);
                         now += i128::from(by);
                     }
@@ -1607,7 +1735,8 @@ mod simulation {
                     Lapse::Step(by) => node.time.step(if paused { by.abs() } else { by }),
                     Lapse::Resync(error, bound) => {
                         let fresh = sample(node.offset(now)?, bound, error);
-                        prop_assert_eq!(node.clock.add(fresh), Ok(()));
+                        let added = node.clock.add(fresh);
+                        prop_assert!(added == Ok(()) || uncounted && added == Err(ClockFault::Drifted), "{added:?}");
                     }
                 }
                 match node.clock.now() {
@@ -1616,7 +1745,7 @@ mod simulation {
                         prop_assert!(i128::from(earliest) <= now && now <= i128::from(latest));
                     }
                     Err(ClockFault::Jumped { .. } | ClockFault::Unsynchronized) => {}
-                    Err(other) => prop_assert!(false, "{other:?}"),
+                    Err(ClockFault::Drifted) => prop_assert!(uncounted),
                 }
             }
         }
@@ -1702,9 +1831,16 @@ mod simulation {
         }
 
         fn pass(&mut self, by: u64) -> Result<(), TryFromIntError> {
-            let counted = i128::from(by) + i128::from(by) * i128::from(self.rate) / 1_000_000_000;
-            self.time
-                .advance(Duration::from_nanos(u64::try_from(counted)?));
+            self.pass_slewed(by, 0)
+        }
+
+        fn pass_slewed(&mut self, by: u64, ppm: i64) -> Result<(), TryFromIntError> {
+            let unslewed = i128::from(by) + i128::from(by) * i128::from(self.rate) / 1_000_000_000;
+            let counted = unslewed * i128::from(1_000_000 + ppm) / 1_000_000;
+            self.time.advance_slewed(
+                Duration::from_nanos(u64::try_from(unslewed)?),
+                Duration::from_nanos(u64::try_from(counted)?),
+            );
             self.now += i128::from(by);
             Ok(())
         }
@@ -1747,6 +1883,36 @@ mod simulation {
             }
         }
 
+        // The kernel moves `CLOCK_BOOTTIME` and the system clock together by
+        // up to 10% of tick, 500 ppm of frequency and 500 ppm of `adjtime`.
+        #[test]
+        fn a_reading_contains_actual_time_across_slews(
+            // The unslewed clock's count over actual time, where A5 is ±500 ppm.
+            rate in prop_oneof![Just(-500_000i64), Just(500_000), -500_000i64..=500_000],
+            events in vec((
+                1u64..600,
+                prop_oneof![Just(-101_000i64), Just(101_000), -101_000i64..=101_000],
+                proptest::option::of(-1.0..=1.0f64),
+            ), 1..30),
+        ) {
+            let mut node = Wandering::new(rate)?;
+            let mut since = 0;
+            for (seconds, ppm, resync) in events {
+                node.pass_slewed(seconds * 1_000_000_000, ppm)?;
+                since += seconds;
+                if let Some(error) = resync {
+                    prop_assert_eq!(node.resync(node.offset()?, error), Ok(()));
+                    since = 0;
+                }
+                match node.contains_actual_time() {
+                    Ok(held) => prop_assert!(held),
+                    // The drift limit alone passes a second after 1,000 s.
+                    Err(ClockFault::Unsynchronized) => prop_assert!(since > 900),
+                    Err(other) => prop_assert!(false, "{other:?}"),
+                }
+            }
+        }
+
         // Whole seconds keep each rate exact in nanoseconds, as the proof's
         // steady rate is.
         #[test]
@@ -1759,18 +1925,19 @@ mod simulation {
             later in 0u64..1_000,
         ) {
             const SECOND: i128 = 1_000_000_000;
-            let mut monotonic = 0;
+            let mut unslewed = 0;
             let window: Vec<Taken> = samples
                 .into_iter()
                 .map(|(gap, error, bound, uncertainty)| {
-                    monotonic += gap * 1_000_000_000;
-                    let actual = START + i128::from(monotonic) * (SECOND + i128::from(rate)) / SECOND;
-                    let wall = START - 5 * i128::from(MS) + i128::from(monotonic);
+                    unslewed += gap * 1_000_000_000;
+                    let actual = START + i128::from(unslewed) * (SECOND + i128::from(rate)) / SECOND;
+                    let wall = START - 5 * i128::from(MS) + i128::from(unslewed);
                     Ok(Taken {
                         sample: sample(i64::try_from(actual - wall)?, bound, error),
                         at: Moment {
                             wall: u64::try_from(wall)?,
-                            monotonic,
+                            monotonic: unslewed,
+                            unslewed,
                             uncertainty,
                         },
                     })
@@ -1781,6 +1948,7 @@ mod simulation {
             if let Some((low, high)) = drift.measured {
                 prop_assert!(low <= rate && rate <= high, "{low} {high}");
             }
+            prop_assert!(!drift.breaks_limit(), "{drift:?}");
             let seconds = |of: u64| Duration::from_secs(of);
             let (read, later) = (read.min(later), read.max(later));
             prop_assert!(drift.grown(seconds(read)) <= drift.grown(seconds(later)));
@@ -1857,6 +2025,45 @@ mod simulation {
         assert_eq!(node.contains_actual_time(), Ok(false));
         assert_eq!(node.resync(node.offset()?, 0.0), Err(ClockFault::Drifted));
         assert_eq!(node.clock.drift(), Drift::UNMEASURED);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_measured_past_the_drift_limit_faults_until_it_is_back_within_it() -> TestResult {
+        let poll = 64 * 1_000_000_000u64;
+        for rate in [800_000, -800_000] {
+            let mut node = Wandering::new(rate)?;
+            node.pass(poll)?;
+            let resynced = node.resync(node.offset()?, 0.0);
+            assert_eq!(resynced, Err(ClockFault::Drifted));
+            for _ in 0..10 {
+                node.pass(poll)?;
+                assert_eq!(node.contains_actual_time(), Err(ClockFault::Drifted));
+                let resynced = node.resync(node.offset()?, 0.0);
+                assert_eq!(resynced, Err(ClockFault::Drifted));
+                assert_eq!(node.contains_actual_time(), Err(ClockFault::Drifted));
+            }
+            node.rate = 0;
+            node.pass(poll)?;
+            let resynced = node.resync(node.offset()?, 0.0);
+            assert_eq!(resynced, Err(ClockFault::Drifted));
+            assert_eq!(node.contains_actual_time(), Ok(true));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn samples_that_still_overlap_fault_once_they_measure_past_the_limit() -> TestResult {
+        let mut node = Wandering::new(800_000)?;
+        for _ in 0..3 {
+            node.pass(1_000_000_000)?;
+            assert_eq!(node.resync(node.offset()?, 0.0), Ok(()));
+        }
+        node.pass(5 * 1_000_000_000)?;
+        // A step widens the older samples enough to still meet the newest.
+        node.time.step(5_000_000);
+        assert_eq!(node.resync(node.offset()?, 0.0), Err(ClockFault::Drifted));
+        assert_eq!(node.contains_actual_time(), Err(ClockFault::Drifted));
         Ok(())
     }
 

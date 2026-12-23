@@ -280,6 +280,7 @@ mod fixtures {
         Moment {
             wall,
             monotonic,
+            unslewed: monotonic,
             uncertainty,
         }
     }
