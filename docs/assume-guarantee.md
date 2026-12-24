@@ -213,6 +213,8 @@ E52. **Leap second, cross-checked.** A leap is announced for the month's end. Fr
 
 E53. **A step undone unseen.** The system clock is stepped 5 ms, chrony measures the step and slews it out, and the clock is stepped back 5 ms, all between two readings of a `LinuxClock`, or while no reading sees the first step above its uncertainty. The system clock is now 5 ms behind actual time, and stands against the monotonic clock where the reference has it, so nothing is carried and a reading misses, without a fault. Reading often narrows the window; the refresher doesn't. A known limitation of A12. Tests G2 under A12.
 
+E54. **Released during a cross-checked reading.** A `CrossCheckClock`'s kernel side carries a 5 ms step chrony has measured. A reading reads the kernel, then chrony updates and a refresh releases the carry before the reading uses it. Its `maxerror` of 0.3 ms and its system clock are from before the update, so it keeps the 5 ms, and would miss actual time by about 4.7 ms without it. A further 3 ms step it sees adds to the 5 ms. Tests G2 under A12.
+
 ## Non-guarantees
 
 - No reading says anything about instants after its call returns. The caller owns the gap between reading and action, including pauses.

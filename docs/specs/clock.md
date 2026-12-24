@@ -167,7 +167,7 @@ A process that starts after a step chrony hasn't yet measured has no earlier mom
 
 ### The cross-checked clock
 
-`CrossCheckClock` is a `LinuxClock`, its primary, checked at every reading against an `NtpClock`, its reference. Both are read at one moment, so time passing between the two reads can't separate them, and neither applies its own floor.
+`CrossCheckClock` is a `LinuxClock`, its primary, checked at every reading against an `NtpClock`, its reference. Both are read at one moment, so time passing between the two reads can't separate them, and neither applies its own floor. The kernel is read just before that moment, and `refresh` doesn't wait for a reading, so it can release a carried step in between. The reading then has a `maxerror` and a system clock that may be from before chrony's update, so it keeps what was released since the kernel was read, adding any step it sees itself, and so does `status()`.
 
 - Where both read and their readings overlap, the narrower is served, the kernel's when they are as wide. Readings that share one nanosecond overlap.
 - Where they don't overlap, one of them is wrong. The kernel side raises what it carries, as a step, to the distance from the system clock to the far edge of NTP's reading, plus the `maxerror` it read and the moment's uncertainty, and NTP's is served. The step left in the system clock is no more than that, since the rest of the error is within those two, so its reading holds actual time whatever `maxerror` chrony writes, and however it slews out an earlier correction, before it has measured the step. A later step adds to the carry. Only [chrony's reports](#the-linux-clock) release it: NTP agreeing again doesn't. A kernel side released while the two are still apart is widened again at the next reading.
@@ -360,6 +360,7 @@ The cases each class covers, at minimum.
 7. NTP syncs never less than 64 s apart however often `refresh` runs, `refresh_interval` ends when a sync is due, and chrony is read each second while a slow sync runs and a step is held.
 8. A first sync that fails fails construction. On every platform, `SystemClock` in cross-check mode reads actual time.
 9. A property test reads kernels honest and wrong: an honest one never faults, a wrong one misses by no more than the NTP reading's width, and `earliest` never steps back.
+10. Linux: a release while a reading or a `status()` is under way leaves it as wide as before the release, and a step in the same gap adds to that.
 
 #### Choosing the clock
 
