@@ -63,7 +63,7 @@ impl Advanced {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Reference {
+pub(crate) struct Reference {
     moment: Moment,
     carry: Carry,
 }
@@ -129,14 +129,14 @@ impl State {
     }
 
     fn read(&mut self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
-        let raw = self.unfloored(kernel, now)?;
+        let raw = self.advance(now).reading(kernel, now.wall)?;
         self.floor.hold(raw)
     }
 
-    fn unfloored(&mut self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
+    fn advance(&mut self, now: Moment) -> Advanced {
         let (next, advanced) = self.reference.next(now);
         self.reference = next;
-        advanced.reading(kernel, now.wall)
+        advanced
     }
 
     // `now.wall` was read within its uncertainty of the instant `over` is
@@ -293,21 +293,23 @@ impl<T: TimeSource> LinuxClock<T> {
 }
 
 impl<T: TimeSource> Primary for LinuxClock<T> {
-    type Sample = Kernel;
+    // The reference is copied before the kernel is read: a refresh can release
+    // its carry before the reading is made, which would still need it.
+    type Sample = (Reference, Kernel);
 
-    fn sample(&self) -> Kernel {
-        (self.kernel)()
+    fn sample(&self) -> Self::Sample {
+        let reference = self.state.lock().reference;
+        (reference, (self.kernel)())
     }
 
-    fn read(&self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
-        self.state.lock().unfloored(kernel, now)
+    fn read(&self, (reference, kernel): Self::Sample, now: Moment) -> Result<Reading, ClockFault> {
+        self.state.lock().advance(now);
+        let (_, advanced) = reference.next(now);
+        advanced.reading(kernel, now.wall)
     }
 
-    fn peek(&self, kernel: Kernel, now: Moment) -> Peeked {
-        let (reference, unreachable_since) = {
-            let state = self.state.lock();
-            (state.reference, state.unreachable_since)
-        };
+    fn peek(&self, (reference, kernel): Self::Sample, now: Moment) -> Peeked {
+        let unreachable_since = self.state.lock().unreachable_since;
         let (_, advanced) = reference.next(now);
         Peeked {
             reading: advanced.reading(kernel, now.wall),
@@ -316,7 +318,7 @@ impl<T: TimeSource> Primary for LinuxClock<T> {
         }
     }
 
-    fn widen(&self, kernel: Kernel, over: Reading, now: Moment) {
+    fn widen(&self, (_, kernel): Self::Sample, over: Reading, now: Moment) {
         self.state.lock().widen(kernel, over, now);
     }
 
@@ -446,7 +448,7 @@ mod verification {
 mod tests {
     use super::*;
 
-    use std::sync::Arc;
+    use std::{cell::Cell, sync::Arc};
 
     use proptest::prelude::*;
 
@@ -475,6 +477,10 @@ mod tests {
     const MS: u64 = 1_000_000;
     const START: u64 = 1_766_000_000 * SECOND;
     const NONSELECTABLE: u16 = 1;
+
+    fn holds(reading: Reading, actual: u64) -> bool {
+        reading.earliest.0 <= actual && actual <= reading.latest.0
+    }
 
     fn moment(monotonic: u64, wall: u64, uncertainty: u64) -> Moment {
         Moment {
@@ -675,10 +681,7 @@ mod tests {
                 let reading =
                     state.read(kernel.adjtimex_read(now), moment(now, wall, uncertainty))?;
                 let actual = START + now;
-                assert!(
-                    reading.earliest.0 <= actual && actual <= reading.latest.0,
-                    "{step} {now} {reading:?}"
-                );
+                assert!(holds(reading, actual), "{step} {now} {reading:?}");
             }
         }
         Ok(())
@@ -832,19 +835,13 @@ mod tests {
                 time.advance(Duration::from_millis(1));
                 let actual = time.wall() - 8_000_000;
                 let now = clock.now()?;
-                assert!(
-                    now.earliest.0 <= actual && actual <= now.latest.0,
-                    "{now:?}"
-                );
+                assert!(holds(now, actual), "{now:?}");
             }
             time.step(20_000_000);
             assert_eq!(clock.now(), Err(ClockFault::Jumped { by: 20_000_000 }));
             let actual = time.wall() - 28_000_000;
             let now = clock.now()?;
-            assert!(
-                now.earliest.0 <= actual && actual <= now.latest.0,
-                "{now:?}"
-            );
+            assert!(holds(now, actual), "{now:?}");
             let status = clock.status();
             assert!(status.width.is_some_and(|width| width >= 56_000_000));
         }
@@ -1167,7 +1164,14 @@ mod tests {
         Ok(())
     }
 
+    thread_local! {
+        static DURING_KERNEL_READ: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
     fn synced() -> Kernel {
+        if let Some(run) = DURING_KERNEL_READ.take() {
+            run();
+        }
         (libc::TIME_OK, 0, 1_000)
     }
 
@@ -1363,7 +1367,7 @@ mod tests {
                         monotonic += SECOND;
                         let at = (at * uncertainty.div_ceil(2) as f64) as i64;
                         let now = at_offset(monotonic, offset + at, uncertainty);
-                        let raw = state.unfloored(kernel, now);
+                        let raw = state.advance(now).reading(kernel, now.wall);
                         if state.reference.moment == now {
                             referenced = offset;
                             past.push(offset);
@@ -1373,7 +1377,7 @@ mod tests {
                         let actual = now.wall.wrapping_add_signed(-wrong);
                         if let Ok(reading) = raw {
                             prop_assert!(
-                                reading.earliest.0 <= actual && actual <= reading.latest.0,
+                                holds(reading, actual),
                                 "{reading:?} {actual}"
                             );
                         }
@@ -1381,5 +1385,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    type Raced = Arc<CrossCheck<LinuxClock<Arc<ManualTime>>, Arc<ManualTime>>>;
+
+    fn about_to_release() -> TestResult<(Arc<ManualTime>, Raced, impl FnOnce() + 'static)> {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, state) = chronyd(measuring(100, 0))?;
+        let clock = Arc::new(checked(time.clone(), chrony, 0));
+        clock.now()?;
+        time.step(5_000_000);
+        clock.now()?;
+        time.advance(Duration::from_secs(10));
+        if let Ok(mut chronyd) = state.lock() {
+            *chronyd = measuring(100, 3);
+        }
+        clock.refresh()?;
+        assert_eq!(clock.status().carried, Some(5 * MS));
+        let refreshed = Arc::clone(&clock);
+        let release = move || {
+            if let Ok(mut chronyd) = state.lock() {
+                chronyd.update = [0, 0, 110];
+            }
+            assert!(refreshed.refresh().is_ok());
+        };
+        Ok((time, clock, release))
+    }
+
+    #[test]
+    fn a_release_during_a_cross_checked_reading_keeps_actual_time() -> TestResult {
+        let (time, clock, release) = about_to_release()?;
+        DURING_KERNEL_READ.set(Some(Box::new(release)));
+        let actual = time.wall() - 5 * MS;
+        let raced = clock.now()?;
+        assert!(holds(raced, actual), "actual {actual}, raced {raced:?}");
+        assert_eq!(clock.status().carried, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_after_a_release_during_a_reading_adds_to_what_was_released() -> TestResult {
+        let (time, clock, release) = about_to_release()?;
+        let stepping = Arc::clone(&time);
+        DURING_KERNEL_READ.set(Some(Box::new(move || {
+            release();
+            stepping.step(3_000_000);
+        })));
+        let actual = time.wall() - 5 * MS;
+        let raced = clock.now()?;
+        assert!(holds(raced, actual), "actual {actual}, raced {raced:?}");
+        assert_eq!(clock.status().carried, Some(3 * MS));
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_with_a_release_during_it_reports_what_was_released() -> TestResult {
+        let (_, clock, release) = about_to_release()?;
+        DURING_KERNEL_READ.set(Some(Box::new(release)));
+        let raced = clock.status();
+        assert_eq!(raced.carried, Some(5 * MS));
+        assert!(raced.width >= Some(10 * MS), "{raced:?}");
+        assert_eq!(clock.status().carried, Some(0));
+        Ok(())
     }
 }
