@@ -334,11 +334,7 @@ async fn an_ntp_clock_waits_until_earliest_passes() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
-    let clock = SystemClock::detect(Mode::Chrony {
-        fallback: Some(patient(trio("127.0.0.1:0", vec![0])?)),
-    })?;
+async fn reads_actual_time_and_waits_it_out(clock: &(impl Clock + Sync)) -> TestResult {
     let before = wall()?;
     let now = clock.now()?;
     assert!(
@@ -347,6 +343,28 @@ async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
     );
     timeout(Duration::from_secs(5), clock.wait(now.latest)).await??;
     assert!(clock.now()?.earliest > now.latest);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
+    let clock = SystemClock::detect(Mode::Chrony {
+        fallback: Some(patient(trio("127.0.0.1:0", vec![0])?)),
+    })?;
+    reads_actual_time_and_waits_it_out(&clock).await
+}
+
+#[tokio::test]
+async fn a_cross_checked_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
+    let clock = SystemClock::detect(Mode::CrossCheck(patient(trio("127.0.0.1:0", vec![0])?)))?;
+    reads_actual_time_and_waits_it_out(&clock).await
+}
+
+#[test]
+fn a_cross_check_without_ntp_fails_at_construction() -> TestResult {
+    let (_socket, address) = silent()?;
+    let mode = Mode::CrossCheck(Servers::new([address, address, address]));
+    assert!(SystemClock::detect(mode).is_err());
     Ok(())
 }
 

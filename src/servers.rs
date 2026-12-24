@@ -218,6 +218,11 @@ impl Servers {
         Ok(servers)
     }
 
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self::new(Vec::<String>::new())
+    }
+
     #[must_use]
     pub fn and(mut self, others: Self) -> Self {
         self.list.extend(others.list);

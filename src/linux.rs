@@ -8,6 +8,7 @@ use libc::{c_int, c_long};
 use crate::{
     ClockError, ClockStatus, Moment, OsTime, TimeSource,
     chrony::{Address, Chrony, Report, Update},
+    crosscheck::{Peeked, Primary},
     status::Faults,
     wall::{self, Carry, Floor, MAX_BOUND, SECOND},
 };
@@ -20,6 +21,8 @@ const SLACK_SECONDS: u64 = 2;
 
 // A source chrony combines at an update is reachable or selectable at a
 // read this close to it, unless polled eight times in this span.
+// A refresher reads a second after its last read ends, so two reads together
+// must take under about a second.
 const READ_GAP: u64 = 2 * SECOND;
 
 #[derive(Debug)]
@@ -31,15 +34,23 @@ pub struct LinuxClock<T = OsTime> {
     refreshing: Mutex<()>,
     chrony: Chrony,
     faults: Faults,
+    kernel: fn() -> Kernel,
 }
 
 const SLEWED_TOGETHER: u64 = 0;
 
 type Kernel = (c_int, c_int, c_long);
 
+#[derive(Clone, Copy)]
 struct Advanced {
     slack: Result<u64, ClockFault>,
     carried: u64,
+}
+
+impl Advanced {
+    fn reading(self, kernel: Kernel, wall: u64) -> Result<Reading, ClockFault> {
+        raw(kernel, self.carried.saturating_add(self.slack?), wall)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,11 +104,22 @@ impl State {
     }
 
     fn read(&mut self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
+        let raw = self.unfloored(kernel, now)?;
+        self.floor.hold(raw)
+    }
+
+    fn unfloored(&mut self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
         let (next, advanced) = self.last.next(now);
         self.last = next;
-        let widen = advanced.carried.saturating_add(advanced.slack?);
-        let raw = raw(kernel, widen, now.wall)?;
-        self.floor.hold(raw)
+        advanced.reading(kernel, now.wall)
+    }
+
+    // `now.wall` was read within its uncertainty of the instant `over` is
+    // about.
+    fn widen(&mut self, (state, _, maxerror): Kernel, over: Reading, now: Moment) {
+        let margin = bound(state, maxerror).saturating_add(now.uncertainty);
+        let carry = self.last.carry;
+        self.last.carry = carry.covering(over, now.wall, margin, now.monotonic);
     }
 }
 
@@ -176,6 +198,7 @@ impl<T: TimeSource> LinuxClock<T> {
             refreshing: Mutex::new(()),
             chrony,
             faults: Faults::default(),
+            kernel: read,
         }
     }
 
@@ -184,18 +207,21 @@ impl<T: TimeSource> LinuxClock<T> {
             let state = self.state.lock();
             (state.last, state.floor, state.unreachable_since)
         };
-        let kernel = read();
+        let kernel = (self.kernel)();
         let now = self.time.moment();
         let (_, advanced) = last.next(now);
         // A jump is the next reading's to report.
-        let slack = advanced.slack.unwrap_or_default();
-        let widen = advanced.carried.saturating_add(slack);
-        let reading = raw(kernel, widen, now.wall).and_then(|raw| floor.peek(raw));
+        let calm = Advanced {
+            slack: Ok(advanced.slack.unwrap_or_default()),
+            ..advanced
+        };
+        let reading = calm
+            .reading(kernel, now.wall)
+            .and_then(|raw| floor.peek(raw));
         let monotonic = self.time.monotonic();
         ClockStatus {
             carried: Some(advanced.carried),
-            chrony_unreachable: unreachable_since
-                .map(|since| Duration::from_nanos(monotonic.saturating_sub(since))),
+            chrony_unreachable: since(unreachable_since, monotonic),
             ..ClockStatus::of(reading, self.faults.counts())
         }
     }
@@ -238,9 +264,50 @@ impl<T: TimeSource> LinuxClock<T> {
 
     fn reading(&self) -> Result<Reading, ClockFault> {
         let mut state = self.state.lock();
-        let kernel = read();
+        let kernel = (self.kernel)();
         state.read(kernel, self.time.moment())
     }
+}
+
+impl<T: TimeSource> Primary for LinuxClock<T> {
+    type Sample = Kernel;
+
+    fn sample(&self) -> Kernel {
+        (self.kernel)()
+    }
+
+    fn read(&self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
+        self.state.lock().unfloored(kernel, now)
+    }
+
+    fn peek(&self, kernel: Kernel, now: Moment) -> Peeked {
+        let (last, unreachable_since) = {
+            let state = self.state.lock();
+            (state.last, state.unreachable_since)
+        };
+        let (_, advanced) = last.next(now);
+        Peeked {
+            reading: advanced.reading(kernel, now.wall),
+            carried: advanced.carried,
+            chrony_unreachable: since(unreachable_since, now.monotonic),
+        }
+    }
+
+    fn widen(&self, kernel: Kernel, over: Reading, now: Moment) {
+        self.state.lock().widen(kernel, over, now);
+    }
+
+    fn refresh(&self) -> Result<(), ClockError> {
+        LinuxClock::refresh(self)
+    }
+
+    fn refresh_interval(&self) -> Duration {
+        LinuxClock::refresh_interval(self)
+    }
+}
+
+fn since(at: Option<u64>, monotonic: u64) -> Option<Duration> {
+    at.map(|at| Duration::from_nanos(monotonic.saturating_sub(at)))
 }
 
 #[expect(
@@ -340,12 +407,14 @@ mod tests {
     use std::sync::Arc;
 
     use crate::{
-        ManualTime,
+        CrossCheckClock, ManualTime, NtpClock, Refresh, Servers, SystemClock,
         chrony::{
             ChronyError, Source,
             fake::{self, Chronyd, chronyd},
         },
         clock::span,
+        crosscheck::CrossCheck,
+        wall::Sample,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -780,19 +849,22 @@ mod tests {
         assert_eq!(again.map(|watch| watch.read), Some(at + SECOND));
     }
 
-    #[test]
-    fn a_refresh_releases_a_step_once_chrony_has_measured_it() -> TestResult {
-        let time = Arc::new(ManualTime::new(START));
-        let measuring = |since_sample| Chronyd {
-            update: [0, 0, 100],
+    fn measuring(update: u32, since_sample: u32) -> Chronyd {
+        Chronyd {
+            update: [0, 0, update],
             sources: vec![fake::Source {
                 address: fake::address(1),
                 since_sample,
                 ..fake::Source::default()
             }],
             ..Chronyd::default()
-        };
-        let (chrony, state) = chronyd(measuring(0))?;
+        }
+    }
+
+    #[test]
+    fn a_refresh_releases_a_step_once_chrony_has_measured_it() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, state) = chronyd(measuring(100, 0))?;
         let clock = built(&time, chrony);
         time.advance(Duration::from_millis(1));
         let _ = clock.now();
@@ -801,12 +873,12 @@ mod tests {
         assert_eq!(clock.status().carried, Some(5 * MS));
         time.advance(Duration::from_secs(10));
         if let Ok(mut chronyd) = state.lock() {
-            *chronyd = measuring(9);
+            *chronyd = measuring(100, 9);
         }
         clock.refresh()?;
         assert_eq!(clock.status().carried, Some(5 * MS));
         if let Ok(mut chronyd) = state.lock() {
-            *chronyd = measuring(3);
+            *chronyd = measuring(100, 3);
         }
         clock.refresh()?;
         assert_eq!(clock.status().carried, Some(5 * MS));
@@ -822,14 +894,7 @@ mod tests {
     #[test]
     fn a_read_chrony_misses_restarts_the_watch() -> TestResult {
         let time = Arc::new(ManualTime::new(START));
-        let (chrony, state) = chronyd(Chronyd {
-            update: [0, 0, 100],
-            sources: vec![fake::Source {
-                address: fake::address(1),
-                ..fake::Source::default()
-            }],
-            ..Chronyd::default()
-        })?;
+        let (chrony, state) = chronyd(measuring(100, 0))?;
         let clock = built(&time, chrony);
         assert_eq!(clock.refresh_interval(), crate::POLL);
         time.step(5_000_000);
@@ -945,6 +1010,158 @@ mod tests {
             waited??;
             assert!(clock.now()?.earliest > now.latest);
         }
+        Ok(())
+    }
+
+    fn synced() -> Kernel {
+        (libc::TIME_OK, 0, 1_000)
+    }
+
+    fn checked<C: TimeSource + Clone>(
+        time: C,
+        chrony: Chrony,
+        offset: i64,
+    ) -> CrossCheck<LinuxClock<C>, C> {
+        let mut primary = LinuxClock::new(time.clone(), chrony);
+        primary.kernel = synced;
+        let sample = Sample {
+            offset,
+            bound: 10 * MS,
+        };
+        CrossCheck::new(primary, NtpClock::holding(Servers::none(), sample, time))
+    }
+
+    #[test]
+    fn a_disagreement_is_carried_until_chrony_has_measured_after_it() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, state) = chronyd(measuring(100, 0))?;
+        let clock = checked(time.clone(), chrony, 50_000_000);
+        let around = |middle: u64, bound: u64| span(middle - bound, middle + bound);
+        assert_eq!(clock.now()?, around(START + 50 * MS, 10 * MS));
+        assert_eq!(clock.status().carried, Some(61 * MS));
+        let set = |chronyd| {
+            if let Ok(mut held) = state.lock() {
+                *held = chronyd;
+            }
+        };
+        let measured = || -> TestResult {
+            time.advance(Duration::from_secs(10));
+            set(measuring(100, 9));
+            clock.refresh()?;
+            set(measuring(100, 3));
+            clock.refresh()?;
+            assert_eq!(clock.status().carried, Some(61 * MS));
+            set(measuring(110, 3));
+            clock.refresh()?;
+            assert_eq!(clock.status().carried, Some(0));
+            Ok(())
+        };
+        assert_eq!(clock.refresh_interval(), crate::HELD_POLL);
+        measured()?;
+        // The next sync is due sooner than chrony's next poll.
+        assert_eq!(clock.refresh_interval(), Duration::from_secs(54));
+        // Still apart, so carried again, over a reference grown by 10 s.
+        assert!(clock.now().is_ok());
+        assert_eq!(clock.status().carried, Some(66_002_510));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reference_that_agrees_again_releases_nothing() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let clock = checked(time.clone(), chrony, 50_000_000);
+        assert!(clock.now().is_ok());
+        time.advance(Duration::from_secs(100));
+        let agreeing = Sample {
+            offset: 0,
+            bound: 10 * MS,
+        };
+        clock.reference().sampled().add(agreeing)?;
+        let now = clock.now()?;
+        assert_eq!(now.width(), 20 * MS);
+        assert_eq!(clock.status().carried, Some(61 * MS));
+        time.step(5_000_000);
+        assert!(clock.now().is_ok());
+        assert_eq!(clock.status().carried, Some(66 * MS));
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_sees_a_step_no_reading_has_stored() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let clock = checked(time.clone(), chrony, 0);
+        time.step(5_000_000);
+        let status = clock.status();
+        assert_eq!(
+            (status.width, status.carried),
+            (Some(12 * MS), Some(5 * MS))
+        );
+        assert_eq!(clock.now()?.width(), 12 * MS);
+        time.step(20_000_000);
+        assert_eq!(clock.status().fault, clock.now().err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_widening_reaches_the_far_edge_and_the_kernels_bound() {
+        let moment = |monotonic| Moment {
+            wall: START,
+            monotonic,
+            unslewed: monotonic,
+            uncertainty: 2,
+        };
+        let mut state = State::new(moment(0));
+        let margin = 1_000_002;
+        let mut widen = |early, late, at| {
+            state.widen(synced(), span(early, late), moment(at));
+            (state.last.carry.steps(), state.last.carry.since())
+        };
+        assert_eq!(widen(START - 3, START + 9, 1), (margin + 9, 1));
+        // Already reached, so the release watch isn't restarted.
+        assert_eq!(widen(START - 9, START + 1, 2), (margin + 9, 1));
+        assert_eq!(widen(START - 12, START - 10, 3), (margin + 12, 3));
+    }
+
+    #[tokio::test]
+    async fn a_system_clock_runs_its_cross_checked_clock() -> TestResult {
+        let (chrony, state) = chronyd(Chronyd::default())?;
+        // Far enough apart that preemption between two reads can't close it.
+        let checked = checked(OsTime, chrony, 500_000_000);
+        let clock = SystemClock::CrossCheck(CrossCheckClock::of(checked));
+        assert!(clock.refresh_interval() <= crate::POLL);
+        let now = clock.now()?;
+        assert!(now.earliest.0 > wall::wall_nanos());
+        assert!(clock.status().carried.is_some_and(|carried| carried > 0));
+        assert_eq!(clock.refresh_interval(), crate::HELD_POLL);
+        assert_eq!(Refresh::refresh_interval(&clock), crate::HELD_POLL);
+        clock.refresh()?;
+        if let SystemClock::CrossCheck(checked) = &clock {
+            assert_eq!(Refresh::refresh_interval(checked), crate::HELD_POLL);
+            Refresh::refresh(checked)?;
+        }
+        tokio::time::timeout(Duration::from_secs(5), clock.wait(now.latest)).await??;
+        assert!(clock.now()?.earliest > now.latest);
+        if let Ok(mut chronyd) = state.lock() {
+            chronyd.silent = true;
+        }
+        assert!(matches!(clock.refresh(), Err(ClockError::Chrony(_))));
+        if let SystemClock::CrossCheck(checked) = &clock {
+            assert!(Refresh::refresh(checked).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cross_check_without_its_reference_isnt_built() -> TestResult {
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let primary = LinuxClock::new(OsTime, chrony);
+        let none = Servers::none();
+        assert!(matches!(
+            CrossCheckClock::over(primary, none, OsTime),
+            Err(ClockError::NoServers)
+        ));
         Ok(())
     }
 }

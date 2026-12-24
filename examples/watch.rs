@@ -1,7 +1,7 @@
 use std::{env, error::Error, sync::Arc, time::Duration};
 
 use bounded_clock::{Clock, Reading};
-use bounded_clock::{ClockStatus, Mode, Servers, SystemClock, refresher};
+use bounded_clock::{ClockStatus, Mode, Servers, SystemClock, Unchecked, refresher};
 
 const SERVERS: [&str; 4] = [
     "time.cloudflare.com",
@@ -18,13 +18,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         Servers::nts(hosts)?
     };
-    let mode = Mode::Chrony {
-        fallback: Some(servers),
-    };
+    let mode = Mode::CrossCheck(servers);
     let clock = Arc::new(tokio::task::spawn_blocking(move || SystemClock::detect(mode)).await??);
     match clock.as_ref() {
         #[cfg(target_os = "linux")]
         SystemClock::Linux(_) => println!("clock: the Linux kernel's, synced by chrony"),
+        #[cfg(target_os = "linux")]
+        SystemClock::CrossCheck(_) => println!("clock: the Linux kernel's, checked against NTS"),
         SystemClock::Ntp(_) => println!("clock: NTP, authenticated with NTS"),
     }
     let _refreshing = refresher(clock.clone(), |result| {
@@ -66,6 +66,11 @@ fn status(status: &ClockStatus) -> String {
             "chrony unreachable for {:.0} s",
             since.as_secs_f64()
         ));
+    }
+    match status.unchecked {
+        Some(Unchecked::Kernel(fault)) => parts.push(format!("NTP unchecked, kernel: {fault}")),
+        Some(Unchecked::Ntp(fault)) => parts.push(format!("kernel unchecked, NTP: {fault}")),
+        None => {}
     }
     if let Some(drift) = status.drift {
         let ppm = |ppb: i64| ppb as f64 / 1_000.0;

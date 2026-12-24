@@ -14,7 +14,8 @@ clock.wait(reading.latest).await?;
 
 ## Clocks
 
-- `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, and NTP where it doesn't and the configuration names servers to fall back on.
+- `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, checked against NTP if the configuration asks, and NTP where it doesn't and the configuration names servers.
+- `CrossCheckClock` reads `LinuxClock` and `NtpClock` together. When their readings don't overlap it widens the kernel's over NTP's and serves NTP's, which catches a step chrony hasn't measured, even one made before the process started, if it is large enough to separate them ([E50](docs/assume-guarantee.md) is what it doesn't catch). If chrony can't be read or the kernel isn't synchronized when it is built, `SystemClock` runs on NTP alone for the life of the process: `ClockStatus.unchecked` stays `None`, and only the variant, `SystemClock::Ntp`, shows it.
 - `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and catches steps the kernel's bound doesn't cover. It holds each until chrony, asked over its command port on localhost, has measured after it. Only `refresh` asks, so releasing a step needs `refresher` running, which refreshes every second while a step is held, or a caller refreshing as `refresh_interval` says.
 - `NtpClock` asks NTP servers directly, over NTS where they offer it, keeps the interval from the lowest to the highest point a majority of them cover, and grows the bound by the drift it measures between syncs, on a clock no time service slews.
 - `DevClock` is a counter for a single process, and `ManualClock`, behind the `test-util` feature, is set by hand.
@@ -33,13 +34,15 @@ bounded-clock = { git = "https://github.com/dzong-labs/bounded-clock", tag = "v0
 The operator chooses whether the clock may reach NTP servers. `SystemClock::detect` takes a `Mode`:
 
 ```rust
+// chrony's bound, checked at each reading against these servers
+let clock = SystemClock::detect(Mode::CrossCheck(servers))?;
 // chrony, or NTP from these servers when chrony can't be read
 let clock = SystemClock::detect(Mode::Chrony { fallback: Some(servers) })?;
 // chrony only, no network: an error when chrony can't be read
 let clock = SystemClock::detect(Mode::Chrony { fallback: None })?;
 ```
 
-Or clone the repository and run the example, which takes the production clock, `SystemClock`, syncing from four public NTS servers when chrony can't be read, and prints a reading and the clock's status every five seconds:
+Or clone the repository and run the example, which takes the production clock, `SystemClock`, in cross-check mode against four public NTS servers, and prints a reading and the clock's status every five seconds:
 
 ```sh
 git clone https://github.com/dzong-labs/bounded-clock && cd bounded-clock

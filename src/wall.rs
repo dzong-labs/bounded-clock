@@ -237,6 +237,17 @@ impl Carry {
             since: now,
         }
     }
+
+    // The step left in the system clock is at most the distance to the
+    // reading's far edge plus `margin`, the error that wasn't the step's. On
+    // its own, since chrony can slew that error out and shrink its bound
+    // before it has measured the step.
+    pub(crate) fn covering(self, reading: Reading, wall: u64, margin: u64, now: u64) -> Self {
+        let after = reading.latest.0.saturating_sub(wall);
+        let before = wall.saturating_sub(reading.earliest.0);
+        let reach = after.max(before).saturating_add(margin);
+        self.next(reach.saturating_sub(self.steps), now)
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -386,6 +397,15 @@ pub(crate) struct Sampled<T> {
 struct State {
     window: Window,
     floor: Floor,
+    resets: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Unfloored {
+    pub(crate) at: Moment,
+    pub(crate) reading: Result<Reading, ClockFault>,
+    pub(crate) resets: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -507,7 +527,19 @@ impl<T: TimeSource> Sampled<T> {
             state: Mutex::new(State {
                 window: Window::of(VecDeque::new(), first, leaps),
                 floor: Floor::default(),
+                resets: 0,
             }),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn unfloored(&self) -> Unfloored {
+        let state = self.state.lock();
+        let at = self.time.moment();
+        Unfloored {
+            at,
+            reading: state.window.read(at),
+            resets: state.resets,
         }
     }
 
@@ -565,6 +597,7 @@ impl<T: TimeSource> Sampled<T> {
         // ahead of it.
         if repeated {
             state.floor = Floor::default();
+            state.resets += 1;
         }
         if agreement == Agreement::Neither || broken {
             Err(ClockFault::Drifted)
