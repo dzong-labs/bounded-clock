@@ -15,6 +15,14 @@ pub struct FaultCounts {
     pub regressed: u64,
 }
 
+/// The side of a cross-checked clock that faulted, leaving the other's reading
+/// served with nothing to check it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unchecked {
+    Kernel(ClockFault),
+    Ntp(ClockFault),
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ClockStatus {
     pub width: Option<u64>,
@@ -26,6 +34,7 @@ pub struct ClockStatus {
     pub drift: Option<Drift>,
     pub carried: Option<u64>,
     pub chrony_unreachable: Option<Duration>,
+    pub unchecked: Option<Unchecked>,
 }
 
 impl ClockStatus {
@@ -40,6 +49,7 @@ impl ClockStatus {
             drift: None,
             carried: None,
             chrony_unreachable: None,
+            unchecked: None,
         }
     }
 }

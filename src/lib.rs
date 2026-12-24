@@ -1,6 +1,8 @@
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod chrony;
 mod clock;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod crosscheck;
 mod dev;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -21,6 +23,8 @@ pub use chrony::ChronyError;
 #[cfg(fuzzing)]
 pub use chrony::fuzz_reply;
 pub use clock::{Clock, ClockFault, Nanos, Reading};
+#[cfg(target_os = "linux")]
+pub use crosscheck::CrossCheckClock;
 pub use dev::DevClock;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxClock;
@@ -33,7 +37,7 @@ pub use ntp::{Leap, NtpClock, SyncReport};
 pub use nts::{fuzz_fields, fuzz_ke_response, fuzz_verify};
 pub use refresher::{HELD_POLL, POLL, Refresh, refresher};
 pub use servers::{Resolve, Servers};
-pub use status::{ClockStatus, FaultCounts};
+pub use status::{ClockStatus, FaultCounts, Unchecked};
 pub use system::{Mode, SystemClock};
 #[cfg(feature = "test-util")]
 pub use time::ManualTime;

@@ -36,6 +36,17 @@ impl<T: TimeSource + 'static> Refresh for crate::LinuxClock<T> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl<T: TimeSource + 'static> Refresh for crate::CrossCheckClock<T> {
+    fn refresh(&self) -> Result<(), ClockError> {
+        crate::CrossCheckClock::refresh(self)
+    }
+
+    fn refresh_interval(&self) -> Duration {
+        crate::CrossCheckClock::refresh_interval(self)
+    }
+}
+
 impl Refresh for SystemClock {
     fn refresh(&self) -> Result<(), ClockError> {
         SystemClock::refresh(self)
@@ -62,10 +73,10 @@ pub fn refresher<C: Refresh>(
             .await;
             let (refreshed, interval) =
                 refreshed.unwrap_or_else(|failed| (Err(panicked(failed)), POLL));
+            // From the refresh's end, so no tick comes before a clock is due.
+            let ended = Instant::now();
+            next = ended.checked_add(interval.max(HELD_POLL)).unwrap_or(ended);
             report(refreshed);
-            next = next
-                .checked_add(interval.max(HELD_POLL))
-                .map_or(next, |due| due.max(Instant::now()));
         }
     })
 }
@@ -92,6 +103,8 @@ pub(crate) fn panic_message(panic: Box<dyn Any + Send>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use parking_lot::Mutex;
 
     use super::*;
@@ -211,6 +224,41 @@ mod tests {
         assert_eq!(*clock.0.lock(), 3);
         time::sleep(Duration::from_secs(1)).await;
         assert_eq!(*clock.0.lock(), 4);
+        task.abort();
+    }
+
+    struct Slow {
+        refreshes: Mutex<u32>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Refresh for Slow {
+        fn refresh(&self) -> Result<(), ClockError> {
+            *self.refreshes.lock() += 1;
+            let _ = self.release.lock().recv();
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_refresh_is_timed_from_the_end_of_the_last() {
+        let (release, released) = mpsc::channel();
+        let clock = Arc::new(Slow {
+            refreshes: Mutex::new(0),
+            release: Mutex::new(released),
+        });
+        let task = refresher(clock.clone(), |_| {});
+        let refreshes = || *clock.refreshes.lock();
+        time::sleep(POLL).await;
+        while refreshes() == 0 {
+            task::yield_now().await;
+        }
+        time::advance(Duration::from_secs(10)).await;
+        drop(release);
+        time::sleep(POLL - Duration::from_secs(1)).await;
+        assert_eq!(refreshes(), 1);
+        time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(refreshes(), 2);
         task.abort();
     }
 

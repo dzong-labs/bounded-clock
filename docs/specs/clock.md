@@ -13,7 +13,7 @@ A clock never knows actual time, only a reading that brackets it. Times are `Nan
 
 `Clock`, re-exported from the crate root, has two methods:
 
-- `now()` returns a `Reading { earliest, latest }`, or a `ClockFault` when the clock can't be trusted. Actual time is at or past `earliest` and not past `latest`. `Reading::width()` is `latest − earliest`. On `LinuxClock` and `NtpClock`, [`earliest` never steps back](#the-floor).
+- `now()` returns a `Reading { earliest, latest }`, or a `ClockFault` when the clock can't be trusted. Actual time is at or past `earliest` and not past `latest`. `Reading::width()` is `latest − earliest`. On `LinuxClock`, `NtpClock` and `CrossCheckClock`, [`earliest` never steps back](#the-floor).
 - `wait(until)` resolves once the clock's `earliest` time is past `until`, so actual time is certainly past it, or with the fault that stopped the wait.
 
 A caller that orders events across machines stamps each with a reading's `latest` and waits on the stamp before it reports the event done:
@@ -38,11 +38,11 @@ A clock refuses a reading rather than give one that may miss actual time. A call
 
 ## The floor
 
-Left to itself, a reading's `earliest` steps back on a healthy host: the kernel adds 500 µs to `maxerror` once a second, a step of the system clock either way widens a reading, and a window drops its narrowest sample or raises its drift allowance. Each `LinuxClock` and `NtpClock` therefore keeps a floor, the highest `earliest` it has given, and raises each reading's `earliest` to it. `latest` is left as it is. The floor is read and written under the lock the reading's clocks are read under: a reading whose clocks were read before the lock could be older than one already given, and fault a healthy clock.
+Left to itself, a reading's `earliest` steps back on a healthy host: the kernel adds 500 µs to `maxerror` once a second, a step of the system clock either way widens a reading, and a window drops its narrowest sample or raises its drift allowance. Each `LinuxClock`, `NtpClock` and `CrossCheckClock` therefore keeps a floor, the highest `earliest` it has given, and raises each reading's `earliest` to it. `latest` is left as it is. The floor is read and written under the lock the reading's clocks are read under: a reading whose clocks were read before the lock could be older than one already given, and fault a healthy clock.
 
 A reading whose `latest` is short of the floor faults `Regressed`. The clock then stays faulted until a reading's own `earliest` reaches the floor: a `latest` past it isn't enough, since the floor may still be past actual time. A fault lasts about the size of the error that raised the floor, so a wrong reading an hour ahead faults the clock for an hour, or until it is restarted. A `Drifted` window restart keeps the floor, since either the old samples or the new one may be the wrong one.
 
-`NtpClock` resets the floor when a sync clears a leap and agrees with the window moved back a second, since Unix time repeats that second. Such a sync may agree with the window as it is too, and is then certainly past the leap: a kernel that applied the leap itself stepped the system clock, so the older samples drop as jumped and leave nothing to disagree with. A leap that is kept, one cleared by a sync that agrees only with the window as it is, and a deleted leap leave the floor alone.
+`NtpClock` resets the floor when a sync clears a leap and agrees with the window moved back a second, since Unix time repeats that second. Such a sync may agree with the window as it is too, and is then certainly past the leap: a kernel that applied the leap itself stepped the system clock, so the older samples drop as jumped and leave nothing to disagree with. A leap that is kept, one cleared by a sync that agrees only with the window as it is, and a deleted leap leave the floor alone. A `CrossCheckClock` keeps one floor, over its clocks' raw readings, and theirs go unused. Its `NtpClock` counts its resets and each reading carries the count, so the cross-check resets with it, and never a floor raised by samples newer than the reading it compares.
 
 The floor has a limitation. An `earliest` that was wrong, but short of every later `latest`, is given again until the clock's own `earliest` passes it, and nothing faults. A contradiction is caught only by a `now()` whose `latest` is short of the floor, since `status()` keeps no fault: if a resync moves the window behind the floor and `now()` isn't called until `latest` has passed it, that call returns `Ok` with `earliest` at the floor. So a reading rests on the clock's assumptions having held since it was built or last reset its floor, not only at the reading.
 
@@ -113,7 +113,7 @@ The measure assumes the rate holds steady across the window, about eight minutes
 
 ### Resync
 
-`resync()` takes a new sample into the window. When the servers can't be reached, the window stays as it was and its bounds keep growing. A refresher calls it every 64 seconds, NTP's shortest standard poll, and passes each result to a report callback; it asks the clock's `refresh_interval` after each refresh, which on a `LinuxClock` holding a step is a second; a server held by Kiss-o'-Death sits out on its own schedule. At that rate drift adds about 32 ms between syncs at the drift limit, and a few milliseconds at a measured allowance.
+`resync()` takes a new sample into the window. When the servers can't be reached, the window stays as it was and its bounds keep growing. A refresher calls it every 64 seconds, NTP's shortest standard poll, and passes each result to a report callback; it asks the clock's `refresh_interval` after each refresh, which on a `LinuxClock` holding a step is a second, and times the next from the refresh's end, so a period is the interval and the time the refresh took; a server held by Kiss-o'-Death sits out on its own schedule. At that rate drift adds about 32 ms between syncs at the drift limit, and a few milliseconds at a measured allowance.
 
 ### NTS
 
@@ -125,8 +125,9 @@ A key exchange finishes within 5 s in all, counting resolving and connecting, an
 
 ## Clocks
 
-- `SystemClock` is the production clock. `SystemClock::detect(Mode::Chrony { fallback })` takes the Linux kernel's clock when chrony answers on its command port and the kernel reports a bound. Otherwise it syncs an `NtpClock` from `fallback` when that is `Some(servers)`, and returns the error when it is `None`: `ClockError::Chrony` when chrony can't be reached, which a caller must not retry as it would a fault, or `ClockError::Fault(Unsynchronized)` while the kernel isn't synchronized. Off Linux, `fallback: None` fails with `ClockError::NotLinux`. The operator chooses the mode, since opening the network to NTP servers is a decision about the host's exposure. `Mode` is non-exhaustive, so a later mode, such as a check of the kernel's readings against the clock's own NTP sync, can join it. `SystemClock` is an enum, not a trait object, because `wait` returns `impl Future`.
+- `SystemClock` is the production clock. `SystemClock::detect(Mode::CrossCheck(servers))` builds a [cross-checked clock](#the-cross-checked-clock). `SystemClock::detect(Mode::Chrony { fallback })` takes the Linux kernel's clock when chrony answers on its command port and the kernel reports a bound. Otherwise it syncs an `NtpClock` from `fallback` when that is `Some(servers)`, and returns the error when it is `None`: `ClockError::Chrony` when chrony can't be reached, which a caller must not retry as it would a fault, or `ClockError::Fault(Unsynchronized)` while the kernel isn't synchronized. Off Linux, `fallback: None` fails with `ClockError::NotLinux`. The operator chooses the mode, since opening the network to NTP servers is a decision about the host's exposure. `SystemClock` is an enum, not a trait object, because `wait` returns `impl Future`.
 - `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and chrony's reports over its command port; see [The Linux clock](#the-linux-clock).
+- `CrossCheckClock`, on Linux, reads a `LinuxClock` and an `NtpClock` at each reading; see [The cross-checked clock](#the-cross-checked-clock).
 - `NtpClock` asks the servers directly, and is the only clock on Windows.
 - `DevClock` is a counter with `earliest` equal to `latest`, for a single process. Each reading is one nanosecond past the last, and its waits never sleep.
 - `ManualClock`, behind the `test-util` feature, is set by hand to a reading or a fault. A test can hold a wait and then release it.
@@ -140,7 +141,7 @@ The kernel's bound doesn't cover a step it wasn't told of, so each reading compa
 The clock asks chrony instead. `LinuxClock::refresh`, which the refresher calls through `SystemClock::refresh` every 64 s, and every second while a step is carried and chrony answers, reads chrony's `tracking` report, and while a step is carried its `sources` and `sourcestats` reports too. `refresh_interval` gives that schedule to a caller that refreshes on its own. The carry is released when two reads agree that chrony has measured after the latest step:
 
 1. chrony selects a source, and every source it could combine, each one reachable or deemed selectable, has its oldest sample after the step: the age of its latest sample plus its regression's span is short of the step's age on the monotonic clock by more than 2 s and the step carried, rounded up to a second. chrony gives both in whole seconds, and dates a sample taken before a step back by the stepped clock, so the sample looks younger by the step. The read notes `tracking`'s `Last offset`, `RMS offset` and `Update interval`, which chrony sets only at a reference update, and these sources. The sources chrony marks combined aren't enough: chrony reselects without an update, after another source's sample or when one turns unreachable, so the sources it marks show its latest selection, not what its latest update combined, and it may still combine a source it can't reach. `Ref time` can't mark an update: chrony fuzzes it by up to a second, and moves it at any change of frequency or offset, measured or not.
-2. A later read finds the same of the sources it could then combine, each of them among those noted, and those three fields changed: chrony has made a reference update since, resting only on samples taken after the step. Each read in between must find the same, its sources among those noted, and must end within 2 s of the start of the read before it, so that a source chrony combined at the update was reachable or selectable at a read that checked it: a source turns unreachable only after eight polls without an answer. A read that fails, or comes later, starts the watch again.
+2. A later read finds the same of the sources it could then combine, each of them among those noted, and those three fields changed: chrony has made a reference update since, resting only on samples taken after the step. Each read in between must find the same, its sources among those noted, and must end within 2 s of the start of the read before it, so that a source chrony combined at the update was reachable or selectable at a read that checked it: a source turns unreachable only after eight polls without an answer. A read that fails, or comes later, starts the watch again. A refresher reads a second after its last read ends, so two reads together must take under about 1 s, or the watch never completes.
 
 A new step restarts the watch, and adds to what's carried, so steps that come faster than chrony can measure after them, such as a guest agent's every minute, add up. Once the carry and the kernel's bound pass 1 s, readings fault `Unsynchronized` until chrony has measured after the latest step. Releasing the carry at the first measurement after a step isn't enough: chrony combines sources that haven't sampled since, and its regressions keep samples from before the step, so its first estimates take in only part of it. Without the refresher, or a caller that refreshes as `refresh_interval` says, a carried step is never released, and every later reading stays wider by it.
 
@@ -150,15 +151,37 @@ chrony answers these reports on UDP port 323 at `127.0.0.1` and `[::1]`, to any 
 
 A process that starts after a step chrony hasn't yet measured has no earlier reading to compare with, and can't know of the step: E41 in [assume-guarantee](../assume-guarantee.md) is this known limitation.
 
+### The cross-checked clock
+
+`CrossCheckClock` is a `LinuxClock`, its primary, checked at every reading against an `NtpClock`, its reference. Both are read at one moment, so time passing between the two reads can't separate them, and neither applies its own floor.
+
+- Where both read and their readings overlap, the narrower is served, the kernel's when they are as wide. Readings that share one nanosecond overlap.
+- Where they don't overlap, one of them is wrong. The kernel side raises what it carries, as a step, to the distance from the system clock to the far edge of NTP's reading, plus the `maxerror` it read and the moment's uncertainty, and NTP's is served. The step left in the system clock is no more than that, since the rest of the error is within those two, so its reading holds actual time whatever `maxerror` chrony writes, and however it slews out an earlier correction, before it has measured the step. A later step adds to the carry. Only [chrony's reports](#the-linux-clock) release it: NTP agreeing again doesn't. A kernel side released while the two are still apart is widened again at the next reading.
+- Where one faults, the other's reading is served, unchecked, and [`ClockStatus`](#status) says which faulted. A carry that takes the kernel's bound past 1 s faults the kernel side until it is released, so NTP's reading, where it has one, is served alone.
+- A step of the system clock past the jump limit and what `NtpClock` [excuses](#time-sources) faults the first reading that sees it `Jumped`, and then `NtpClock` until its next sync, up to 64 s while syncs succeed, so the check is off for that time. A step of about 1 s or more takes the kernel's bound past 1 s as well, so the whole clock faults until that sync.
+- Where both fault, the clock faults with the kernel side's fault.
+
+The clock's one [floor](#the-floor) is over what it serves, so `earliest` never steps back when it switches, and a served reading that ends short of the floor faults `Regressed`, even where the other clock's reading would not.
+
+`refresh` reads chrony, and syncs NTP when 64 s have passed since the last sync began, so the servers are never asked sooner, however often chrony is read. A sync can take seconds, so while one runs and a step is held, chrony is read each second beside it and once as it ends, which the release needs. `refresh_interval` is the kernel side's, or the time until the next sync is due when that is shorter, so a step released between syncs doesn't put the next one off. `refresh` returns the sync's error, or else chrony's last. The clock's fault counts are of its own readings and its syncs' faults.
+
+`CrossCheckClock::detect` fails as `LinuxClock::detect` does when chrony doesn't answer or the kernel isn't synchronized, and `SystemClock` then takes `NtpClock` from the same servers, unchecked for the life of the process, as it does off Linux. It fails when the first sync fails. NTP lost later shows in `ClockStatus` as `failed_syncs` and a growing `since_sample`, while the kernel reading is checked against a bound that grows.
+
+A step that leaves the kernel's reading overlapping NTP's is unseen ([E50](../assume-guarantee.md)).
+
+Around a leap second `NtpClock` faults `Unsynchronized` on purpose, from the month's last second until a sync past the leap, so the kernel's reading is served alone and unchecked, and `LinuxClock` doesn't handle leaps ([E52](../assume-guarantee.md), [#71](https://github.com/dzong-labs/bounded-clock/issues/71)).
+
 ## Status
 
-`status()` on `NtpClock`, `LinuxClock` and `SystemClock` gives a `ClockStatus` for metrics: the reading's width, the current fault if any, counts of each fault kind since start, the time since the newest sample, the failed syncs, the last sync's report, for `NtpClock` the measured drift range, the allowance and its baseline, and for `LinuxClock` the step carried and how long chrony has been unreachable. It doesn't take a reading, so it never counts a fault, moves `LinuxClock`'s jump check, or raises or latches [the floor](#the-floor): its width and fault are what `now()` would give, except that `LinuxClock`'s never reports a `Jumped`, which the next reading would. Exporting it, and alerting on it, belong to the service that runs the clock. The refresher's report callback carries each refresh's result.
+`status()` on `NtpClock`, `LinuxClock`, `CrossCheckClock` and `SystemClock` gives a `ClockStatus` for metrics: the reading's width, the current fault if any, counts of each fault kind since start, the time since the newest sample, the failed syncs, the last sync's report, for `NtpClock` the measured drift range, the allowance and its baseline, and for `LinuxClock` the step carried and how long chrony has been unreachable, and for `CrossCheckClock` both. A `CrossCheckClock` also says in `unchecked` when the reading is served from one side because the other faulted: `Unchecked::Kernel` or `Unchecked::Ntp`, naming the side that faulted and carrying its fault. It is `None` while both read, when no reading is served, where `fault` says why, and on the other clocks, a `SystemClock` that took NTP alone among them. It comes from the same samples as the width and fault. It doesn't take a reading, so it never counts a fault, moves `LinuxClock`'s jump check, or raises or latches [the floor](#the-floor): its width and fault are what `now()` would give, except that `LinuxClock`'s never reports a `Jumped`, which the next reading would. Exporting it, and alerting on it, belong to the service that runs the clock. The refresher's report callback carries each refresh's result.
 
 ## Deployment
 
 Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Each of these has `CLOCK_BOOTTIME`, added in 2.6.39, and `CLOCK_MONOTONIC_RAW`, added in 2.6.28. Other platforms are for development, where `SystemClock` is an `NtpClock`.
 
 The Linux clock needs chrony keeping the kernel's clock with `rtcsync`, its command port reachable at localhost, and the refresher running, or `refresh` called as `refresh_interval` says, so that carried steps are released. `makestep` limited to startup, as `makestep 1 3`, keeps chrony's own steps from holding a carry for hours. On a host whose kernel doesn't report a synchronized clock, or where chrony can't be reached, as on ECS on Fargate, `SystemClock` takes `NtpClock` when `fallback` names servers, and fails at construction when it doesn't.
+
+`Mode::CrossCheck` needs both of these: chrony as the Linux clock does, and the servers below.
 
 - The host reaches at least three servers from independent operators: outbound UDP 123 for queries and TCP 4460 for NTS key exchange.
 - Internet servers give bounds of tens of milliseconds, and the bound grows by up to 32 ms between syncs until the window has measured its drift, so a wait on a fresh reading's `latest` takes tens of milliseconds.
@@ -180,11 +203,12 @@ A clock whose reading misses actual time reverses the order of stamps without an
 10. **The synchronizer.** Parallel queries, Kiss-o'-Death, re-resolution, the leap indicator, and the refresher's interval and backoff.
 11. **NTS.** Key exchange, cookies, and refusal of a forged or altered reply.
 12. **Platform bounds.** Linux's bound is the kernel's `maxerror`, an unsynchronized kernel faults, and a step is carried until chrony has measured after it.
-13. **Choosing the clock.** `SystemClock` takes the Linux kernel's clock when chrony answers and the kernel reports a bound, NTP otherwise when the mode allows it, and fails when it doesn't. `refresh` takes a new sample for a clock that samples, and asks chrony for the Linux clock.
-14. **Test clocks.** `DevClock` counts one past its last reading, never waits, and starts after a given time. `ManualClock` holds a wait until it is set past `until`, and a fault ends it.
-15. **Platforms.** A workflow, run weekly and by hand, runs the clocks against real time services: `LinuxClock` under chrony, and NTS from the public servers, both on Linux.
-16. **Fuzzing.** `cargo-fuzz` targets, and a property test in CI, assert the NTP reply parser, the NTS parsers and chrony's reply decoder never panic on arbitrary input.
-17. **Mutation testing.** `cargo mutants` leaves no surviving mutant in the clock arithmetic.
+13. **The cross-check.** A disagreement widens the kernel side over NTP's reading, whatever kernel bound follows, and is released only as a step is; the narrower reading is served; one fault leaves the other clock and two fault; the floor holds across switches; NTP syncs no oftener than every 64 s.
+14. **Choosing the clock.** `SystemClock` takes the Linux kernel's clock when chrony answers and the kernel reports a bound, NTP otherwise when the mode allows it, and fails when it doesn't. `refresh` takes a new sample for a clock that samples, and asks chrony for the Linux clock.
+15. **Test clocks.** `DevClock` counts one past its last reading, never waits, and starts after a given time. `ManualClock` holds a wait until it is set past `until`, and a fault ends it.
+16. **Platforms.** A workflow, run weekly and by hand, runs the clocks against real time services: `LinuxClock` under chrony, and NTS from the public servers, both on Linux.
+17. **Fuzzing.** `cargo-fuzz` targets, and a property test in CI, assert the NTP reply parser, the NTS parsers and chrony's reply decoder never panic on arbitrary input.
+18. **Mutation testing.** `cargo mutants` leaves no surviving mutant in the clock arithmetic.
 
 Classes 3 and 4 drive the clocks through `ManualTime`.
 
@@ -292,7 +316,7 @@ The cases each class covers, at minimum.
 3. A `DENY` server is asked again after 1024 s.
 4. Three servers all kissed `DENY`: the next sync asks all three and reports them as overridden. Four servers with one kissed `RATE`: it is held, not overridden.
 5. A server name that resolves to a new address on the next sync is asked at the new address.
-6. The refresher calls `resync` every 64 s on paused time, and a failed resync leaves the window and the schedule as they were. A clock whose `refresh_interval` is a second is refreshed every second until it says 64 s again.
+6. The refresher calls `resync` every 64 s on paused time, each timed from the end of the last, and a failed resync leaves the window and the schedule as they were. A clock whose `refresh_interval` is a second is refreshed every second until it says 64 s again.
 
 #### NTS
 
@@ -310,6 +334,18 @@ The cases each class covers, at minimum.
 5. Linux: the carry is held while any source chrony could combine has a sample within 2 s and the step, rounded up to a second, of the step or before it, or chrony selects none, and released at the next reference update resting only on the sources checked. A source new to the watch, reads more than 2 s apart, or a new step restarts it.
 6. Linux: `refresh` against a simulated chronyd holds a step until chrony has measured after it, and then releases it. A chronyd that doesn't answer keeps the carry, `refresh` fails, `ClockStatus` says how long it hasn't answered, and the watch starts again. `refresh_interval` is a second while a step is carried and chrony answers, and 64 s otherwise.
 7. chrony: requests are padded to their reply's length and carry their index. A reply of another version, kind, command or sequence number, a short one and a refusal are each refused. An update is marked by `Last offset`, `RMS offset` and `Update interval`, and a change of `Ref time` or `Frequency` alone isn't one. A report says whether chrony selects a source, and names each source that is reachable, selected, combined or selectable, and the age of each one's oldest sample, a reference clock's sourcestats matched by its refid. A report whose sources change while it reads is refused. Too many sources, a closed port and a silent chronyd fail.
+
+#### The cross-check
+
+1. Overlapping readings serve the narrower, and readings that touch overlap.
+2. A kernel reading 50 ms ahead or behind is widened over all of NTP's, which is served, and is widened once.
+3. Linux: the widening reaches the far edge of NTP's reading plus `maxerror` and the moment's uncertainty, so a slew within them and any later `maxerror` keep actual time in the reading, and is carried until chrony has measured after it; NTP agreeing again doesn't release it, and a release with the two still apart is widened again.
+4. Either clock faulting serves the other, which the status says, and both faulting gives the kernel side's fault.
+5. `earliest` holds across a switch of clocks, a served reading short of the floor faults `Regressed`, and a `status()` neither widens nor raises anything.
+6. An inserted leap that resets the `NtpClock`'s floor resets the cross-check's.
+7. NTP syncs never less than 64 s apart however often `refresh` runs, `refresh_interval` ends when a sync is due, and chrony is read each second while a slow sync runs and a step is held.
+8. A first sync that fails fails construction. On every platform, `SystemClock` in cross-check mode reads actual time.
+9. A property test reads kernels honest and wrong: an honest one never faults, a wrong one misses by no more than the NTP reading's width, and `earliest` never steps back.
 
 #### Choosing the clock
 
@@ -340,7 +376,7 @@ The cases each class covers, at minimum.
 
 #### Mutation testing
 
-1. `cargo mutants` leaves no surviving mutant in `wall.rs`, `time.rs`, `ntp/` and `linux.rs`.
+1. `cargo mutants` leaves no surviving mutant in `wall.rs`, `time.rs`, `ntp/`, `linux.rs` and `crosscheck.rs`.
 
 ## References
 

@@ -12,7 +12,7 @@ G7 in [assume-guarantee](../assume-guarantee.md) promises that a later reading o
 
 ## The decision
 
-- The floor is a field under the lock each clock already reads under, one for each clock. A clock that reads over two others applies one floor of its own to their raw readings.
+- The floor is a field under the lock each clock already reads under, one for each clock. A clock that reads over two others applies one floor of its own to their raw readings, as [`CrossCheckClock`](a-cross-check-serves-the-narrower-of-two-clocks.md) does.
 - The raw reading's clocks are read under that lock.
 - A reading that ends short of the floor faults `Regressed`, a variant of its own, so an operator can tell an earlier wrong reading from a clock that is unsynchronized or drifting.
 - The fault latches until a raw `earliest` reaches the floor.

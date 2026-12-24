@@ -14,3 +14,4 @@ import BoundedClock.Now
 import BoundedClock.Bracket
 import BoundedClock.Carry
 import BoundedClock.Floor
+import BoundedClock.CrossCheck

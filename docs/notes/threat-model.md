@@ -14,10 +14,12 @@ A reading promises that actual time lies between `earliest` and `latest`. The cl
 | --- | --- | --- |
 | Network path | None | Delay, loss and reordering of every packet. Over plain NTP, the content of replies and Kiss-o'-Death packets too. |
 | Name resolver | None | Which addresses a server name resolves to, and how long a lookup takes. |
-| Time server | For the time, only as part of a majority; for a leap second, alone | Its own answer: the time, its root delay and dispersion, and Kiss-o'-Death codes. Its leap indicator, which faults reads around a month's end but can't move a reading. |
+| Time server | For the time, only as part of a majority; for a leap second, alone | Its own answer: the time, its root delay and dispersion, and Kiss-o'-Death codes. Its leap indicator, which faults reads around a month's end but can't move a reading. On a `CrossCheckClock`, one accepted server's false leap suspends the check from the month's end until a sync clears it. |
 | NTS key exchange server | Only for its own association | The cookies, the NTP server and port it names, and the response's records, within the size limits. |
 | Calling service | Full | Which servers to ask, whether they use NTS, the trust roots, the resolver and the time source. |
 | Host | Full | The system, monotonic and unslewed clocks, the kernel's error bound, and chrony or another time service. |
+
+A `CrossCheckClock` takes input from both the host and the time servers, and where its two readings are apart it serves NTP's. A majority of lying servers, or over plain NTP an attacker on the path, therefore moves its readings even on a host whose kernel is right, and widens the kernel side's reading until chrony has measured, or past 1 s. The check protects the other way only while NTP answers: a kernel reading apart from NTP's isn't served. An attacker on the NTP path can drop replies until NTP faults, after which the kernel's reading is served with `unchecked` set, or delay them so that NTP's reading widens and a larger kernel error overlaps it, with `unchecked` `None` ([E50](../assume-guarantee.md)). Where chrony can't be read or the kernel isn't synchronized at construction, the clock is an `NtpClock` for the life of the process, which only the `SystemClock` variant shows.
 
 ## The network path
 

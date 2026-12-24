@@ -25,7 +25,7 @@ use crate::{
     refresher,
     servers::Server,
     status::Faults,
-    wall::{self, Sample, Sampled, Taken},
+    wall::{self, Sample, Sampled, Taken, Unfloored},
 };
 pub(crate) use exchange::{connected, share};
 pub use leap::Leap;
@@ -99,6 +99,39 @@ impl<T: TimeSource> NtpClock<T> {
 
     pub fn last_sync(&self) -> SyncReport {
         self.last.lock().clone()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn unfloored(&self) -> Unfloored {
+        self.sampled.unfloored()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.faults
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn time(&self) -> &T {
+        self.sampled.time()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holding(servers: Servers, sample: Sample, time: T) -> Self {
+        let peers = servers.list.iter().map(|_| Peer::default()).collect();
+        Self {
+            servers,
+            peers: Mutex::new(peers),
+            last: Mutex::new(SyncReport::default()),
+            sampled: Sampled::new(sample, time),
+            faults: Faults::default(),
+            failed_syncs: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sampled(&self) -> &Sampled<T> {
+        &self.sampled
     }
 }
 
