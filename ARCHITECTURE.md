@@ -21,7 +21,7 @@ A clock reads the system clock, a monotonic clock and an unslewed clock through 
 
 - `clock`: the port, `Reading`, `Nanos` and `ClockFault`.
 - `time`: `TimeSource`, `OsTime`, `ManualTime` and `Moment`, an unslewed and then a system clock reading, taken between two monotonic ones.
-- `wall`: the sampled window, its drift measure, and the `wait` every clock shares.
+- `wall`: the sampled window, its drift measure, the floor that keeps `earliest` from stepping back, and the `wait` every clock shares.
 - `ntp`: `NtpClock` and a sync across its servers.
   - `ntp::packet`: the NTP packet, and an answer's offset and bound.
   - `ntp::exchange`: asking a server's addresses in turn, plain or over NTS.
@@ -44,6 +44,7 @@ A sync asks every server at once, each on a scoped thread of its own, and every 
 ## Design decisions
 
 - **Refuse rather than guess.** A clock that can't bound actual time faults, and a caller can't stamp until it recovers.
+- **`earliest` never steps back.** Each clock keeps the highest `earliest` it has given, under the lock its readings are taken under, and faults rather than give a reading that ends before it.
 - **Bounds that grow.** Between samples a bound grows by the measured drift, or when the window can't measure it by 500 ppm of actual time, 500.251 ppm of the unslewed time that passed, so an old sample loosens rather than goes wrong.
 - **Agreement over trust.** A sync needs three answers, keeps the interval from the lowest to the highest point a majority covers, and drops the servers whose range holds no such point.
 - **Authenticated time.** `Servers::nts` checks each key exchange server against Mozilla's roots, or a private root with `trusting_only`, and the clock refuses a reply that doesn't verify. A production server list is all NTS.

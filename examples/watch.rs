@@ -50,11 +50,12 @@ fn status(status: &ClockStatus) -> String {
         parts.push(format!("sample {:.1} s ago", since.as_secs_f64()));
     }
     parts.push(format!(
-        "faults {} (jumped {}, drifted {}, unsynchronized {})",
-        faults.jumped + faults.drifted + faults.unsynchronized,
+        "faults {} (jumped {}, drifted {}, unsynchronized {}, regressed {})",
+        faults.jumped + faults.drifted + faults.unsynchronized + faults.regressed,
         faults.jumped,
         faults.drifted,
-        faults.unsynchronized
+        faults.unsynchronized,
+        faults.regressed
     ));
     parts.push(format!("failed syncs {}", status.failed_syncs));
     if let Some(carried) = status.carried.filter(|&carried| carried > 0) {

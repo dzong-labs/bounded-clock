@@ -408,9 +408,48 @@ fn a_small_step_either_way_widens_the_reading_by_its_size() -> TestResult {
         let before = clock.now()?;
         time.step(by);
         let after = clock.now()?;
-        assert_eq!(after.earliest.0, before.earliest.0 - 5_000_000);
+        assert_eq!(after.earliest, before.earliest);
         assert_eq!(after.latest.0, before.latest.0 + 5_000_000);
     }
+    Ok(())
+}
+
+fn resynced_half_a_second_behind()
+-> TestResult<(Arc<ManualTime>, NtpClock<Arc<ManualTime>>, Reading)> {
+    let time = Arc::new(ManualTime::new(wall()?));
+    let answers = vec![Answer::Ahead(0), Answer::Off(-500_000_000)];
+    let clock = NtpClock::sync_with(patient(counting_trio(answers)?), time.clone())?;
+    let before = clock.now()?;
+    assert!(clock.resync().is_err());
+    Ok((time, clock, before))
+}
+
+#[test]
+fn a_status_reports_a_regressed_clock_without_counting_or_latching_it() -> TestResult {
+    let (time, clock, before) = resynced_half_a_second_behind()?;
+    let status = clock.status();
+    assert!(
+        matches!(status.fault, Some(ClockFault::Regressed { .. })),
+        "{status:?}"
+    );
+    assert_eq!(status.faults.regressed, 0);
+    time.advance(Duration::from_millis(500));
+    assert_eq!(clock.status().fault, None);
+    let caught_up = clock.now()?;
+    assert_eq!(caught_up.earliest, before.earliest);
+    assert_eq!(clock.status().faults.regressed, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wait_on_a_regressed_clock_ends_with_the_fault() -> TestResult {
+    let (_, clock, before) = resynced_half_a_second_behind()?;
+    let waited = timeout(Duration::from_secs(1), clock.wait(before.latest)).await?;
+    assert!(
+        matches!(waited, Err(ClockFault::Regressed { .. })),
+        "{waited:?}"
+    );
+    assert_eq!(clock.status().faults.regressed, 1);
     Ok(())
 }
 
