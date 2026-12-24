@@ -9,7 +9,7 @@ use crate::{
     ClockError, ClockStatus, Moment, OsTime, TimeSource,
     chrony::{Address, Chrony, Report, Update},
     status::Faults,
-    wall::{self, Carry, MAX_BOUND, SECOND},
+    wall::{self, Carry, Floor, MAX_BOUND, SECOND},
 };
 
 const PHASE_LIMIT_MICROS: u64 = 16_000_000;
@@ -34,6 +34,8 @@ pub struct LinuxClock<T = OsTime> {
 }
 
 const SLEWED_TOGETHER: u64 = 0;
+
+type Kernel = (c_int, c_int, c_long);
 
 struct Advanced {
     slack: Result<u64, ClockFault>,
@@ -74,15 +76,28 @@ struct State {
     last: Last,
     watch: Option<Watch>,
     unreachable_since: Option<u64>,
+    floor: Floor,
 }
 
 impl State {
-    fn advance(&mut self, time: &impl TimeSource) -> (c_int, c_int, c_long, Moment, Advanced) {
-        let (state, status, maxerror) = read();
-        let now = time.moment();
+    fn new(moment: Moment) -> Self {
+        Self {
+            last: Last {
+                moment,
+                carry: Carry::default(),
+            },
+            watch: None,
+            unreachable_since: None,
+            floor: Floor::default(),
+        }
+    }
+
+    fn read(&mut self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
         let (next, advanced) = self.last.next(now);
         self.last = next;
-        (state, status, maxerror, now, advanced)
+        let widen = advanced.carried.saturating_add(advanced.slack?);
+        let raw = raw(kernel, widen, now.wall)?;
+        self.floor.hold(raw)
     }
 }
 
@@ -154,14 +169,7 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     fn new(time: T, chrony: Chrony) -> Self {
-        let state = Mutex::new(State {
-            last: Last {
-                moment: time.moment(),
-                carry: Carry::default(),
-            },
-            watch: None,
-            unreachable_since: None,
-        });
+        let state = Mutex::new(State::new(time.moment()));
         Self {
             time,
             state,
@@ -172,16 +180,20 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     pub fn status(&self) -> ClockStatus {
-        let (state, status, maxerror) = read();
-        let (carried, unreachable_since) = {
+        let (last, floor, unreachable_since) = {
             let state = self.state.lock();
-            (state.last.carry.steps(), state.unreachable_since)
+            (state.last, state.floor, state.unreachable_since)
         };
-        let reading = assess(state, status, maxerror, carried)
-            .and_then(|bound| wall::reading(self.time.wall(), bound));
+        let kernel = read();
+        let now = self.time.moment();
+        let (_, advanced) = last.next(now);
+        // A jump is the next reading's to report.
+        let slack = advanced.slack.unwrap_or_default();
+        let widen = advanced.carried.saturating_add(slack);
+        let reading = raw(kernel, widen, now.wall).and_then(|raw| floor.peek(raw));
         let monotonic = self.time.monotonic();
         ClockStatus {
-            carried: Some(carried),
+            carried: Some(advanced.carried),
             chrony_unreachable: unreachable_since
                 .map(|since| Duration::from_nanos(monotonic.saturating_sub(since))),
             ..ClockStatus::of(reading, self.faults.counts())
@@ -225,9 +237,9 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     fn reading(&self) -> Result<Reading, ClockFault> {
-        let (state, status, maxerror, now, advanced) = self.state.lock().advance(&self.time);
-        let widen = advanced.carried.saturating_add(advanced.slack?);
-        wall::reading(now.wall, assess(state, status, maxerror, widen)?)
+        let mut state = self.state.lock();
+        let kernel = read();
+        state.read(kernel, self.time.moment())
     }
 }
 
@@ -235,7 +247,7 @@ impl<T: TimeSource> LinuxClock<T> {
     unsafe_code,
     reason = "adjtimex is the only way to read the kernel's maxerror"
 )]
-fn read() -> (c_int, c_int, c_long) {
+fn read() -> Kernel {
     // SAFETY: `timex` holds only integers, so all zeros is a valid value.
     let mut timex: libc::timex = unsafe { std::mem::zeroed() };
     // SAFETY: modes is 0, so `adjtimex` only reads, into a `timex` it may
@@ -262,6 +274,10 @@ fn assess(state: c_int, status: c_int, maxerror: c_long, step: u64) -> Result<u6
         return Err(ClockFault::Unsynchronized);
     }
     Ok(bound)
+}
+
+fn raw((state, status, maxerror): Kernel, widen: u64, wall: u64) -> Result<Reading, ClockFault> {
+    wall::reading(wall, assess(state, status, maxerror, widen)?)
 }
 
 impl<T: TimeSource> Clock for LinuxClock<T> {
@@ -329,6 +345,7 @@ mod tests {
             ChronyError, Source,
             fake::{self, Chronyd, chronyd},
         },
+        clock::span,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -485,10 +502,7 @@ mod tests {
             unslewed: monotonic,
             uncertainty: 0,
         };
-        let mut last = Last {
-            moment: moment(0, 0),
-            carry: Carry::default(),
-        };
+        let mut state = State::new(moment(0, 0));
         let stepped_at = 2 * SECOND + 500 * MS;
         let source_b_packet_at = 10 * SECOND + 500 * MS;
         let source_c_packet_at = 26 * SECOND + 500 * MS;
@@ -504,22 +518,121 @@ mod tests {
                 }
             }
             let error = if now > stepped_at { step } else { 0 };
-            let (state, status, maxerror) = kernel.adjtimex_read(now);
-            let (next, advanced) = last.next(moment(now, error));
-            last = next;
-            let widen = advanced.carried.saturating_add(advanced.slack?);
-            let reading = assess(state, status, maxerror, widen)
-                .and_then(|bound| wall::reading(moment(now, error).wall, bound));
-            if let Ok(reading) = reading {
-                let actual = actual_at(now);
-                let by = reading.earliest.0.saturating_sub(actual)
-                    + actual.saturating_sub(reading.latest.0);
-                if by > 0 {
-                    missed.push((second, by));
+            match state.read(kernel.adjtimex_read(now), moment(now, error)) {
+                Ok(reading) => {
+                    let actual = actual_at(now);
+                    let by = reading.earliest.0.saturating_sub(actual)
+                        + actual.saturating_sub(reading.latest.0);
+                    if by > 0 {
+                        missed.push((second, by));
+                    }
                 }
+                Err(ClockFault::Unsynchronized) => {}
+                Err(fault) => return Err(fault.into()),
             }
         }
         assert_eq!(missed, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn earliest_holds_as_the_kernel_grows_its_bound_each_second() -> TestResult {
+        let kernel = kernel::Ntp {
+            status: libc::STA_PLL,
+            time_maxerror: 300,
+            written_at: 0,
+        };
+        let moment = |monotonic: u64| Moment {
+            wall: START + monotonic,
+            monotonic,
+            unslewed: monotonic,
+            uncertainty: 0,
+        };
+        let mut state = State::new(moment(0));
+        let mut read = |now: u64| state.read(kernel.adjtimex_read(now), moment(now));
+        let before = read(SECOND - 1_000)?;
+        let after = read(SECOND)?;
+        assert!(after.earliest >= before.earliest, "{before:?} {after:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn earliest_holds_across_a_step_back_of_the_system_clock() -> TestResult {
+        let moment = |monotonic: u64, wall: u64| Moment {
+            wall,
+            monotonic,
+            unslewed: monotonic,
+            uncertainty: 0,
+        };
+        let mut state = State::new(moment(0, START + 5 * MS));
+        let mut read = |now| state.read((libc::TIME_OK, 0, 6_000), now);
+        let before = read(moment(MS, START + 6 * MS))?;
+        let after = read(moment(2 * MS, START + 2 * MS))?;
+        assert!(after.earliest >= before.earliest, "{before:?} {after:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_detected_clock_behind_its_floor_faults_until_it_catches_up() -> TestResult {
+        let time = Arc::new(ManualTime::new(wall::wall_nanos()));
+        if let Some(clock) = detected(&time)? {
+            let ahead = time.wall() + 2 * SECOND;
+            let mut floor = Floor::default();
+            floor.hold(span(ahead, ahead))?;
+            clock.state.lock().floor = floor;
+            let status = clock.status();
+            assert!(
+                matches!(status.fault, Some(ClockFault::Regressed { .. })),
+                "{status:?}"
+            );
+            assert_eq!(status.faults.regressed, 0);
+            assert_eq!(clock.state.lock().floor, floor);
+            assert!(matches!(clock.now(), Err(ClockFault::Regressed { .. })));
+            assert_eq!(clock.status().faults.regressed, 1);
+            time.advance(Duration::from_secs(4));
+            assert!(clock.now()?.earliest.0 >= ahead);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_widens_by_a_step_not_yet_read_and_leaves_the_floor_alone() -> TestResult {
+        let time = Arc::new(ManualTime::new(wall::wall_nanos()));
+        if let Some(clock) = detected(&time)? {
+            clock.status();
+            assert_eq!(clock.state.lock().floor, Floor::default());
+            let latest = clock.now()?.latest.0;
+            let mut floor = Floor::default();
+            floor.hold(span(latest - 3 * MS, latest - 3 * MS))?;
+            clock.state.lock().floor = floor;
+            time.step(-5_000_000);
+            assert_eq!(clock.status().fault, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_reports_a_step_not_yet_read_as_carried() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let clock = built(&time, chrony);
+        time.step(-5_000_000);
+        assert_eq!(clock.status().carried, Some(5_000_000));
+        assert_eq!(clock.state.lock().last.carry.steps(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_detected_clocks_earliest_holds_across_a_step() -> TestResult {
+        let time = Arc::new(ManualTime::new(wall::wall_nanos()));
+        let Some(clock) = detected(&time)? else {
+            eprintln!("SKIPPED: kernel {:?}", read());
+            return Ok(());
+        };
+        let before = clock.now()?;
+        time.step(-5_000_000);
+        let after = clock.now()?;
+        assert!(after.earliest >= before.earliest, "{before:?} {after:?}");
         Ok(())
     }
 

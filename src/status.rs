@@ -12,6 +12,7 @@ pub struct FaultCounts {
     pub jumped: u64,
     pub drifted: u64,
     pub unsynchronized: u64,
+    pub regressed: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -48,6 +49,7 @@ pub(crate) struct Faults {
     jumped: AtomicU64,
     drifted: AtomicU64,
     unsynchronized: AtomicU64,
+    regressed: AtomicU64,
 }
 
 impl Faults {
@@ -57,6 +59,7 @@ impl Faults {
                 ClockFault::Jumped { .. } => &self.jumped,
                 ClockFault::Drifted => &self.drifted,
                 ClockFault::Unsynchronized => &self.unsynchronized,
+                ClockFault::Regressed { .. } => &self.regressed,
             };
             counter.fetch_add(1, Ordering::Relaxed);
         }
@@ -68,6 +71,7 @@ impl Faults {
             jumped: self.jumped.load(Ordering::Relaxed),
             drifted: self.drifted.load(Ordering::Relaxed),
             unsynchronized: self.unsynchronized.load(Ordering::Relaxed),
+            regressed: self.regressed.load(Ordering::Relaxed),
         }
     }
 }
@@ -75,14 +79,7 @@ impl Faults {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Nanos;
-
-    fn reading(earliest: u64, latest: u64) -> Reading {
-        Reading {
-            earliest: Nanos(earliest),
-            latest: Nanos(latest),
-        }
-    }
+    use crate::clock::span;
 
     #[test]
     fn each_fault_is_counted_by_its_kind() {
@@ -92,6 +89,7 @@ mod tests {
         assert!(fault(ClockFault::Jumped { by: 2 }).is_err());
         assert!(fault(ClockFault::Drifted).is_err());
         assert!(fault(ClockFault::Unsynchronized).is_err());
+        assert!(fault(ClockFault::Regressed { by: 1 }).is_err());
         assert_eq!(faults.record(Ok(7)), Ok(7));
         assert_eq!(
             faults.counts(),
@@ -99,6 +97,7 @@ mod tests {
                 jumped: 2,
                 drifted: 1,
                 unsynchronized: 1,
+                regressed: 1,
             }
         );
     }
@@ -106,7 +105,7 @@ mod tests {
     #[test]
     fn a_status_gives_the_width_or_the_fault() {
         let counts = FaultCounts::default();
-        let status = ClockStatus::of(Ok(reading(10, 25)), counts);
+        let status = ClockStatus::of(Ok(span(10, 25)), counts);
         assert_eq!((status.width, status.fault), (Some(15), None));
         let status = ClockStatus::of(Err(ClockFault::Drifted), counts);
         assert_eq!(

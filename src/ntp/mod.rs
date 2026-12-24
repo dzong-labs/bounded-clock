@@ -93,7 +93,7 @@ impl<T: TimeSource> NtpClock<T> {
             failed_syncs: self.failed_syncs.load(Ordering::Relaxed),
             last_sync: Some(self.last_sync()),
             drift: Some(self.sampled.drift()),
-            ..ClockStatus::of(self.sampled.now(), self.faults.counts())
+            ..ClockStatus::of(self.sampled.peek(), self.faults.counts())
         }
     }
 

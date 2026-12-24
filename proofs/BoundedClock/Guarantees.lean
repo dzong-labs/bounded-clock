@@ -5,8 +5,9 @@ import BoundedClock.Span
 
 The guarantees of `docs/assume-guarantee.md`, stated over calls rather than
 over the code. Instants are physical moments, in order; `τ` gives actual
-time at each. A model of the code proves `Meets`, and G7 once the code keeps
-it; every other guarantee here follows from those, with no code in sight.
+time at each. A model of the code proves `Meets`, and `Floor.keeps_earliest`
+proves G7; every other guarantee here follows from those, with no code in
+sight.
 -/
 
 namespace BoundedClock.Guarantees
@@ -50,7 +51,7 @@ def Meets (τ : Nat → Nat) (k : Clock) : Prop :=
   (∀ c, k.calls c → WellFormed c ∧ Bracketed τ c) ∧ (∀ w, k.waits w → w.Resolved k)
 
 /-- G7, between calls with no leap second between them, since the clock
-resets its floor after a UTC leap. The code doesn't keep it yet. -/
+resets its floor after a UTC leap. `Floor.keeps_earliest` proves it. -/
 def KeepsEarliest (τ : Nat → Nat) (k : Clock) : Prop :=
   ∀ c₁ c₂, k.calls c₁ → k.calls c₂ → c₁.ret ≤ c₂.inv →
     (∀ a b, c₁.inv ≤ a → a ≤ b → b ≤ c₂.ret → τ a ≤ τ b) →

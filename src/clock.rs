@@ -23,6 +23,16 @@ pub enum ClockFault {
     Drifted,
     #[error("the clock isn't synchronized")]
     Unsynchronized,
+    #[error("the clock reads {by} ns short of the earliest time it gave")]
+    Regressed { by: u64 },
+}
+
+#[cfg(test)]
+pub(crate) fn span(earliest: u64, latest: u64) -> Reading {
+    Reading {
+        earliest: Nanos(earliest),
+        latest: Nanos(latest),
+    }
 }
 
 pub trait Clock {
