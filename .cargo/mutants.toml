@@ -22,4 +22,6 @@ exclude_re = [
     'servers\.rs:.*replace < with <= in Lookups::start',
     # Record types whose bits don't overlap: | and ^ give the same value.
     'nts\.rs:.*replace \| with \^ in ke_request',
+    # Writing the maximum it already holds changes nothing.
+    'time\.rs:.*replace > with >= in raw_with_suspends',
 ]

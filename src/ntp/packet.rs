@@ -9,6 +9,7 @@ use crate::{
 pub(super) const UNSENT: Moment = Moment {
     wall: 0,
     monotonic: 0,
+    unslewed: 0,
     uncertainty: 0,
 };
 
@@ -27,7 +28,7 @@ pub(super) struct Answer {
 
 impl Answer {
     pub(super) fn aged(self, stamped: Moment) -> Sample {
-        let elapsed = stamped.monotonic.saturating_sub(self.at.monotonic);
+        let elapsed = stamped.unslewed.saturating_sub(self.at.unslewed);
         let moved = i128::from(stamped.wall) - i128::from(self.at.wall);
         let offset = i128::from(self.sample.offset) + i128::from(elapsed) - moved;
         Sample {
@@ -252,9 +253,9 @@ mod verification {
         value.unwrap()
     }
 
-    fn within_a5(monotonic: u64, actual: u64) -> bool {
-        let (monotonic, actual) = (u128::from(monotonic), u128::from(actual));
-        999_500 * actual <= 1_000_000 * monotonic && 1_000_000 * monotonic <= 1_000_500 * actual
+    fn within_a5(unslewed: u64, actual: u64) -> bool {
+        let (unslewed, actual) = (u128::from(unslewed), u128::from(actual));
+        999_500 * actual <= 1_000_000 * unslewed && 1_000_000 * unslewed <= 1_000_500 * actual
     }
 
     fn holds(sample: Sample, offset: i128) -> bool {
@@ -273,12 +274,14 @@ mod verification {
             at: Moment {
                 wall: fits(near([0, u64_max])),
                 monotonic: 0,
+                unslewed: 0,
                 uncertainty: 0,
             },
         };
         let stamped = Moment {
             wall: fits(near([0, u64_max])),
-            monotonic: elapsed,
+            monotonic: 0,
+            unslewed: elapsed,
             uncertainty: 0,
         };
         let span = 1_000_000 * i128::from(elapsed);
@@ -311,9 +314,9 @@ mod verification {
     aged_harnesses!(
         aged_at_once: 0,
         aged_over_a_nanosecond: 1,
-        aged_where_500_ppm_of_monotonic_time_misses: 3_998_000,
+        aged_where_500_ppm_of_unslewed_time_misses: 3_998_000,
         aged_over_a_poll: 64_000_000_000,
-        aged_over_the_whole_monotonic_range: u64::MAX
+        aged_over_the_whole_unslewed_range: u64::MAX
     );
 
     #[kani::proof]
@@ -354,15 +357,15 @@ mod tests {
             let at = moment(NOW, 1_000_000_000, 0);
             let low = (actual * 999_500).div_ceil(1_000_000);
             let high = actual * 1_000_500 / 1_000_000;
-            let monotonic = low + ((high - low) as f64 * (rate + 1.0) / 2.0) as u64;
+            let unslewed = low + ((high - low) as f64 * (rate + 1.0) / 2.0) as u64;
             let answer = Answer { sample: Sample { offset, bound }, leap: None, at };
             let before = i128::from(offset) + (bound as f64 * within) as i128;
             let after = before + i128::from(actual) - i128::from(moved);
-            let stamped = moment(NOW.wrapping_add_signed(moved), at.monotonic + monotonic, 0);
+            let stamped = moment(NOW.wrapping_add_signed(moved), at.unslewed + unslewed, 0);
             let aged = answer.aged(stamped);
             let (offset, bound) = (i128::from(aged.offset), i128::from(aged.bound));
             prop_assert!(offset - bound <= after && after <= offset + bound, "{after} not in {offset}±{bound}");
-            prop_assert!(aged.bound - answer.sample.bound <= wall::drift(Duration::from_nanos(monotonic)));
+            prop_assert!(aged.bound - answer.sample.bound <= wall::drift(Duration::from_nanos(unslewed)));
         }
 
         #[test]
@@ -593,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_ages_by_the_actual_time_a_slow_monotonic_clock_stands_for() {
+    fn an_answer_ages_by_the_actual_time_a_slow_unslewed_clock_stands_for() {
         let answer = Answer {
             sample: Sample {
                 offset: 0,
@@ -607,7 +610,31 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_moves_actual_time_with_the_monotonic_clock_across_a_step() {
+    fn an_answer_ages_on_the_unslewed_clock() {
+        let answer = Answer {
+            sample: Sample {
+                offset: 0,
+                bound: 7,
+            },
+            leap: None,
+            at: moment(50_000_000_000, 1_000_000_000, 0),
+        };
+        let stamped = Moment {
+            monotonic: 1_900_000_000,
+            unslewed: 2_000_000_000,
+            ..moment(50_900_000_000, 0, 0)
+        };
+        assert_eq!(
+            answer.aged(stamped),
+            Sample {
+                offset: 100_000_000,
+                bound: 7 + 500_251,
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_moves_actual_time_with_the_unslewed_clock_across_a_step() {
         let answer = Answer {
             sample: Sample {
                 offset: 10,

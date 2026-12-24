@@ -17,7 +17,7 @@ A reading promises that actual time lies between `earliest` and `latest`. The cl
 | Time server | For the time, only as part of a majority; for a leap second, alone | Its own answer: the time, its root delay and dispersion, and Kiss-o'-Death codes. Its leap indicator, which faults reads around a month's end but can't move a reading. |
 | NTS key exchange server | Only for its own association | The cookies, the NTP server and port it names, and the response's records, within the size limits. |
 | Calling service | Full | Which servers to ask, whether they use NTS, the trust roots, the resolver and the time source. |
-| Host | Full | The system and monotonic clocks, the kernel's error bound, and chrony or another time service. |
+| Host | Full | The system, monotonic and unslewed clocks, the kernel's error bound, and chrony or another time service. |
 
 ## The network path
 

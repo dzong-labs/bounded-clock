@@ -4,29 +4,32 @@ import BoundedClock.Aged
 # A sample read at a later moment
 
 `Taken::range` in `wall.rs` reads a stored sample at a later moment `now`.
-Actual time is read off the monotonic clock: the sample's middle moves by the
-monotonic time elapsed, and its bound grows by `Drift::grown` of it. The
+Actual time is read off the unslewed clock: the sample's middle moves by the
+unslewed time elapsed, and its bound grows by `Drift::grown` of it. The
 system clock enters only through the widening: its move against the
-monotonic clock, plus both moments' uncertainty, joins the bound, or past
-`MAX_STEP` and the excused slew is a `Jumped` fault.
+monotonic clock, which a time service slews along with it, plus both
+moments' uncertainty, joins the bound, or past `MAX_STEP` and the excused
+slew is a `Jumped` fault.
 
-The widening is for A6. A monotonic clock that stops in a pause doesn't count
-the actual time that passed; the system clock does, and shows the pause as a
-jump against the monotonic clock. A step with no pause widens the bound
-without need.
+The widening is for A6. Clocks that stop in a pause don't count the actual
+time that passed; the system clock does, and shows the pause as a jump
+against the monotonic clock. A step with no pause widens the bound without
+need.
 -/
 
 namespace BoundedClock.Taken
 
 open Sample Drift
 
-/-- `Moment`: its system clock, its monotonic midpoint and the gap between
-its two monotonic reads. -/
+/-- `Moment`: its system clock, its unslewed clock, its monotonic midpoint and
+the gap between its two monotonic reads. -/
 structure Moment extends Aged.Moment where
   uncertainty : Int
+  monotonic : Int
 
 def Moment.Valid (x : Moment) : Prop :=
-  x.toMoment.Valid ∧ 0 ≤ x.uncertainty ∧ x.uncertainty ≤ u64Max
+  x.toMoment.Valid ∧ 0 ≤ x.uncertainty ∧ x.uncertainty ≤ u64Max ∧
+    0 ≤ x.monotonic ∧ x.monotonic ≤ u64Max
 
 /-- `Taken`'s `sample` and `at`. -/
 structure Taken where
@@ -48,15 +51,22 @@ def slack (taken now : Moment) : Int := min u64Max (taken.uncertainty + now.unce
 
 def elapsed (taken now : Moment) : Int := Aged.elapsed taken.toMoment now.toMoment
 
+/-- `now.monotonic.saturating_sub(self.at.monotonic)`: what the slewed clock
+counted. -/
+def slewedElapsed (taken now : Moment) : Int := max 0 (now.monotonic - taken.monotonic)
+
 /-- `Taken::range`, in `i128`, which none of its sums leave. -/
 def range (t : Taken) (now : Moment) (g : Drifting) : Option (Int × Int) :=
   let e := elapsed t.moment now
-  (step (now.wall - t.moment.wall - e) (slack t.moment now) (excused e)).map fun widen =>
+  let c := slewedElapsed t.moment now
+  (step (now.wall - t.moment.wall - c) (slack t.moment now) (excused c)).map fun widen =>
     let center := t.moment.wall + t.sample.offset + e
     let bound := t.sample.bound + grown g e + widen
     (center - bound, center + bound)
 
-private def at' (wall monotonic uncertainty : Int) : Moment := ⟨⟨wall, monotonic⟩, uncertainty⟩
+/-- A moment with no slew: both clocks read the same. -/
+def at' (wall unslewed uncertainty : Int) : Moment :=
+  ⟨⟨wall, unslewed⟩, uncertainty, unslewed⟩
 
 example : range ⟨⟨100, 7⟩, at' 1000 500 2⟩ (at' 11000 10500 3) unmeasured = some (11082, 11118) := by
   decide
@@ -67,11 +77,16 @@ example : range ⟨⟨100, 7⟩, at' 1000 500 2⟩ (at' 1011000 10500 3) unmeasu
 
 example : range ⟨⟨100, 7⟩, at' 1000 500 2⟩ (at' 11001000 500 0) unmeasured = none := by decide
 
+/-- A second passes, of which the system and monotonic clocks, slewed, count
+0.9: no jump, and the middle moves by the whole second. -/
+example : range ⟨⟨0, 7⟩, at' 0 0 0⟩ ⟨⟨900000000, 1000000000⟩, 0, 900000000⟩ unmeasured =
+    some (999499742, 1000500258) := by decide
+
 /-- What A6 says of the span from `taken` to `now`, as hypotheses. `τ₀` and
-`τ₁` are actual time at each moment's monotonic midpoint, the point its line
-passes through. Of the actual time between them, the monotonic clock counted
+`τ₁` are actual time at the instant each moment's unslewed value stands for, the point its line
+passes through. Of the actual time between them, the clocks counted
 `counted`, and `pause` passed uncounted. Each moment read its system clock at
-actual time `read₀` or `read₁`, within its uncertainty of the midpoint, and
+actual time `read₀` or `read₁`, within its uncertainty of that instant, and
 the system clock's error against actual time changed by `stepped` between
 the reads, through steps and slew. -/
 structure A6 (taken now : Moment) (τ₀ τ₁ : Int) where
@@ -88,10 +103,12 @@ structure A6 (taken now : Moment) (τ₀ τ₁ : Int) where
 
 /-- A6's known limitation, which the clock can't observe: within a span that
 holds a pause, the system clock moves back, by step or slew, by no more than
-the drift allowance over it, `allowance`. With no pause, any step is fine. -/
+the drift allowance over it, `allowance`, less what the monotonic clock,
+against which the jump shows, counted beyond the unslewed one. With no
+pause, any step is fine. -/
 def A6.Seen {taken now : Moment} {τ₀ τ₁ : Int} (h : A6 taken now τ₀ τ₁) (allowance : Int) :
     Prop :=
-  h.pause = 0 ∨ -h.stepped ≤ allowance
+  h.pause = 0 ∨ -h.stepped + (slewedElapsed taken now - elapsed taken now) ≤ allowance
 
 /-- The saturation part: `step`'s two saturating adds widen by the jump plus
 both uncertainties, or `u64::MAX` when that doesn't fit. -/
@@ -104,23 +121,25 @@ theorem widen_eq {j s x w : Int} (hs : 0 ≤ s) (h : step j (min u64Max s) x = s
     unfold u64Max
     omega
 
-/-- The step part: under A6, with the monotonic clock's count within `G` of
-the actual time it counted, actual time runs behind the monotonic clock by
+/-- The step part: under A6, with the unslewed clock's count within `G` of
+the actual time it counted, actual time runs behind the unslewed clock by
 no more than `G`, and ahead of it by no more than `G`, the system clock's
-jump against it, and both moments' uncertainty. A pause shows in the system
+jump against the monotonic clock, and both moments' uncertainty. A pause shows in the system
 clock's jump; a step with no pause only moves the system clock away from
 actual time. -/
 theorem ahead_within {taken now : Moment} {τ₀ τ₁ G : Int} (h : A6 taken now τ₀ τ₁)
-    (seen : h.Seen G) (e : Int) (covers : h.counted - e ≤ G ∧ e - h.counted ≤ G) :
-    -G ≤ τ₁ - τ₀ - e ∧
-      τ₁ - τ₀ - e ≤ G + max (now.wall - taken.wall - e) (e - (now.wall - taken.wall)) +
+    (seen : h.Seen G)
+    (covers : h.counted - elapsed taken now ≤ G ∧ elapsed taken now - h.counted ≤ G) :
+    -G ≤ τ₁ - τ₀ - elapsed taken now ∧
+      τ₁ - τ₀ - elapsed taken now ≤ G + max (now.wall - taken.wall - slewedElapsed taken now)
+          (slewedElapsed taken now - (now.wall - taken.wall)) +
         (taken.uncertainty + now.uncertainty) := by
   have := h.split; have := h.paused; have := h.near₀; have := h.near₁; have := h.system
   unfold A6.Seen at seen
   omega
 
 /-- G2's step through `Taken::range`: if the sample's range held actual time
-at its moment, the monotonic clock's count is within `grown` of the actual
+at its moment, the unslewed clock's count is within `grown` of the actual
 time it counted, and A6 holds with its pause seen, the range read at `now`
 holds actual time. That covers a step of the system clock either way, a
 pause, both together, and every saturation. Actual time is a `Nanos`. -/
@@ -143,9 +162,10 @@ theorem range_contains {t : Taken} {now : Moment} {g : Drifting} {τ₀ τ₁ lo
     have hw := widen_eq hu hw
     have e0 : 0 ≤ elapsed t.moment now := by
       simp only [elapsed, Aged.elapsed]; omega
-    have ahead := ahead_within h seen (elapsed t.moment now) covers
+    have ahead := ahead_within h seen covers
     generalize grown g (elapsed t.moment now) = G at *
     generalize elapsed t.moment now = e at *
+    generalize slewedElapsed t.moment now = c at *
     simp only [InRange, u64Max] at *
     omega
 
@@ -153,23 +173,26 @@ theorem range_contains {t : Taken} {now : Moment} {g : Drifting} {τ₀ τ₁ lo
 as before the window measures one, or past its baseline. -/
 theorem range_contains_a5 {t : Taken} {now : Moment} {b τ₀ τ₁ lo hi : Int}
     (h : A6 t.moment now τ₀ τ₁) (hb : 0 ≤ b)
-    (later : t.moment.monotonic ≤ now.monotonic)
-    (a5 : A5 (now.monotonic - t.moment.monotonic) h.counted)
-    (seen : h.Seen (drift (now.monotonic - t.moment.monotonic)))
+    (later : t.moment.unslewed ≤ now.unslewed)
+    (a5 : A5 (now.unslewed - t.moment.unslewed) h.counted)
+    (seen : h.Seen (drift (now.unslewed - t.moment.unslewed)))
     (nanos : 0 ≤ τ₀ ∧ τ₁ ≤ u64Max) (valid : t.moment.Valid ∧ now.Valid)
     (held : InRange t.sample (τ₀ - t.moment.wall))
     (read : range t now ⟨maxDriftPpb, b⟩ = some (lo, hi)) : lo ≤ τ₁ ∧ τ₁ ≤ hi := by
-  have he : elapsed t.moment now = now.monotonic - t.moment.monotonic := by
+  have he : elapsed t.moment now = now.unslewed - t.moment.unslewed := by
     simp only [elapsed, Aged.elapsed]; omega
   have within := a5_within (Int.sub_nonneg_of_le later)
     (by unfold Moment.Valid Aged.Moment.Valid at valid; omega) a5
   have := drift_le_grown hb (Int.sub_nonneg_of_le later)
-  refine range_contains h ?_ ?_ nanos valid held read <;> unfold A6.Seen at * <;> rw [he] <;>
+  refine range_contains h ?_ ?_ nanos valid held read
+  · unfold A6.Seen at seen ⊢
+    rw [he] at seen ⊢
     omega
+  · rw [he]; omega
 
 /-- A6's known limitation, E39 in `docs/assume-guarantee.md`: a move back
-past the drift allowance hides a pause. 5 ms pass while the monotonic clock
-is stopped, so no drift is allowed; the system clock counts them but is
+past the drift allowance hides a pause. 5 ms pass while the clocks are
+stopped, so no drift is allowed; the system clock counts them but is
 stepped back 5 ms, and the range misses actual time by all of them. -/
 theorem step_back_hides_pause :
     ∃ (t : Taken) (now : Moment) (τ₀ τ₁ : Int) (h : A6 t.moment now τ₀ τ₁),
@@ -178,5 +201,20 @@ theorem step_back_hides_pause :
   ⟨⟨⟨0, 0⟩, at' 0 0 0⟩, at' 0 0 0, 0, 5000000,
     ⟨0, 5000000, 0, 5000000, -5000000, by decide, by decide, by decide, by decide, by decide⟩,
     rfl, rfl, rfl, by unfold InRange; decide, by decide, by decide⟩
+
+/-- Why `A6.Seen` takes the clocks' difference off the allowance: a step back
+within the drift allowance still hides a pause when the unslewed clock has
+used the allowance up by running slow. Over 1,000 s it counts 500 ms short,
+and 5 ms of pause pass with the system clock stepped back 5 ms. -/
+theorem undercount_hides_step_back :
+    ∃ (t : Taken) (now : Moment) (τ₀ τ₁ lo hi : Int) (h : A6 t.moment now τ₀ τ₁),
+      A5 (elapsed t.moment now) h.counted ∧ -h.stepped ≤ drift (elapsed t.moment now) ∧
+      InRange t.sample (τ₀ - t.moment.wall) ∧ range t now unmeasured = some (lo, hi) ∧
+      τ₁ - hi = 4999125 :=
+  ⟨⟨⟨0, 0⟩, at' 0 0 0⟩, ⟨⟨1000000000000, 999500000000⟩, 0, 1000000000000⟩, 0, 1000005000000,
+    998999999125, 1000000000875,
+    ⟨1000000000000, 5000000, 0, 1000005000000, -5000000,
+      by decide, by decide, by decide, by decide, by decide⟩,
+    by simp only [A5, ρ]; decide, by decide, by unfold InRange; decide, by decide, by decide⟩
 
 end BoundedClock.Taken

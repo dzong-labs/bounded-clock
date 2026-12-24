@@ -4,9 +4,9 @@ import BoundedClock.Meet
 /-!
 # The measured allowance
 
-`Drift::of` in `wall.rs` measures the monotonic clock's rate from the window.
-Each sample gives actual time less the monotonic clock, and each pair of
-samples bounds how fast that moved between them, per unit of monotonic time,
+`Drift::of` in `wall.rs` measures the unslewed clock's rate from the window.
+Each sample gives actual time less the unslewed clock, and each pair of
+samples bounds how fast that moved between them, per unit of unslewed time,
 in ppb, rounded outward. The rate lies where every pair's range meets. The
 allowance is the larger end in size, plus half, plus `FLOOR_PPB`, capped at
 `MAX_DRIFT_PPB`; `Drift::grown` applies it over the window's baseline and
@@ -28,13 +28,13 @@ def margin : Int := 50
 /-- The rate `num / den` lies in `[low, high]`. -/
 def InRate (low high num den : Int) : Prop := low * den ≤ num ∧ num ≤ high * den
 
-/-- `wall + offset - monotonic`. -/
-def offset (t : Taken) : Int := t.moment.wall + t.sample.offset - t.moment.monotonic
+/-- `wall + offset - unslewed`. -/
+def offset (t : Taken) : Int := t.moment.wall + t.sample.offset - t.moment.unslewed
 
-def span (earlier later : Taken) : Int := later.moment.monotonic - earlier.moment.monotonic
+def span (earlier later : Taken) : Int := later.moment.unslewed - earlier.moment.unslewed
 
 /-- One pair's range, as `measure` pushes it, or `none` when `later` isn't
-later in monotonic time. `/` rounds down for a positive divisor, as
+later in unslewed time. `/` rounds down for a positive divisor, as
 `div_euclid` does. -/
 def pairRange (earlier later : Taken) : Option (Int × Int) :=
   if span earlier later ≤ 0 then none
@@ -58,14 +58,14 @@ def allowanceOf (m : Int × Int) : Int :=
   let worst := min u64Max (max (max m.1 (-m.1)) (max m.2 (-m.2)))
   min maxDriftPpb (min u64Max (min u64Max (worst * (100 + margin)) / 100 + floorPpb))
 
-def monotonicOr0 (t : Option Taken) : Int := t.elim 0 (·.moment.monotonic)
+def unslewedOr0 (t : Option Taken) : Int := t.elim 0 (·.moment.unslewed)
 
 /-- `Drift::of`'s allowance and baseline. -/
 def of (samples : List Taken) : Drifting :=
   match measure samples with
   | none => unmeasured
   | some m =>
-    ⟨allowanceOf m, max 0 (monotonicOr0 samples.getLast? - monotonicOr0 samples.head?)⟩
+    ⟨allowanceOf m, max 0 (unslewedOr0 samples.getLast? - unslewedOr0 samples.head?)⟩
 
 theorem allowanceOf_within (m : Int × Int) : floorPpb ≤ allowanceOf m ∧ allowanceOf m ≤ maxDriftPpb := by
   simp only [allowanceOf, maxDriftPpb_eq, floorPpb, margin, u64Max]
@@ -86,7 +86,7 @@ theorem of_within (samples : List Taken) :
 `1/q` ns: within its bound and its moment's uncertainty of its middle.
 Actual time is a point on a line that needn't pass through whole
 nanoseconds, so a steady rate needs the finer scale. `InRange` at the
-monotonic midpoint implies it, as `held_of_inRange` shows. -/
+unslewed instant implies it, as `held_of_inRange` shows. -/
 def Held (q : Int) (t : Taken) (τ : Int) : Prop :=
   τ - q * (t.moment.wall + t.sample.offset) ≤ q * (t.sample.bound + t.moment.uncertainty) ∧
     q * (t.moment.wall + t.sample.offset) - τ ≤ q * (t.sample.bound + t.moment.uncertainty)
@@ -96,11 +96,11 @@ theorem held_of_inRange {t : Taken} {τ : Int} (hu : 0 ≤ t.moment.uncertainty)
   unfold Held InRange at *
   omega
 
-/-- How far actual time moved past the monotonic clock from `earlier` to
+/-- How far actual time moved past the unslewed clock from `earlier` to
 `later`, in units of `1/q` ns. Their actual rate is
 `1e9 · deviation / (q · span)` ppb. -/
 def deviation (q : Int) (τ : Taken → Int) (earlier later : Taken) : Int :=
-  τ later - q * later.moment.monotonic - (τ earlier - q * earlier.moment.monotonic)
+  τ later - q * later.moment.unslewed - (τ earlier - q * earlier.moment.unslewed)
 
 /-- Each pair's range holds the actual rate between its samples. -/
 theorem pair_contains {q : Int} {τ : Taken → Int} {earlier later : Taken} {low high : Int}
@@ -145,7 +145,7 @@ theorem mem_pairsAfter {p : Int × Int} :
       · exact .inr (List.mem_cons_of_mem _ ha)
 
 /-- Over the window, actual time runs at a steady rate `num / den` against
-the monotonic clock: every pair of samples moved by it. This is A11's
+the unslewed clock: every pair of samples moved by it. This is A11's
 steady rate across the window; a sudden change shows as a `Drifted`
 sample, which restarts the window. -/
 def Steady (q : Int) (τ : Taken → Int) (num den : Int) (samples : List Taken) : Prop :=
@@ -169,7 +169,7 @@ theorem measure_contains {q : Int} {τ : Taken → Int} {samples : List Taken} {
   · apply Int.le_of_mul_le_mul_right (a := q * span a b) _ hqs; grind
   · apply Int.le_of_mul_le_mul_right (a := q * span a b) _ hqs; grind
 
-/-- Over monotonic time `e`, the monotonic clock counted actual time `d` at
+/-- Over unslewed time `e`, the unslewed clock counted actual time `d` at
 a rate within the floor of `num / den`: A11 during a read. -/
 def Wander (num den e d : Int) : Prop :=
   1000000000 * (d - e) * den - num * e ≤ floorPpb * e * den ∧
@@ -201,7 +201,7 @@ theorem allowance_covers {lo hi num den e d : Int} (hd : 0 < den) (he : 0 ≤ e 
   simp only [drift, driftAt] at *
   omega
 
-/-- The monotonic count over a read: `e` of monotonic time, the first
+/-- The unslewed count over a read: `e` of unslewed time, the first
 `min e baseline` of it at a rate within the floor of the window's, the rest
 within A5 only. The actual time it counted splits the same way. -/
 structure Counted (num den : Int) (g : Drifting) (e counted : Int) where
@@ -247,7 +247,7 @@ theorem measured_covers {q : Int} {τ : Taken → Int} {samples : List Taken} {n
   omega
 
 /-- G2's step from the window to a reading: `range_contains`, with the
-monotonic count justified by the measured allowance rather than assumed. -/
+unslewed count justified by the measured allowance rather than assumed. -/
 theorem range_contains_measured {q : Int} {τ : Taken → Int} {samples : List Taken} {num den : Int}
     {t : Taken} {now : Moment} {τ₀ τ₁ lo hi : Int} (h : A6 t.moment now τ₀ τ₁)
     (seen : h.Seen (grown (of samples) (elapsed t.moment now)))
@@ -261,10 +261,66 @@ theorem range_contains_measured {q : Int} {τ : Taken → Int} {samples : List T
     simp only [elapsed, Aged.elapsed, Moment.Valid, Aged.Moment.Valid] at *; omega
   exact range_contains h seen (measured_covers hq hd he held steady c) nanos valid inRange read
 
-private def at' (wall monotonic : Int) : Taken.Moment := ⟨⟨wall, monotonic⟩, 0⟩
+/-- `FASTEST_PPB`. -/
+def fastestPpb : Int := ρ * 1000000000 / (1000000 - ρ)
+
+/-- `SLOWEST_PPB`. -/
+def slowestPpb : Int := -(ρ * 1000000000 / (1000000 + ρ))
+
+example : fastestPpb = 500250 ∧ slowestPpb = -499750 := by decide
+
+/-- `Drift::breaks_limit`: the whole measured range is past the limit. -/
+def breaksLimit (samples : List Taken) : Bool :=
+  match measure samples with
+  | none => false
+  | some m => decide (fastestPpb < m.1 ∨ m.2 < slowestPpb)
+
+/-- The fault never fires on a clock within A5: when every sample held actual
+time and, between any two, the unslewed clock counted within A5 of it, the
+measured range isn't past the limit. No steady rate is assumed. -/
+theorem a5_never_breaks_limit {q : Int} {τ : Taken → Int} {samples : List Taken}
+    (hq : 0 < q) (held : ∀ t ∈ samples, Held q t (τ t))
+    (a5 : ∀ a ∈ samples, ∀ b ∈ samples, 0 < span a b → A5 (q * span a b) (τ b - τ a)) :
+    breaksLimit samples = false := by
+  unfold breaksLimit
+  split
+  · rfl
+  rename_i m h
+  have ends : m.1 ≤ fastestPpb ∧ slowestPpb ≤ m.2 := by
+    refine meet_ends (L := (· ≤ fastestPpb)) (H := (slowestPpb ≤ ·)) (fun p hp => ?_) h
+    obtain ⟨a, b, ha, hb, hp⟩ := mem_pairsAfter hp
+    simp only [List.not_mem_nil, false_or] at ha
+    obtain ⟨hs, lo, hi⟩ := pair_contains hq (held a ha) (held b hb) hp
+    have hqs := Int.mul_pos hq hs
+    have within := a5 a ha b hb hs
+    have moved : τ b - τ a = deviation q τ a b + q * span a b := by
+      unfold deviation span; grind
+    rw [moved] at within
+    simp only [A5, ρ] at within
+    have fast : fastestPpb = 500250 := by decide
+    have slow : slowestPpb = -499750 := by decide
+    rw [fast, slow]
+    constructor
+    · have : p.1 < 500251 := by
+        apply Int.lt_of_mul_lt_mul_right (a := q * span a b) _ (Int.le_of_lt hqs)
+        omega
+      omega
+    · have : -499751 < p.2 := by
+        apply Int.lt_of_mul_lt_mul_right (a := q * span a b) _ (Int.le_of_lt hqs)
+        omega
+      omega
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- A clock 800 ppm fast or slow of its rate, with two exact samples 64 s
+apart, is past the limit. E43. -/
+theorem past_limit_breaks :
+    breaksLimit [⟨⟨0, 0⟩, at' 0 0 0⟩, ⟨⟨51200000, 0⟩, at' 64000000000 64000000000 0⟩] = true ∧
+      breaksLimit [⟨⟨0, 0⟩, at' 0 0 0⟩, ⟨⟨-51200000, 0⟩, at' 64000000000 64000000000 0⟩] = true := by
+  decide
 
 /-- Two exact samples 1,000 s apart measure a rate of 0, so the allowance is
-the floor. Over the next second the monotonic clock counts 30 ppm slow,
+the floor. Over the next second the unslewed clock counts 30 ppm slow,
 within A5 but past the floor, and `grown` falls short of it: the floor is
 an assumption on how far the rate wanders, A11, not something the clock
 checks before a resync. E40. -/
@@ -272,7 +328,7 @@ theorem wander_past_floor_misses :
     ∃ samples, measure samples = some (0, 0) ∧ (of samples).allowance = floorPpb ∧
       A5 1000000000 1000030000 ∧
       ¬ (1000030000 - 1000000000 ≤ grown (of samples) 1000000000) :=
-  ⟨[⟨⟨0, 0⟩, at' 0 0⟩, ⟨⟨0, 0⟩, at' 1000000000000 1000000000000⟩], by decide, by decide,
+  ⟨[⟨⟨0, 0⟩, at' 0 0 0⟩, ⟨⟨0, 0⟩, at' 1000000000000 1000000000000 0⟩], by decide, by decide,
     by simp only [A5, ρ]; decide, by decide⟩
 
 end BoundedClock.Measured

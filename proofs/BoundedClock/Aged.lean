@@ -5,27 +5,27 @@ import BoundedClock.Drift
 
 `Answer::aged` in `ntp/packet.rs` moves an answer's sample from the moment
 its request was sent to a later moment `stamped`: the offset follows the
-monotonic clock's elapsed time against the wall clock's, and the bound grows
-by `drift` of the monotonic elapsed time.
+unslewed clock's elapsed time against the wall clock's, and the bound grows
+by `drift` of the unslewed elapsed time.
 
-A moment is one point on the line it draws, its wall clock at its monotonic
-midpoint; `docs/specs/clock.md` says why neither moment's uncertainty enters.
+A moment is one point on the line it draws, its wall clock at its unslewed
+value; `docs/specs/clock.md` says why neither moment's uncertainty enters.
 -/
 
 namespace BoundedClock.Aged
 
 open Sample Drift
 
-/-- `Moment`'s `wall` and `monotonic`. -/
+/-- `Moment`'s `wall` and `unslewed`. -/
 structure Moment where
   wall : Int
-  monotonic : Int
+  unslewed : Int
 
 def Moment.Valid (x : Moment) : Prop :=
-  0 ≤ x.wall ∧ x.wall ≤ u64Max ∧ 0 ≤ x.monotonic ∧ x.monotonic ≤ u64Max
+  0 ≤ x.wall ∧ x.wall ≤ u64Max ∧ 0 ≤ x.unslewed ∧ x.unslewed ≤ u64Max
 
-/-- `stamped.monotonic.saturating_sub(taken.monotonic)`. -/
-def elapsed (taken stamped : Moment) : Int := max 0 (stamped.monotonic - taken.monotonic)
+/-- `stamped.unslewed.saturating_sub(taken.unslewed)`. -/
+def elapsed (taken stamped : Moment) : Int := max 0 (stamped.unslewed - taken.unslewed)
 
 def agedBy (grow : Int → Int) (s : Sample) (taken stamped : Moment) : Sample :=
   ⟨clampI64 (s.offset + elapsed taken stamped - (stamped.wall - taken.wall)),
@@ -55,8 +55,8 @@ when the request was sent, and A5 held since, the aged range holds the
 actual offset at `stamped`. The actual offset must fit an `i64`; a saturated
 bound then covers every `i64`. -/
 theorem aged_contains {s : Sample} {taken stamped : Moment} {τ₀ τ₁ : Int} (h : s.Valid)
-    (ht : taken.Valid) (hs : stamped.Valid) (later : taken.monotonic ≤ stamped.monotonic)
-    (a5 : A5 (stamped.monotonic - taken.monotonic) (τ₁ - τ₀))
+    (ht : taken.Valid) (hs : stamped.Valid) (later : taken.unslewed ≤ stamped.unslewed)
+    (a5 : A5 (stamped.unslewed - taken.unslewed) (τ₁ - τ₀))
     (fits : i64Min ≤ τ₁ - stamped.wall ∧ τ₁ - stamped.wall ≤ i64Max)
     (held : InRange s (τ₀ - taken.wall)) :
     InRange (aged s taken stamped) (τ₁ - stamped.wall) := by
@@ -68,11 +68,11 @@ theorem aged_contains {s : Sample} {taken stamped : Moment} {τ₀ τ₁ : Int} 
   omega
 
 /-- Growing by 500 ppm of monotonic time, as before #48, misses actual time
-by a nanosecond: over 3,998,000 ns of monotonic time, 4,000,000 ns of actual
+by a nanosecond: over 3,998,000 ns of unslewed time, 4,000,000 ns of actual
 time pass, within A5, but the bound grows by 1,999. -/
-theorem monotonic_rate_misses :
+theorem unslewed_rate_misses :
     ∃ s taken stamped τ₀ τ₁, s.Valid ∧ InRange s (τ₀ - taken.wall) ∧
-      A5 (stamped.monotonic - taken.monotonic) (τ₁ - τ₀) ∧
+      A5 (stamped.unslewed - taken.unslewed) (τ₁ - τ₀) ∧
       ¬ InRange (agedBy (· * 500 / 1000000) s taken stamped) (τ₁ - stamped.wall) :=
   ⟨⟨0, 0⟩, ⟨0, 0⟩, ⟨3998000, 3998000⟩, 0, 4000000, by
     simp only [Sample.Valid, InRange, A5, ρ, agedBy, elapsed, clampI64, i64Min, i64Max, u64Max]

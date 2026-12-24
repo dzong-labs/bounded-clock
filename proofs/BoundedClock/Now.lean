@@ -57,27 +57,38 @@ theorem spanning_wellFormed {lo hi : Int} {r : Span} (le : lo ≤ hi)
 def window (older : List Taken) (newest : Taken) : List Taken := older ++ [newest]
 
 /-- `Sampled::now`, over the window `older ++ [newest]` and its drift, `of`
-it. `past` is `Leaps::may_be_past`, which only turns a reading into a
+it: a fault when the measured range breaks the drift limit. `past` is `Leaps::may_be_past`, which only turns a reading into a
 fault. -/
 def now (older : List Taken) (newest : Taken) (m : Moment) (past : Nat → Bool) : Option Span :=
   let g := of (window older newest)
   (range newest m g).bind fun _ =>
-    (meet ((window older newest).filterMap (range · m g))).bind fun p =>
+    if breaksLimit (window older newest) then none
+    else (meet ((window older newest).filterMap (range · m g))).bind fun p =>
       (spanning p.1 p.2).bind fun r => if past r.latest then none else some r
 
-example : now [⟨⟨100, 50⟩, ⟨⟨1000, 500⟩, 0⟩⟩] ⟨⟨100, 7⟩, ⟨⟨1000, 500⟩, 2⟩⟩
-    ⟨⟨11000, 10500⟩, 3⟩ (fun _ => false) = some ⟨11082, 11118⟩ := by decide
+example : now [⟨⟨100, 50⟩, ⟨⟨1000, 500⟩, 0, 500⟩⟩] ⟨⟨100, 7⟩, ⟨⟨1000, 500⟩, 2, 500⟩⟩
+    ⟨⟨11000, 10500⟩, 3, 10500⟩ (fun _ => false) = some ⟨11082, 11118⟩ := by decide
 
 theorem now_spans {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
     {r : Span} (h : now older newest m past = some r) :
     ∃ p, meet ((window older newest).filterMap (range · m (of (window older newest)))) = some p ∧
       spanning p.1 p.2 = some r := by
   simp only [now, Option.bind_eq_some_iff] at h
-  obtain ⟨_, _, p, hp, r', hr, hpast⟩ := h
+  obtain ⟨_, _, h⟩ := h
+  split at h
+  · cases h
+  simp only [Option.bind_eq_some_iff] at h
+  obtain ⟨p, hp, r', hr, hpast⟩ := h
   split at hpast
   · cases hpast
   · cases hpast
     exact ⟨p, hp, hr⟩
+
+/-- A window past the drift limit gives no reading. -/
+theorem now_faults_past_limit {older : List Taken} {newest : Taken} {m : Moment}
+    {past : Nat → Bool} (h : breaksLimit (window older newest) = true) :
+    now older newest m past = none := by
+  simp [now, h]
 
 /-- G1 for `Sampled::now`. -/
 theorem now_wellFormed {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
@@ -99,7 +110,7 @@ theorem now_brackets {older : List Taken} {newest : Taken} {m : Moment} {past : 
   exact each t ht q hq
 
 /-- What a sample of the window, read at `m`, rests on: A6 from its moment
-to `m`, with `τ₀` and `τ₁` actual time at each; the monotonic count within
+to `m`, with `τ₀` and `τ₁` actual time at each; the unslewed count within
 A5 and, over the baseline, A11's floor; and its moment a valid one. -/
 structure Read (g : Drifting) (num den : Int) (t : Taken) (m : Moment) (τ₀ τ₁ : Int) where
   a6 : A6 t.moment m τ₀ τ₁

@@ -1,4 +1,6 @@
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 #[cfg(not(target_os = "linux"))]
 use std::{sync::OnceLock, time::Instant};
 #[cfg(feature = "test-util")]
@@ -17,13 +19,22 @@ const TRIES: usize = 3;
 pub struct Moment {
     pub wall: u64,
     pub monotonic: u64,
+    pub unslewed: u64,
     pub uncertainty: u64,
 }
 
 pub trait TimeSource: Send + Sync {
     fn wall(&self) -> u64;
 
+    /// Counts time suspended and never steps. Slewed as the system clock is,
+    /// where the platform can, so only steps and pauses show between the two.
     fn monotonic(&self) -> u64;
+
+    /// Counts time suspended, at a rate no time service adjusts, within
+    /// 500 ppm of actual time. Never decreases. A value composed from several
+    /// reads may fall short of the clock at its last read by no more than the
+    /// time since its first, and exceeds it only across a suspend.
+    fn unslewed(&self) -> u64;
 
     fn moment(&self) -> Moment {
         let mut best = bracket(self);
@@ -42,12 +53,14 @@ pub trait TimeSource: Send + Sync {
 
 fn bracket(time: &(impl TimeSource + ?Sized)) -> Moment {
     let before = time.monotonic();
+    let unslewed = time.unslewed();
     let wall = time.wall();
     let after = time.monotonic();
     let uncertainty = after.saturating_sub(before);
     Moment {
         wall,
         monotonic: before + uncertainty / 2,
+        unslewed,
         uncertainty,
     }
 }
@@ -59,6 +72,10 @@ impl<T: TimeSource + ?Sized> TimeSource for Arc<T> {
 
     fn monotonic(&self) -> u64 {
         (**self).monotonic()
+    }
+
+    fn unslewed(&self) -> u64 {
+        (**self).unslewed()
     }
 }
 
@@ -72,23 +89,51 @@ impl TimeSource for OsTime {
 
     fn monotonic(&self) -> u64 {
         #[cfg(target_os = "linux")]
-        return boottime();
+        return clock(libc::CLOCK_BOOTTIME);
+        #[cfg(not(target_os = "linux"))]
+        return since_start();
+    }
+
+    fn unslewed(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        return raw_with_suspends();
         #[cfg(not(target_os = "linux"))]
         return since_start();
     }
 }
 
 #[cfg(target_os = "linux")]
+fn raw_with_suspends() -> u64 {
+    // Boottime before monotonic, so a gap between them only shortens the time
+    // suspended: the longest seen is never too long. Raw last, so the value is
+    // short of raw's read by no more than the time since the first.
+    static SUSPENDED: AtomicI64 = AtomicI64::new(i64::MIN);
+    let boottime = clock(libc::CLOCK_BOOTTIME);
+    let monotonic = clock(libc::CLOCK_MONOTONIC);
+    let raw = clock(libc::CLOCK_MONOTONIC_RAW);
+    // A time namespace's offsets can make it negative.
+    let read = boottime
+        .cast_signed()
+        .saturating_sub(monotonic.cast_signed());
+    let mut suspended = SUSPENDED.load(Relaxed);
+    // Writing on every read would contend across threads.
+    if read > suspended {
+        suspended = SUSPENDED.fetch_max(read, Relaxed).max(read);
+    }
+    raw.saturating_add_signed(suspended)
+}
+
+#[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,
-    reason = "std has no CLOCK_BOOTTIME, which counts time suspended"
+    reason = "std has neither CLOCK_BOOTTIME nor CLOCK_MONOTONIC_RAW"
 )]
-fn boottime() -> u64 {
+fn clock(id: libc::clockid_t) -> u64 {
     // SAFETY: `timespec` holds only integers, so all zeros is a valid value.
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     // SAFETY: `now` is a valid `timespec` for `clock_gettime` to write.
-    let failed = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
-    assert_eq!(failed, 0, "every supported kernel has CLOCK_BOOTTIME");
+    let failed = unsafe { libc::clock_gettime(id, &mut now) };
+    assert_eq!(failed, 0, "every supported kernel has these clocks");
     let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
     seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
@@ -98,7 +143,7 @@ fn boottime() -> u64 {
 fn since_start() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let since = START.get_or_init(Instant::now).elapsed();
-    u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    wall::saturate(since.as_nanos())
 }
 
 #[cfg(feature = "test-util")]
@@ -106,6 +151,7 @@ fn since_start() -> u64 {
 pub struct ManualTime {
     wall: AtomicU64,
     monotonic: AtomicU64,
+    unslewed: AtomicU64,
 }
 
 #[cfg(feature = "test-util")]
@@ -114,13 +160,21 @@ impl ManualTime {
         Self {
             wall: AtomicU64::new(wall),
             monotonic: AtomicU64::new(0),
+            unslewed: AtomicU64::new(0),
         }
     }
 
     pub fn advance(&self, by: Duration) {
-        let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
-        self.wall.fetch_add(by, Ordering::SeqCst);
-        self.monotonic.fetch_add(by, Ordering::SeqCst);
+        self.advance_slewed(by, by);
+    }
+
+    /// The unslewed clock counts `unslewed` while the system and monotonic
+    /// clocks, slewed, count `counted`.
+    pub fn advance_slewed(&self, unslewed: Duration, counted: Duration) {
+        let nanos = |by: Duration| wall::saturate(by.as_nanos());
+        self.wall.fetch_add(nanos(counted), Ordering::SeqCst);
+        self.monotonic.fetch_add(nanos(counted), Ordering::SeqCst);
+        self.unslewed.fetch_add(nanos(unslewed), Ordering::SeqCst);
     }
 
     pub fn step(&self, by: i64) {
@@ -136,6 +190,10 @@ impl TimeSource for ManualTime {
 
     fn monotonic(&self) -> u64 {
         self.monotonic.load(Ordering::SeqCst)
+    }
+
+    fn unslewed(&self) -> u64 {
+        self.unslewed.load(Ordering::SeqCst)
     }
 }
 
@@ -169,6 +227,10 @@ mod tests {
             1_000
         }
 
+        fn unslewed(&self) -> u64 {
+            0
+        }
+
         fn monotonic(&self) -> u64 {
             let mut script = self.0.lock();
             let next = script.as_mut().and_then(Vec::pop);
@@ -183,6 +245,7 @@ mod tests {
         Moment {
             wall: 1_000,
             monotonic,
+            unslewed: 0,
             uncertainty,
         }
     }
@@ -213,6 +276,28 @@ mod tests {
         let time = Scripted::new(&[50, 40]);
         assert_eq!(bracket(&time), moment(50, 0));
         assert_eq!(time.left(), Some(0));
+    }
+
+    struct Counting(AtomicU64);
+
+    impl TimeSource for Counting {
+        fn wall(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn monotonic(&self) -> u64 {
+            0
+        }
+
+        fn unslewed(&self) -> u64 {
+            self.0.fetch_add(10, Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn a_moment_reads_the_unslewed_clock_before_the_system_clock() {
+        let moment = bracket(&Counting(AtomicU64::new(100)));
+        assert_eq!((moment.unslewed, moment.wall), (100, 110));
     }
 
     fn nanos(elapsed: Duration) -> TestResult<u64> {
@@ -246,10 +331,59 @@ mod tests {
     }
 
     #[test]
+    fn the_os_unslewed_clock_advances_and_never_goes_backwards() -> TestResult {
+        let reads: Vec<_> = thread::scope(|scope| {
+            let read = || {
+                let mut last = OsTime.unslewed();
+                let first = last;
+                let started = Instant::now();
+                let mut backwards = 0;
+                while started.elapsed() < Duration::from_millis(50) {
+                    let next = OsTime.unslewed();
+                    backwards += u32::from(next < last);
+                    last = next;
+                }
+                (first, last, backwards)
+            };
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(read)).collect();
+            threads.into_iter().map(|thread| thread.join()).collect()
+        });
+        for read in reads {
+            let (first, last, backwards) = read.map_err(|_| "a reader panicked")?;
+            assert_eq!(backwards, 0);
+            // Half the time waited, so a slew of the host's `Instant` can't fail it.
+            assert!(
+                last - first >= nanos(Duration::from_millis(25))?,
+                "{first} {last}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_os_unslewed_clock_is_the_raw_clock_plus_the_time_suspended() {
+        let expected = || {
+            let suspended = clock(libc::CLOCK_BOOTTIME).cast_signed()
+                - clock(libc::CLOCK_MONOTONIC).cast_signed();
+            clock(libc::CLOCK_MONOTONIC_RAW).saturating_add_signed(suspended)
+        };
+        let before = expected();
+        let unslewed = OsTime.unslewed();
+        let after = expected();
+        let ms = 1_000_000;
+        assert!(
+            before <= unslewed + ms && unslewed <= after + ms,
+            "{before} {unslewed} {after}"
+        );
+    }
+
+    #[test]
     fn a_shared_source_reads_the_source() {
         let time = Arc::new(ManualTime::new(5));
         time.advance(Duration::from_nanos(3));
         assert_eq!((time.wall(), TimeSource::monotonic(&time)), (8, 3));
+        assert_eq!(TimeSource::unslewed(&time), 3);
     }
 
     #[test]
@@ -262,5 +396,11 @@ mod tests {
         assert_eq!((time.wall(), time.monotonic()), (1_075, 50));
         time.step(-75);
         assert_eq!((time.wall(), time.monotonic()), (1_000, 50));
+        assert_eq!(time.unslewed(), 50);
+        time.advance_slewed(Duration::from_nanos(12), Duration::from_nanos(11));
+        assert_eq!(
+            (time.wall(), time.monotonic(), time.unslewed()),
+            (1_011, 61, 62)
+        );
     }
 }

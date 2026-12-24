@@ -78,6 +78,7 @@ enum Answer {
     Ahead(i32),
     Kiss(&'static [u8; 4]),
     Leap(u8),
+    Off(i64),
 }
 
 fn counting(answers: Vec<Answer>) -> TestResult<(SocketAddr, Arc<AtomicUsize>)> {
@@ -119,6 +120,10 @@ fn reply(request: &[u8; 48], answer: Answer) -> [u8; 48] {
             reply[12..16].copy_from_slice(code);
         }
         Answer::Leap(indicator) => reply[0] |= indicator << 6,
+        Answer::Off(nanos) => {
+            let fraction = (i128::from(nanos) << 32) / i128::from(SECOND);
+            now = sent.wrapping_add_signed(fraction as i64);
+        }
     }
     reply[32..40].copy_from_slice(&now.to_be_bytes());
     reply[40..48].copy_from_slice(&now.to_be_bytes());
@@ -304,9 +309,14 @@ fn a_resync_adds_to_the_window_and_a_failed_one_keeps_it() -> TestResult {
 }
 
 #[test]
-fn a_resync_that_disagrees_is_a_drift_and_starts_the_window_over() -> TestResult {
-    let clock = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
+fn a_resync_that_disagrees_is_a_drift_until_one_that_agrees() -> TestResult {
+    let clock = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50, 50])?))?;
     reads_ahead(&clock, 0)?;
+    assert!(matches!(
+        clock.resync(),
+        Err(ClockError::Fault(ClockFault::Drifted))
+    ));
+    assert_eq!(clock.now(), Err(ClockFault::Drifted));
     assert!(matches!(
         clock.resync(),
         Err(ClockError::Fault(ClockFault::Drifted))
@@ -345,11 +355,12 @@ fn a_system_clock_over_ntp_refreshes_with_a_new_sample() -> TestResult {
     let ntp = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
     let clock = SystemClock::Ntp(ntp);
     reads_ahead(&clock, 0)?;
+    // The new sample is 50 s off the first, so the refresh reports a drift.
     assert!(matches!(
         clock.refresh(),
         Err(ClockError::Fault(ClockFault::Drifted))
     ));
-    reads_ahead(&clock, 50)?;
+    assert_eq!(clock.now(), Err(ClockFault::Drifted));
     Ok(())
 }
 
@@ -686,14 +697,12 @@ fn a_refresh_takes_a_sample_from_the_servers() -> TestResult {
         Refresh::refresh(&ntp),
         Err(ClockError::Fault(ClockFault::Drifted))
     ));
-    reads_ahead(&ntp, 50)?;
     let ntp = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
     let system = SystemClock::Ntp(ntp);
     assert!(matches!(
         Refresh::refresh(&system),
         Err(ClockError::Fault(ClockFault::Drifted))
     ));
-    reads_ahead(&system, 50)?;
     Ok(())
 }
 
@@ -908,7 +917,7 @@ fn stepping(
 }
 
 #[test]
-fn a_step_during_a_sync_moves_actual_time_with_the_monotonic_clock() -> TestResult {
+fn a_step_during_a_sync_moves_actual_time_with_the_unslewed_clock() -> TestResult {
     for by in [50_000_000, -50_000_000] {
         let actual = wall()?;
         let time = Arc::new(ManualTime::new(actual));
@@ -951,5 +960,116 @@ fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestRes
         clock.resync()?;
         assert!(clock.now().is_ok());
     }
+    Ok(())
+}
+
+// chrony corrects an offset by slewing `CLOCK_BOOTTIME` along with the system
+// clock, far past the drift limit, so samples must age on a clock it leaves
+// alone.
+struct Slewed {
+    start: u64,
+    time: Arc<ManualTime>,
+    clock: NtpClock<Arc<ManualTime>>,
+}
+
+impl Slewed {
+    /// Synced while the system clock is `error` ns ahead of actual time, with
+    /// servers that find it `later` ns ahead at each resync.
+    fn synced(error: i64, later: &[i64]) -> TestResult<Self> {
+        let start = wall()?;
+        let time = Arc::new(ManualTime::new(start.saturating_add_signed(error)));
+        let errors = std::iter::once(error).chain(later.iter().copied());
+        let answers = errors.map(|error| Answer::Off(-error)).collect();
+        let clock = NtpClock::sync_with(patient(counting_trio(answers)?), time.clone())?;
+        Ok(Self { start, time, clock })
+    }
+
+    fn pass(&self, actual: u64, ppm: i64) -> TestResult {
+        let counted = actual.saturating_add_signed(i64::try_from(actual)? * ppm / 1_000_000);
+        self.time
+            .advance_slewed(Duration::from_nanos(actual), Duration::from_nanos(counted));
+        Ok(())
+    }
+
+    fn holds(&self) -> TestResult {
+        let reading = self.clock.now()?;
+        let actual = self.start + self.time.unslewed();
+        assert!(
+            reading.earliest.0 <= actual && actual <= reading.latest.0,
+            "{actual} not in {reading:?}"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn a_reading_holds_actual_time_while_the_system_clock_is_slewed() -> TestResult {
+    // The system clock's error at the sync, and the slew that corrects it.
+    for (error, ppm, duration) in [
+        (30_000_000, -9_375, 3_200_000_000),
+        (100_000_000, -83_333, 1_200_000_000),
+        (-100_000_000, 83_333, 1_200_000_000),
+        (900_000_000, -83_333, 10_800_000_000),
+    ] {
+        let slewed = Slewed::synced(error, &[])?;
+        slewed.pass(duration, ppm)?;
+        slewed.holds()?;
+    }
+    Ok(())
+}
+
+// Aged on the slewed clock, the first sample still overlapped the next one
+// after a 50 ms slew, and the two met 8 ms short of actual time.
+#[test]
+fn a_resync_after_a_slew_holds_actual_time() -> TestResult {
+    for millis in [30_u64, 40, 50, 100] {
+        let error = millis * 1_000_000;
+        let slewed = Slewed::synced(error.cast_signed(), &[0])?;
+        slewed.pass(error * 12, -83_333)?;
+        slewed.pass(64 * SECOND - error * 12, 0)?;
+        slewed.holds()?;
+        slewed.clock.resync()?;
+        slewed.holds()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_slew_leaves_the_sample_age_and_the_measured_drift_alone() -> TestResult {
+    let slewed = Slewed::synced(100_000_000, &[100_000_000, 0])?;
+    slewed.pass(64 * SECOND, 0)?;
+    slewed.clock.resync()?;
+    slewed.pass(64 * SECOND, -1_562)?;
+    let age = slewed.clock.status().since_sample;
+    assert_eq!(age, Some(Duration::from_secs(64)));
+    slewed.clock.resync()?;
+    let measured = slewed.clock.status().drift.and_then(|drift| drift.measured);
+    assert!(
+        measured.is_some_and(|(low, high)| low <= 0 && 0 <= high),
+        "{measured:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_clock_measured_past_the_drift_limit_counts_each_faulting_read() -> TestResult {
+    let slewed = Slewed::synced(0, &[0])?;
+    let actual = Duration::from_secs(128);
+    slewed
+        .time
+        .advance_slewed(actual + actual * 8 / 10_000, actual);
+    let drifted = ClockError::Fault(ClockFault::Drifted);
+    let resynced = slewed.clock.resync().map_err(|error| error.to_string());
+    assert_eq!(resynced, Err(drifted.to_string()));
+    assert_eq!(slewed.clock.now(), Err(ClockFault::Drifted));
+    assert_eq!(slewed.clock.now(), Err(ClockFault::Drifted));
+    let status = slewed.clock.status();
+    assert_eq!(status.fault, Some(ClockFault::Drifted));
+    assert_eq!(status.faults.drifted, 3);
+    let measured = status.drift.and_then(|drift| drift.measured);
+    assert!(
+        measured.is_some_and(|(_, high)| high < -500_000),
+        "{measured:?}"
+    );
     Ok(())
 }

@@ -39,8 +39,8 @@ structure Answered (stamped : Aged.Moment) (τ : Int) (s : Sample) where
   measured : Sample
   measures : Ntp.sample x delay dispersion n = some measured
   valid : sent.Valid ∧ stamped.Valid
-  later : sent.monotonic ≤ stamped.monotonic
-  a5 : A5 (stamped.monotonic - sent.monotonic) (τ - τ₀)
+  later : sent.unslewed ≤ stamped.unslewed
+  a5 : A5 (stamped.unslewed - sent.unslewed) (τ - τ₀)
   fits : i64Min ≤ τ - stamped.wall ∧ τ - stamped.wall ≤ i64Max
   sample : s = Aged.aged measured sent stamped
 

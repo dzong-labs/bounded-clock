@@ -288,6 +288,7 @@ mod verification {
             moment: Moment {
                 wall: start,
                 monotonic: start,
+                unslewed: start,
                 uncertainty: kani::any::<u8>().into(),
             },
             carry,
@@ -299,6 +300,7 @@ mod verification {
         let now = Moment {
             wall: fits(i128::from(start + elapsed) + jump),
             monotonic: start + elapsed,
+            unslewed: start + elapsed,
             uncertainty,
         };
         let (_, advanced) = last.next(now);
@@ -480,6 +482,7 @@ mod tests {
         let moment = |monotonic: u64, error: u64| Moment {
             wall: actual_at(monotonic) + error,
             monotonic,
+            unslewed: monotonic,
             uncertainty: 0,
         };
         let mut last = Last {
