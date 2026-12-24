@@ -28,6 +28,8 @@ pub trait TimeSource: Send + Sync {
 
     /// Counts time suspended and never steps. Slewed as the system clock is,
     /// where the platform can, so only steps and pauses show between the two.
+    /// On Linux it must be: `LinuxClock` compares the two over its whole life,
+    /// and carries as a step whatever one gains on the other.
     fn monotonic(&self) -> u64;
 
     /// Counts time suspended, at a rate no time service adjusts, within
@@ -36,6 +38,9 @@ pub trait TimeSource: Send + Sync {
     /// time since its first, and exceeds it only across a suspend.
     fn unslewed(&self) -> u64;
 
+    /// The system clock's read must be within half of `uncertainty`, rounded
+    /// up, of `monotonic`, as the middle of two reads of the monotonic clock
+    /// around it that far apart is: `LinuxClock` carries a step by that.
     fn moment(&self) -> Moment {
         let mut best = bracket(self);
         for _ in 1..TRIES {

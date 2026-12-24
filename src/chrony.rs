@@ -17,8 +17,6 @@ const SUCCESS: u16 = 0;
 const TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SOURCES: u32 = 256;
 const SELECTED: u16 = 0;
-const COMBINED: u16 = 4;
-const SELECTABLE: u16 = 5;
 const UNSPECIFIED: u16 = 0;
 const INET4: u16 = 1;
 const RACED: ChronyError = ChronyError::Malformed("the sources changed while read");
@@ -140,15 +138,16 @@ impl Chrony {
             walked.push(address);
             let state = u16_at(&data, 24)?;
             synced |= state == SELECTED;
-            // chrony may combine an unreachable source it still deems
-            // selectable, and reselects without updating.
-            if u16_at(&data, 30)? == 0 && ![SELECTED, COMBINED, SELECTABLE].contains(&state) {
-                continue;
-            }
             let since_sample = u32_at(&data, 32)?;
             let stats = self.ask(&socket, SOURCESTATS, Some(index))?;
             if stats_address(&stats)? != address {
                 return Err(RACED);
+            }
+            // chrony keeps an offline source's samples, and can combine them
+            // once it answers, whatever it makes of the source until then. A
+            // negative age reads like the mark of no sample, so count them.
+            if u32_at(&stats, 24)? == 0 {
+                continue;
             }
             sources.push(Source {
                 address,
@@ -324,10 +323,10 @@ pub(crate) mod fake {
     pub(crate) struct Source {
         pub(crate) address: Address,
         pub(crate) state: u16,
-        pub(crate) reach: u16,
         pub(crate) since_sample: u32,
         pub(crate) span: u32,
         pub(crate) refclock: bool,
+        pub(crate) unsampled: bool,
     }
 
     #[derive(Clone, Default, Debug)]
@@ -415,7 +414,6 @@ pub(crate) mod fake {
                 let source = source?;
                 set(data, &source.address);
                 set(data + 24, &source.state.to_be_bytes());
-                set(data + 30, &source.reach.to_be_bytes());
                 set(data + 32, &source.since_sample.to_be_bytes());
             }
             _ if command == TRACKING.request => {
@@ -431,6 +429,7 @@ pub(crate) mod fake {
                 } else {
                     set(data + 4, &source.address);
                 }
+                set(data + 24, &u32::from(!source.unsampled).to_be_bytes());
                 set(data + 32, &source.span.to_be_bytes());
             }
         }
@@ -442,6 +441,9 @@ pub(crate) mod fake {
 mod tests {
     use super::fake::{Chronyd, Source, address, chronyd};
     use super::*;
+
+    const COMBINED: u16 = 4;
+    const SELECTABLE: u16 = 5;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -509,24 +511,25 @@ mod tests {
     }
 
     #[test]
-    fn a_report_names_every_source_chrony_could_combine_and_their_oldest_samples() -> TestResult {
-        let source = |last, state, reach, since_sample, span| Source {
+    fn a_report_names_every_source_with_samples_and_the_age_of_their_oldest() -> TestResult {
+        let source = |last, state, since_sample, span| Source {
             address: address(last),
             state,
-            reach,
             since_sample,
             span,
             refclock: last == 3,
+            unsampled: last == 7,
         };
         let (chrony, state) = chronyd(Chronyd {
             update: [1, 2, 3],
             sources: vec![
-                source(1, SELECTED, 0, 10, 300),
-                source(2, 1, 0, 5, 9_000),
-                source(3, COMBINED, 0, 30, 200),
-                source(4, SELECTABLE, 0, 40, 50),
-                source(5, 2, 1, 1, 2),
-                source(6, 3, 0, 1, 2),
+                source(1, SELECTED, 10, 300),
+                source(2, 1, 5, 9_000),
+                source(3, COMBINED, 30, 200),
+                source(4, SELECTABLE, 40, 50),
+                source(5, 2, 1, 2),
+                source(6, 3, 1, 2),
+                source(7, SELECTABLE, u32::MAX, 0),
             ],
             ..Chronyd::default()
         })?;
@@ -542,9 +545,11 @@ mod tests {
             named,
             vec![
                 (address(1), 310),
+                (address(2), 9_005),
                 (address(3), 230),
                 (address(4), 90),
-                (address(5), 3)
+                (address(5), 3),
+                (address(6), 3)
             ]
         );
         if let Ok(mut chronyd) = state.lock() {

@@ -5,19 +5,22 @@ import BoundedClock.Now
 
 `LinuxClock` reads the kernel's bound, which doesn't cover a step of the
 system clock the kernel wasn't told of (A6). Each reading compares the
-system clock with the monotonic clock since the last; `stepped` takes the
-divergence past both moments' uncertainty as a step, and `Carry` in
-`wall.rs` keeps it whole in the bound of every later reading. `settle` in
-`linux.rs` releases it once chrony has measured after the step: every
-sample of every source chrony combines postdates the latest step, and
-chrony has made a reference update since that was seen, resting only on
-sources that were checked. `wall::reading` turns the kernel's bound, widened
-by the carry and the uncertainty, into a reading.
+system clock with the monotonic clock since a reference moment, in
+`Reference` in `linux.rs`. A divergence past what both moments' uncertainties
+explain is a step: the most it can be is carried, by `Carry` in `wall.rs`,
+and the moment becomes the reference. A smaller one isn't carried; the
+reading widens by the most it can be, and the reference stays, until a
+moment sharp enough replaces it and carries that. `settle` releases the carry
+once chrony has measured after it: every sample of every source that has any
+postdates the latest carry, and chrony has made a reference update since that
+was seen, resting only on sources that were checked. `wall::reading` turns
+the kernel's bound, widened so, into a reading.
 
-That the kernel's bound covers the system clock's error once chrony's
-latest update rests only on samples taken after the last step is A12, and
-trusted. What's proved here is that the carry does what
-`docs/specs/clock.md` says of it.
+The system clock runs `d` ahead of the monotonic clock, which a time service
+slews with it, so only a step changes `d`. `run_covers` proves the widening
+covers how far `d` has moved since any earlier reference moment. That the
+kernel's bound covers the system clock's error but for that movement is A12,
+and trusted.
 -/
 
 namespace BoundedClock.Carry
@@ -42,16 +45,6 @@ def carried (c : Carry) : Int := c.steps
 def next (c : Carry) (size now : Int) : Carry :=
   if 0 < size then ⟨min u64Max (c.steps + size), now⟩ else c
 
-/-- A run of readings, each a step's size and the monotonic time. -/
-def run (c : Carry) : List (Int × Int) → Carry
-  | [] => c
-  | (size, now) :: rest => run (next c size now) rest
-
-private def ms : Int := 1000000
-
-example : carried (run start [(8 * ms, 0), (0, 10), (2 * ms, 20 * ms)]) = 10 * ms := by decide
-example : (run start [(8 * ms, 0), (0, 10), (2 * ms, 20 * ms)]).since = 20 * ms := by decide
-
 /-- At the reading that sees it, a step adds to what's carried, saturating at
 `u64::MAX`, and a reading with no step leaves it as it is. -/
 theorem next_carried {c : Carry} (v : c.Valid) {size : Int} (hs : 0 ≤ size) (now : Int) :
@@ -62,25 +55,14 @@ theorem next_carried {c : Carry} (v : c.Valid) {size : Int} (hs : 0 ≤ size) (n
   · rfl
   · omega
 
-/-- A step stays whole through any readings with no step. -/
-theorem held (c : Carry) {es : List (Int × Int)} (sizes : ∀ e ∈ es, e.1 = 0) : run c es = c := by
-  induction es generalizing c with
-  | nil => rfl
-  | cons e rest ih =>
-    obtain ⟨size, now⟩ := e
-    have hz : size = 0 := sizes _ List.mem_cons_self
-    subst hz
-    simp only [run, next, Int.lt_irrefl, ↓reduceIte]
-    exact ih c fun e he => sizes e (List.mem_cons_of_mem _ he)
-
-/-- A source chrony could combine, reachable or selectable, by address, and
-the age in seconds of its oldest sample: `since_sample` plus `span_seconds`. -/
+/-- A source with samples, by address, and the age in seconds of its oldest:
+`since_sample` plus `span_seconds`. -/
 structure Source where
   address : Nat
   oldest : Int
 
 /-- `chrony::Report`: the mark of chrony's latest reference update, whether
-it selects a source, and the sources it could combine. -/
+it selects a source, and the sources that have samples. -/
 structure Report where
   update : Int
   synced : Bool
@@ -97,13 +79,15 @@ structure Watch where
 
 def second : Int := 1000000000
 
+private def ms : Int := 1000000
+
 def slackSeconds : Int := 2
 
 /-- `READ_GAP`. -/
 def readGap : Int := 2 * second
 
-/-- chrony selects a source, and every sample of every source it could
-combine postdates a step `age` seconds old, with `slack` seconds to spare. -/
+/-- chrony selects a source, and every sample of every source that has any
+postdates a step `age` seconds old, with `slack` seconds to spare. -/
 def postdated (r : Report) (slack age : Int) : Bool :=
   r.synced && r.sources.all fun s => decide (s.oldest + slack < age)
 
@@ -163,7 +147,7 @@ theorem kept_true {c : Carry} {r : Report} {ended : Int} {w : Watch}
   exact ⟨h.1.1, h.1.2, h.2⟩
 
 /-- A12's rule: `settle` releases a carry only when chrony selects a source,
-every sample of every source it could combine postdates the latest step, and
+every sample of every source that has any postdates the latest step, and
 a watch begun after that step, before chrony's next reference update, whose
 last read began within `READ_GAP` of this one's end, had checked every one
 of those sources. -/
@@ -231,48 +215,309 @@ example : settle ⟨5 * ms, 0⟩ (some ⟨0, 10 * second, 100, [1]⟩) ⟨101, t
     (11 * second) (11 * second) =
     (⟨5 * ms, 0⟩, some ⟨0, 11 * second, 101, [1, 2]⟩) := by decide
 
-/-- `wall::stepped`: the divergence `wall::step` widens by, less both moments'
-uncertainty, when it's past that uncertainty; a jump's whole size. -/
-def stepped (j s : Int) : Int :=
-  match step j s 0 with
-  | some widen => let d := max 0 (widen - s); if s < d then d else 0
-  | none => max (clampI64 j) (-clampI64 j)
+/-- A `Moment`, as the step comparison reads it. -/
+structure Point where
+  wall : Int
+  monotonic : Int
+  uncertainty : Int
+  deriving DecidableEq
 
-theorem step_some {j s x w : Int} (h : step j s x = some w) : max j (-j) ≤ maxStep + s + x := by
-  unfold step at h
-  split at h
-  · cases h
-  · omega
+/-- `linux::Reference`: the moment readings are compared with, and the carry. -/
+structure Reference where
+  moment : Point
+  carry : Carry
+  deriving DecidableEq
 
-theorem stepped_nonneg (j s : Int) : 0 ≤ stepped j s := by
-  unfold stepped
+/-- `u64::div_ceil(2)`. -/
+def half (u : Int) : Int := (u + 1) / 2
+
+def fuzz (r n : Point) : Int := min u64Max (half r.uncertainty + half n.uncertainty)
+
+def sharperBy : Int := 10000
+
+/-- The new moment is sharp enough to replace the reference. -/
+def sharper (r n : Point) : Prop :=
+  min u64Max (min u64Max (n.uncertainty * 2) + sharperBy) < r.uncertainty
+
+instance (r n : Point) : Decidable (sharper r n) := by unfold sharper; infer_instance
+
+/-- The system clock's move against the monotonic clock since the reference. -/
+def jump (r n : Point) : Int := n.wall - r.wall - max 0 (n.monotonic - r.monotonic)
+
+/-- The most the system clock can have moved since the reference. -/
+def reach (r n : Point) : Int :=
+  min u64Max (min u64Max (max (jump r n) (-jump r n)) + fuzz r n)
+
+/-- The new moment is sharp enough, or the divergence past the fuzz. -/
+def replaced (r n : Point) : Prop := sharper r n ∨ fuzz r n < max (jump r n) (-jump r n)
+
+instance (r n : Point) : Decidable (replaced r n) := by unfold replaced; infer_instance
+
+/-- What `Reference::next` carries: nothing keeps the reference. -/
+def size (r n : Point) : Int := if replaced r n then reach r n else 0
+
+/-- `Reference::next`. -/
+def advance (t : Reference) (n : Point) : Reference :=
+  ⟨if replaced t.moment n then n else t.moment, next t.carry (size t.moment n) n.monotonic⟩
+
+/-- What the reading at `n` widens the kernel's bound by: the steps carried
+before it, and `reach`; `none` for `Jumped`. -/
+def widen (t : Reference) (n : Point) : Option Int :=
+  (step (jump t.moment n) (fuzz t.moment n) 0).map fun _ =>
+    min u64Max (carried t.carry + reach t.moment n)
+
+/-- `d` is how far the system clock was ahead of the monotonic clock when the
+moment read it, which it did within half the moment's uncertainty. -/
+def Near (n : Point) (d : Int) : Prop :=
+  0 ≤ n.uncertainty ∧ n.uncertainty ≤ u64Max ∧
+    n.wall - n.monotonic - d ≤ half n.uncertainty ∧ d - (n.wall - n.monotonic) ≤ half n.uncertainty
+
+instance (n : Point) (d : Int) : Decidable (Near n d) := by unfold Near; infer_instance
+
+/-- `x` is how far apart `a` and `b` are. -/
+def apart (a b : Int) : Int := max (a - b) (b - a)
+
+/-- The clock, and what it can't see: `d` at the reference's moment, and
+`past`, `d` at each reference moment since the last release. -/
+structure World where
+  clock : Reference
+  d : Int
+  past : List Int
+
+inductive Event where
+  /-- A reading, or a status, which keeps nothing and so isn't one. -/
+  | read (n : Point) (d : Int)
+  /-- The cross-check's widening, `Carry::covering`. -/
+  | raise (size now : Int)
+  /-- `settle` releasing the carry. -/
+  | release
+
+/-- A release forgets the reference moments before the current one: the
+hypothesis on chrony, that its estimate has by then taken in `d`'s movement
+up to the reference moment, and no further than a reference moment. -/
+def World.step (w : World) : Event → World
+  | .read n d =>
+    if replaced w.clock.moment n then ⟨advance w.clock n, d, d :: w.past⟩
+    else { w with clock := advance w.clock n }
+  | .raise s now => { w with clock := { w.clock with carry := next w.clock.carry s now } }
+  | .release => ⟨{ w.clock with carry := start }, w.d, [w.d]⟩
+
+def World.run (w : World) (es : List Event) : World := es.foldl World.step w
+
+/-- `State::new`. -/
+def prime (n : Point) (d : Int) : World := ⟨⟨n, start⟩, d, [d]⟩
+
+/-- Every moment reads the system clock as `Near` says, the monotonic clock
+never goes back, and the cross-check only raises the carry. -/
+def Honest : Int → List Event → Prop
+  | _, [] => True
+  | last, .read n d :: rest => Near n d ∧ last ≤ n.monotonic ∧ Honest n.monotonic rest
+  | last, .raise s _ :: rest => 0 ≤ s ∧ Honest last rest
+  | last, .release :: rest => Honest last rest
+
+structure Invariant (w : World) : Prop where
+  near : Near w.clock.moment w.d
+  valid : w.clock.carry.Valid
+  /-- The carry holds how far `d` has moved since each past reference. -/
+  within : ∀ a ∈ w.past, min i64Max (apart w.d a) ≤ w.clock.carry.steps
+
+theorem prime_invariant {n : Point} {d : Int} (h : Near n d) : Invariant (prime n d) := by
+  refine ⟨h, ?_, ?_⟩
+  · simp only [prime, start, Carry.Valid, u64Max]
+    omega
+  · intro a ha
+    simp only [prime, List.mem_singleton] at ha ⊢
+    subst ha
+    unfold apart start i64Max
+    dsimp only
+    omega
+
+theorem next_valid {c : Carry} (v : c.Valid) (s now : Int) :
+    (next c s now).Valid ∧ c.steps ≤ (next c s now).steps := by
+  unfold Carry.Valid u64Max at *
+  unfold next u64Max
   split
   · dsimp only
-    split <;> omega
+    omega
   · omega
 
-/-- `Last::next` and `LinuxClock::reading`: what a reading widens the
-kernel's bound by, from the carry before it, the system clock's jump `j`
-against the monotonic clock since the last reading, and both moments'
-uncertainty `s`; `none` for `Jumped`. -/
-def widen (c : Carry) (j s now : Int) : Option Int :=
-  (step j s 0).map fun _ => min u64Max (carried (next c (stepped j s) now) + s)
+theorem fuzz_nonneg {r n : Point} (hr : 0 ≤ r.uncertainty) (hn : 0 ≤ n.uncertainty) :
+    0 ≤ fuzz r n := by
+  unfold fuzz half u64Max
+  omega
 
-/-- A6, E20: a reading's widening covers both its own jump and every step
-still carried. A reading that doesn't fault has a widening within `MAX_BOUND`,
-since `assess` faults past it. -/
-theorem widen_covers {c : Carry} (v : c.Valid) {j s w : Int} (hs : 0 ≤ s ∧ s ≤ u64Max)
-    (now : Int) (h : widen c j s now = some w) (cap : w ≤ Now.maxBound) :
-    max j (-j) ≤ w ∧ carried c ≤ w := by
-  simp only [widen, Option.map_eq_some_iff] at h
-  obtain ⟨wd, hst, rfl⟩ := h
-  rw [next_carried v (stepped_nonneg j s)] at cap ⊢
-  have hwd := widen_eq hs.1 (by rw [Int.min_eq_right hs.2]; exact hst)
-  have := step_some hst
-  unfold Carry.Valid carried at *
-  simp only [stepped, hst] at cap ⊢
-  unfold Now.maxBound u64Max maxStep at *
+theorem size_nonneg {r n : Point} (hr : 0 ≤ r.uncertainty) (hn : 0 ≤ n.uncertainty) :
+    0 ≤ size r n := by
+  have hf := fuzz_nonneg hr hn
+  unfold size reach u64Max
   split <;> omega
+
+/-- `reach` is as far as `d` has moved since the reference. -/
+theorem reach_covers {r n : Point} {dr dn : Int} (hr : Near r dr) (hn : Near n dn)
+    (le : r.monotonic ≤ n.monotonic) : min i64Max (apart dn dr) ≤ reach r n := by
+  unfold Near half at hr hn
+  unfold apart reach jump fuzz half u64Max i64Max at *
+  omega
+
+theorem step_invariant {w : World} (inv : Invariant w) {e : Event} {rest : List Event}
+    (honest : Honest w.clock.moment.monotonic (e :: rest)) : Invariant (w.step e) := by
+  have v := inv.valid
+  cases e with
+  | read n d =>
+    obtain ⟨near, le, _⟩ := honest
+    have hs := size_nonneg (r := w.clock.moment) (n := n) inv.near.1 near.1
+    have raised := next_valid v (size w.clock.moment n) n.monotonic
+    simp only [World.step]
+    split
+    · rename_i h
+      have moved : (advance w.clock n).moment = n := by
+        unfold advance
+        exact ite_eq_left h
+      have carry : (advance w.clock n).carry.steps =
+          min u64Max (w.clock.carry.steps + reach w.clock.moment n) := by
+        have sized : size w.clock.moment n = reach w.clock.moment n := ite_eq_left h
+        rw [← sized]
+        exact next_carried inv.valid hs n.monotonic
+      have covers := reach_covers inv.near near le
+      refine ⟨by rw [moved]; exact near, by unfold advance; exact raised.1, ?_⟩
+      intro a mem
+      dsimp only at mem ⊢
+      rw [carry]
+      unfold Carry.Valid at v
+      rcases List.mem_cons.mp mem with rfl | mem
+      · unfold apart i64Max u64Max at *
+        omega
+      · have := inv.within a mem
+        unfold apart i64Max u64Max at *
+        omega
+    · rename_i h
+      have same : advance w.clock n = w.clock := by
+        have sized : size w.clock.moment n = 0 := ite_eq_right h
+        unfold advance next
+        rw [sized, ite_eq_right h]
+        rfl
+      rw [same]
+      exact inv
+  | raise s now =>
+    have raised := next_valid v s now
+    exact ⟨inv.near, raised.1, fun a ha => Int.le_trans (inv.within a ha) raised.2⟩
+  | release =>
+    refine ⟨inv.near, ?_, ?_⟩
+    · simp only [World.step, start, Carry.Valid, u64Max]
+      omega
+    · intro a ha
+      simp only [World.step, List.mem_singleton] at ha ⊢
+      subst ha
+      unfold apart start i64Max
+      dsimp only
+      omega
+
+theorem step_honest {w : World} {e : Event} {rest : List Event}
+    (honest : Honest w.clock.moment.monotonic (e :: rest)) :
+    Honest (w.step e).clock.moment.monotonic rest := by
+  have weaken : ∀ (es : List Event) (a b : Int), a ≤ b → Honest b es → Honest a es := by
+    intro es
+    induction es with
+    | nil => intros; trivial
+    | cons e es ih =>
+      intro a b le h
+      cases e with
+      | read n d => exact ⟨h.1, Int.le_trans le h.2.1, h.2.2⟩
+      | raise s now => exact ⟨h.1, ih a b le h.2⟩
+      | release => exact ih a b le h
+  cases e with
+  | read n d =>
+    obtain ⟨_, le, tail⟩ := honest
+    simp only [World.step]
+    split
+    · rename_i h
+      have moved : (advance w.clock n).moment = n := by
+        unfold advance
+        exact ite_eq_left h
+      dsimp only
+      rw [moved]
+      exact tail
+    · rename_i h
+      have same : (advance w.clock n).moment = w.clock.moment := by
+        unfold advance
+        exact ite_eq_right h
+      dsimp only
+      rw [same]
+      exact weaken _ _ _ le tail
+  | raise s now => exact honest.2
+  | release => exact honest
+
+theorem run_invariant {w : World} (inv : Invariant w) {es post : List Event}
+    (honest : Honest w.clock.moment.monotonic (es ++ post)) :
+    Invariant (w.run es) ∧ Honest (w.run es).clock.moment.monotonic post := by
+  induction es generalizing w with
+  | nil => exact ⟨inv, honest⟩
+  | cons e es ih => exact ih (step_invariant inv honest) (step_honest honest)
+
+/-- E20: a reading that doesn't fault widens the kernel's bound by at least
+what's carried and how far `d` has moved since the reference. `assess` faults
+a widening past `MAX_BOUND`. -/
+theorem widen_covers {w : World} (inv : Invariant w) {n : Point} {d x : Int} (near : Near n d)
+    (le : w.clock.moment.monotonic ≤ n.monotonic) (h : widen w.clock n = some x)
+    (cap : x ≤ Now.maxBound) {a : Int} (mem : a ∈ d :: w.past) : apart d a ≤ x := by
+  simp only [widen, Option.map_eq_some_iff] at h
+  obtain ⟨_, _, rfl⟩ := h
+  have v := inv.valid
+  unfold Carry.Valid at v
+  have covers := reach_covers inv.near near le
+  have self : 0 ≤ reach w.clock.moment n := by
+    have := fuzz_nonneg (r := w.clock.moment) (n := n) inv.near.1 near.1
+    unfold reach u64Max
+    omega
+  rcases List.mem_cons.mp mem with rfl | mem
+  · unfold apart carried u64Max at *
+    omega
+  · have := inv.within a mem
+    unfold apart carried Now.maxBound i64Max u64Max at *
+    omega
+
+/-- The step comparison, over any run of readings, replaced references and
+releases: a reading that doesn't fault widens the kernel's bound by at least
+how far the system clock has moved against the monotonic clock since any
+reference moment since the last release, its own included. -/
+theorem run_covers {m n : Point} {dm d x a : Int} {es : List Event} (start : Near m dm)
+    (honest : Honest m.monotonic (es ++ [.read n d]))
+    (h : widen ((prime m dm).run es).clock n = some x) (cap : x ≤ Now.maxBound)
+    (mem : a ∈ d :: ((prime m dm).run es).past) : apart d a ≤ x := by
+  obtain ⟨inv, near, le, _⟩ := run_invariant (w := prime m dm) (prime_invariant start)
+    (es := es) (post := [.read n d]) honest
+  exact widen_covers inv near le h cap mem
+
+private def primed : Point := ⟨0, 0, 8 * ms⟩
+private def sharp : Point := ⟨second, second, 100⟩
+private def stepped5 : Point := ⟨2 * second + 5 * ms, 2 * second, 100⟩
+private def later : Point := ⟨3 * second + 5 * ms, 3 * second, 100⟩
+private def history : List Event :=
+  [.read sharp 0, .read stepped5 (5 * ms), .release, .read later (5 * ms)]
+
+/-- A run that meets every hypothesis: a clock primed on a fuzzy moment
+replaces it with a sharp one, carrying its fuzz, then carries a 5 ms step,
+releases both, and reads. -/
+theorem a_run_with_a_replacement_a_step_and_a_release :
+    Near primed 0 ∧ Honest primed.monotonic (history ++ [.read later (5 * ms)]) ∧
+      ((prime primed 0).run [.read sharp 0]).clock.carry.steps = 4000050 ∧
+      ((prime primed 0).run [.read sharp 0, .read stepped5 (5 * ms)]).clock.carry.steps =
+        9000150 ∧
+      ((prime primed 0).run history).past = [5 * ms] ∧
+      widen ((prime primed 0).run history).clock later = some 100 := by
+  refine ⟨by decide, ?_, by decide, by decide, by decide, by decide⟩
+  simp only [history, List.cons_append, List.nil_append, Honest]
+  decide
+
+/-- The known limitation, E53 in `docs/assume-guarantee.md`: a step no
+reading sees, which chrony takes in and a later step undoes, is missed. `d`
+returns to where the reference has it, so nothing widens, while chrony's
+estimate stands 5 ms off, at no reference moment. -/
+theorem unseen_step_undone_is_missed :
+    ∃ (m n : Point) (d a x : Int), Near m d ∧ Near n d ∧ m.monotonic ≤ n.monotonic ∧
+      widen (prime m d).clock n = some x ∧ a ∉ d :: (prime m d).past ∧ x < apart d a :=
+  ⟨⟨0, 0, 0⟩, ⟨second, second, 0⟩, 0, 5 * ms, 0, by decide, by decide, by decide, by decide,
+    by decide, by decide⟩
 
 /-- `wall::reading`. -/
 def reading (at' bound : Int) : Option Span :=

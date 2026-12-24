@@ -19,8 +19,8 @@ const PHASE_LIMIT_MICROS: u64 = 16_000_000;
 // taken before a step back by the stepped clock, so it looks younger.
 const SLACK_SECONDS: u64 = 2;
 
-// A source chrony combines at an update is reachable or selectable at a
-// read this close to it, unless polled eight times in this span.
+// chrony resets an NTP source it replaces only after eight unanswered polls,
+// so none is combined and then reset between reads this close together.
 // A refresher reads a second after its last read ends, so two reads together
 // must take under about a second.
 const READ_GAP: u64 = 2 * SECOND;
@@ -39,38 +39,63 @@ pub struct LinuxClock<T = OsTime> {
 
 const SLEWED_TOGETHER: u64 = 0;
 
+// Each replacement of the reference carries, so the jitter of a clock read
+// mustn't cause one.
+const SHARPER_BY: u64 = 10_000;
+
+// Against a wide reference, the first sharp reading would replace it and carry.
+const REFERENCE_MOMENTS: usize = 8;
+
 type Kernel = (c_int, c_int, c_long);
 
 #[derive(Clone, Copy)]
 struct Advanced {
-    slack: Result<u64, ClockFault>,
+    step: Result<(), ClockFault>,
+    widening: u64,
     carried: u64,
 }
 
 impl Advanced {
     fn reading(self, kernel: Kernel, wall: u64) -> Result<Reading, ClockFault> {
-        raw(kernel, self.carried.saturating_add(self.slack?), wall)
+        self.step?;
+        raw(kernel, self.widening, wall)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Last {
+struct Reference {
     moment: Moment,
     carry: Carry,
 }
 
-impl Last {
+impl Reference {
     fn next(self, now: Moment) -> (Self, Advanced) {
         let moved = i128::from(now.wall) - i128::from(self.moment.wall);
         let elapsed = Duration::from_nanos(now.monotonic.saturating_sub(self.moment.monotonic));
-        let slack = self.moment.uncertainty.saturating_add(now.uncertainty);
-        let step = wall::step(moved - wall::nanos(elapsed), slack, SLEWED_TOGETHER);
-        let carry = self.carry.next(wall::stepped(step, slack), now.monotonic);
+        // A moment reads the system clock within half its uncertainty of the
+        // middle.
+        let fuzz = self
+            .moment
+            .uncertainty
+            .div_ceil(2)
+            .saturating_add(now.uncertainty.div_ceil(2));
+        let divergence = moved - wall::nanos(elapsed);
+        let size = divergence.unsigned_abs();
+        let reach = wall::saturate(size).saturating_add(fuzz);
+        let sharper =
+            self.moment.uncertainty > now.uncertainty.saturating_mul(2).saturating_add(SHARPER_BY);
+        // Against a new reference, what hid against the old one is carried.
+        let (moment, carry) = if sharper || size > u128::from(fuzz) {
+            (now, self.carry.next(reach, now.monotonic))
+        } else {
+            (self.moment, self.carry)
+        };
         let advanced = Advanced {
-            slack: step.map(|_| slack),
+            step: wall::step(divergence, fuzz, SLEWED_TOGETHER).map(drop),
+            widening: self.carry.steps().saturating_add(reach),
             carried: carry.steps(),
         };
-        (Self { moment: now, carry }, advanced)
+        (Self { moment, carry }, advanced)
     }
 }
 
@@ -84,7 +109,7 @@ struct Watch {
 
 #[derive(Debug)]
 struct State {
-    last: Last,
+    reference: Reference,
     watch: Option<Watch>,
     unreachable_since: Option<u64>,
     floor: Floor,
@@ -93,7 +118,7 @@ struct State {
 impl State {
     fn new(moment: Moment) -> Self {
         Self {
-            last: Last {
+            reference: Reference {
                 moment,
                 carry: Carry::default(),
             },
@@ -109,8 +134,8 @@ impl State {
     }
 
     fn unfloored(&mut self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
-        let (next, advanced) = self.last.next(now);
-        self.last = next;
+        let (next, advanced) = self.reference.next(now);
+        self.reference = next;
         advanced.reading(kernel, now.wall)
     }
 
@@ -118,8 +143,8 @@ impl State {
     // about.
     fn widen(&mut self, (state, _, maxerror): Kernel, over: Reading, now: Moment) {
         let margin = bound(state, maxerror).saturating_add(now.uncertainty);
-        let carry = self.last.carry;
-        self.last.carry = carry.covering(over, now.wall, margin, now.monotonic);
+        let carry = self.reference.carry;
+        self.reference.carry = carry.covering(over, now.wall, margin, now.monotonic);
     }
 }
 
@@ -191,7 +216,11 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     fn new(time: T, chrony: Chrony) -> Self {
-        let state = Mutex::new(State::new(time.moment()));
+        let sharpest = std::iter::repeat_with(|| time.moment())
+            .take(REFERENCE_MOMENTS)
+            .min_by_key(|moment| moment.uncertainty)
+            .unwrap_or_else(|| time.moment());
+        let state = Mutex::new(State::new(sharpest));
         Self {
             time,
             state,
@@ -203,21 +232,15 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     pub fn status(&self) -> ClockStatus {
-        let (last, floor, unreachable_since) = {
+        let (reference, floor, unreachable_since) = {
             let state = self.state.lock();
-            (state.last, state.floor, state.unreachable_since)
+            (state.reference, state.floor, state.unreachable_since)
         };
         let kernel = (self.kernel)();
         let now = self.time.moment();
-        let (_, advanced) = last.next(now);
+        let (_, advanced) = reference.next(now);
         // A jump is the next reading's to report.
-        let calm = Advanced {
-            slack: Ok(advanced.slack.unwrap_or_default()),
-            ..advanced
-        };
-        let reading = calm
-            .reading(kernel, now.wall)
-            .and_then(|raw| floor.peek(raw));
+        let reading = raw(kernel, advanced.widening, now.wall).and_then(|raw| floor.peek(raw));
         let monotonic = self.time.monotonic();
         ClockStatus {
             carried: Some(advanced.carried),
@@ -229,7 +252,7 @@ impl<T: TimeSource> LinuxClock<T> {
     pub fn refresh(&self) -> Result<(), ClockError> {
         let _refreshing = self.refreshing.lock();
         let started = self.time.monotonic();
-        let held = self.state.lock().last.carry.steps() > 0;
+        let held = self.state.lock().reference.carry.steps() > 0;
         let read = if held {
             self.chrony.report().map(Some)
         } else {
@@ -247,15 +270,15 @@ impl<T: TimeSource> LinuxClock<T> {
         };
         state.unreachable_since = None;
         if let Some(report) = report {
-            (state.last.carry, state.watch) =
-                settle(state.last.carry, watch, &report, started, ended);
+            (state.reference.carry, state.watch) =
+                settle(state.reference.carry, watch, &report, started, ended);
         }
         Ok(())
     }
 
     pub fn refresh_interval(&self) -> Duration {
         let state = self.state.lock();
-        if state.last.carry.steps() > 0 && state.unreachable_since.is_none() {
+        if state.reference.carry.steps() > 0 && state.unreachable_since.is_none() {
             crate::HELD_POLL
         } else {
             crate::POLL
@@ -281,11 +304,11 @@ impl<T: TimeSource> Primary for LinuxClock<T> {
     }
 
     fn peek(&self, kernel: Kernel, now: Moment) -> Peeked {
-        let (last, unreachable_since) = {
+        let (reference, unreachable_since) = {
             let state = self.state.lock();
-            (state.last, state.unreachable_since)
+            (state.reference, state.unreachable_since)
         };
-        let (_, advanced) = last.next(now);
+        let (_, advanced) = reference.next(now);
         Peeked {
             reading: advanced.reading(kernel, now.wall),
             carried: advanced.carried,
@@ -363,40 +386,59 @@ mod verification {
     use crate::wall::verification::{fits, near};
 
     #[kani::proof]
-    fn a_reading_widens_by_its_jump_and_the_carry() {
+    fn a_reading_compared_with_the_reference_matches_the_model() {
+        const MAX: i128 = u64::MAX as i128;
         let start = 1u64 << 62;
-        let carried: u64 = kani::any::<u32>().into();
-        let carry = Carry::default().next(carried, start);
-        let last = Last {
+        let held: u64 = if kani::any() {
+            kani::any::<u32>().into()
+        } else {
+            u64::MAX - u64::from(kani::any::<u8>())
+        };
+        let reference = Reference {
             moment: Moment {
-                wall: start,
+                wall: if kani::any() { start } else { u64::MAX },
                 monotonic: start,
                 unslewed: start,
-                uncertainty: kani::any::<u8>().into(),
+                uncertainty: fits(near([128, 10_128, MAX])),
             },
-            carry,
+            carry: Carry::default().next(held, start),
         };
-        let uncertainty: u64 = kani::any::<u8>().into();
-        let slack = i128::from(last.moment.uncertainty) + i128::from(uncertainty);
         let elapsed: u64 = if kani::any() { 64_000_000_000 } else { 0 };
-        let jump = if kani::any() { 1 } else { -1 } * near([0, 10_000_000]);
+        let uncertainty: u64 = fits(near([128, MAX]));
+        let half = |u: u64| (i128::from(u) + 1) / 2;
+        let fuzz = (half(reference.moment.uncertainty) + half(uncertainty)).min(MAX);
+        let step = 10_000_000;
+        let origin = i128::from(reference.moment.wall) + i128::from(elapsed);
+        let jump = near([-step - fuzz, -fuzz, 0, fuzz, step + fuzz, -origin]);
         let now = Moment {
-            wall: fits(i128::from(start + elapsed) + jump),
+            wall: fits(origin + jump),
             monotonic: start + elapsed,
             unslewed: start + elapsed,
             uncertainty,
         };
-        let (_, advanced) = last.next(now);
-        let Ok(slack_ok) = advanced.slack else {
-            assert!(jump.abs() > 10_000_000 + slack);
-            return;
+        let (next, advanced) = reference.next(now);
+
+        let reach = (jump.abs().min(MAX) + fuzz).min(MAX);
+        let widening = (i128::from(held) + reach).min(MAX);
+        let jumped = jump.abs() > step + fuzz;
+        let sharper = i128::from(reference.moment.uncertainty)
+            > (2 * i128::from(uncertainty) + 10_000).min(MAX);
+        let replaced = sharper || jump.abs() > fuzz;
+        let carried = if replaced { widening } else { i128::from(held) };
+        assert_eq!(i128::from(advanced.widening), widening);
+        assert_eq!(i128::from(advanced.carried), carried);
+        assert_eq!(next.carry.steps(), advanced.carried);
+        let kept = if replaced { now } else { reference.moment };
+        assert_eq!(next.moment, kept);
+        assert_eq!(advanced.step.is_err(), jumped);
+
+        let within = |u: u64| {
+            let ns: i128 = kani::any();
+            kani::assume(-half(u) <= ns && ns <= half(u));
+            ns
         };
-        assert_eq!(i128::from(slack_ok), slack);
-        let widen = advanced.carried.saturating_add(slack_ok);
-        if widen <= MAX_BOUND {
-            assert!(jump.unsigned_abs() <= u128::from(widen));
-            assert!(last.carry.steps() <= widen);
-        }
+        let moved = jump - (within(uncertainty) - within(reference.moment.uncertainty));
+        assert!((moved.abs() + i128::from(held)).min(MAX) <= widening);
     }
 }
 
@@ -405,6 +447,8 @@ mod tests {
     use super::*;
 
     use std::sync::Arc;
+
+    use proptest::prelude::*;
 
     use crate::{
         CrossCheckClock, ManualTime, NtpClock, Refresh, Servers, SystemClock,
@@ -430,6 +474,16 @@ mod tests {
 
     const MS: u64 = 1_000_000;
     const START: u64 = 1_766_000_000 * SECOND;
+    const NONSELECTABLE: u16 = 1;
+
+    fn moment(monotonic: u64, wall: u64, uncertainty: u64) -> Moment {
+        Moment {
+            wall,
+            monotonic,
+            unslewed: monotonic,
+            uncertainty,
+        }
+    }
 
     #[test]
     fn a_clock_is_synchronized_unless_the_kernel_says_otherwise() {
@@ -565,13 +619,7 @@ mod tests {
             written_at: 0,
         };
         chrony.sources_c_src_update_status_synced_unselected(&mut kernel, 0);
-        let moment = |monotonic: u64, error: u64| Moment {
-            wall: actual_at(monotonic) + error,
-            monotonic,
-            unslewed: monotonic,
-            uncertainty: 0,
-        };
-        let mut state = State::new(moment(0, 0));
+        let mut state = State::new(moment(0, actual_at(0), 0));
         let stepped_at = 2 * SECOND + 500 * MS;
         let source_b_packet_at = 10 * SECOND + 500 * MS;
         let source_c_packet_at = 26 * SECOND + 500 * MS;
@@ -587,7 +635,8 @@ mod tests {
                 }
             }
             let error = if now > stepped_at { step } else { 0 };
-            match state.read(kernel.adjtimex_read(now), moment(now, error)) {
+            let seen = moment(now, actual_at(now) + error, 0);
+            match state.read(kernel.adjtimex_read(now), seen) {
                 Ok(reading) => {
                     let actual = actual_at(now);
                     let by = reading.earliest.0.saturating_sub(actual)
@@ -605,20 +654,94 @@ mod tests {
     }
 
     #[test]
+    fn a_step_is_covered_after_the_reading_that_saw_it() -> TestResult {
+        let cases = [(5 * MS, 8 * MS, 0, 0), (9 * MS, 2 * MS, MS, MS)];
+        for (step, uncertainty, after, before) in cases {
+            let mut kernel = kernel::Ntp {
+                status: libc::STA_PLL,
+                time_maxerror: 300,
+                written_at: 0,
+            };
+            let mut state = State::new(moment(0, START + after, uncertainty));
+            // The step clears the kernel's state, and chrony, which hasn't
+            // measured it, writes its old bound back.
+            kernel.ntp_clear(MS);
+            kernel.adjtimex_mod_status_maxerror(libc::STA_PLL, 300, 2 * MS);
+            for (now, wall, uncertainty) in [
+                (SECOND, START + SECOND - before + step, uncertainty),
+                (2 * SECOND, START + 2 * SECOND + step, 0),
+                (3 * SECOND, START + 3 * SECOND + step, 0),
+            ] {
+                let reading =
+                    state.read(kernel.adjtimex_read(now), moment(now, wall, uncertainty))?;
+                let actual = START + now;
+                assert!(
+                    reading.earliest.0 <= actual && actual <= reading.latest.0,
+                    "{step} {now} {reading:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reference_is_replaced_only_by_a_clearly_sharper_moment() {
+        let at = |uncertainty| moment(0, START, uncertainty);
+        let moved = |reference: u64, now: u64, step: u64| {
+            let seen = moment(0, START + step, now);
+            let (next, advanced) = State::new(at(reference)).reference.next(seen);
+            (next.moment.uncertainty, advanced.carried, advanced.widening)
+        };
+        let against = |reference, now| moved(reference, now, 0);
+        // Each moment's half rounds up, as its middle rounds down.
+        assert_eq!(against(10_202, 101), (10_202, 0, 5_101 + 51));
+        assert_eq!(against(10_203, 101), (101, 5_102 + 51, 5_102 + 51));
+        assert_eq!(against(900, 40), (900, 0, 470));
+        assert_eq!(moved(900, 40, 470), (900, 0, 940));
+        assert_eq!(moved(900, 40, 471), (40, 941, 941));
+    }
+
+    struct Widths(Mutex<Vec<u64>>);
+
+    impl TimeSource for Widths {
+        fn wall(&self) -> u64 {
+            START
+        }
+
+        fn monotonic(&self) -> u64 {
+            0
+        }
+
+        fn unslewed(&self) -> u64 {
+            0
+        }
+
+        fn moment(&self) -> Moment {
+            moment(0, START, self.0.lock().pop().unwrap_or(200))
+        }
+    }
+
+    #[test]
+    fn a_clock_is_built_on_the_sharpest_of_several_moments() -> TestResult {
+        let wide = 40_000;
+        let widths = vec![wide, wide, wide, wide, wide, 200, wide, wide];
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let clock = LinuxClock::new(Widths(Mutex::new(widths)), chrony);
+        assert_eq!(clock.state.lock().reference.moment.uncertainty, 200);
+        assert_eq!(clock.status().carried, Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn earliest_holds_as_the_kernel_grows_its_bound_each_second() -> TestResult {
         let kernel = kernel::Ntp {
             status: libc::STA_PLL,
             time_maxerror: 300,
             written_at: 0,
         };
-        let moment = |monotonic: u64| Moment {
-            wall: START + monotonic,
-            monotonic,
-            unslewed: monotonic,
-            uncertainty: 0,
-        };
-        let mut state = State::new(moment(0));
-        let mut read = |now: u64| state.read(kernel.adjtimex_read(now), moment(now));
+        let at = |monotonic: u64| moment(monotonic, START + monotonic, 0);
+        let mut state = State::new(at(0));
+        let mut read = |now: u64| state.read(kernel.adjtimex_read(now), at(now));
         let before = read(SECOND - 1_000)?;
         let after = read(SECOND)?;
         assert!(after.earliest >= before.earliest, "{before:?} {after:?}");
@@ -627,16 +750,10 @@ mod tests {
 
     #[test]
     fn earliest_holds_across_a_step_back_of_the_system_clock() -> TestResult {
-        let moment = |monotonic: u64, wall: u64| Moment {
-            wall,
-            monotonic,
-            unslewed: monotonic,
-            uncertainty: 0,
-        };
-        let mut state = State::new(moment(0, START + 5 * MS));
+        let mut state = State::new(moment(0, START + 5 * MS, 0));
         let mut read = |now| state.read((libc::TIME_OK, 0, 6_000), now);
-        let before = read(moment(MS, START + 6 * MS))?;
-        let after = read(moment(2 * MS, START + 2 * MS))?;
+        let before = read(moment(MS, START + 6 * MS, 0))?;
+        let after = read(moment(2 * MS, START + 2 * MS, 0))?;
         assert!(after.earliest >= before.earliest, "{before:?} {after:?}");
         Ok(())
     }
@@ -687,7 +804,7 @@ mod tests {
         let clock = built(&time, chrony);
         time.step(-5_000_000);
         assert_eq!(clock.status().carried, Some(5_000_000));
-        assert_eq!(clock.state.lock().last.carry.steps(), 0);
+        assert_eq!(clock.state.lock().reference.carry.steps(), 0);
         Ok(())
     }
 
@@ -925,6 +1042,43 @@ mod tests {
     }
 
     #[test]
+    fn an_offline_sources_old_samples_hold_the_carry() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        // Source 2 answered until before the step, and chrony no longer deems
+        // it selectable, but keeps its samples for when it answers again.
+        let sources = |since_sample, update| Chronyd {
+            sources: vec![
+                fake::Source {
+                    address: fake::address(1),
+                    since_sample,
+                    ..fake::Source::default()
+                },
+                fake::Source {
+                    address: fake::address(2),
+                    state: NONSELECTABLE,
+                    since_sample: 600,
+                    ..fake::Source::default()
+                },
+            ],
+            update: [0, 0, update],
+            ..Chronyd::default()
+        };
+        let (chrony, state) = chronyd(sources(0, 100))?;
+        let clock = built(&time, chrony);
+        time.step(5_000_000);
+        let _ = clock.now();
+        time.advance(Duration::from_secs(10));
+        for update in [100, 110] {
+            if let Ok(mut chronyd) = state.lock() {
+                *chronyd = sources(3, update);
+            }
+            clock.refresh()?;
+        }
+        assert_eq!(clock.status().carried, Some(5 * MS));
+        Ok(())
+    }
+
+    #[test]
     fn an_unreachable_chrony_holds_the_carry_and_says_since_when() -> TestResult {
         let time = Arc::new(ManualTime::new(START));
         let (chrony, state) = chronyd(Chronyd {
@@ -1106,17 +1260,11 @@ mod tests {
 
     #[test]
     fn a_widening_reaches_the_far_edge_and_the_kernels_bound() {
-        let moment = |monotonic| Moment {
-            wall: START,
-            monotonic,
-            unslewed: monotonic,
-            uncertainty: 2,
-        };
-        let mut state = State::new(moment(0));
+        let mut state = State::new(moment(0, START, 2));
         let margin = 1_000_002;
         let mut widen = |early, late, at| {
-            state.widen(synced(), span(early, late), moment(at));
-            (state.last.carry.steps(), state.last.carry.since())
+            state.widen(synced(), span(early, late), moment(at, START, 2));
+            (state.reference.carry.steps(), state.reference.carry.since())
         };
         assert_eq!(widen(START - 3, START + 9, 1), (margin + 9, 1));
         // Already reached, so the release watch isn't restarted.
@@ -1163,5 +1311,75 @@ mod tests {
             Err(ClockError::NoServers)
         ));
         Ok(())
+    }
+
+    #[derive(Clone, Debug)]
+    enum Event {
+        Read(u64, f64, f64),
+        Step(i64),
+        Measure(prop::sample::Index),
+        Release,
+    }
+
+    fn events() -> impl Strategy<Value = Vec<Event>> {
+        let uncertainty = prop_oneof![0u64..2, 0u64..400, 0u64..30_000, 0..8 * MS];
+        let step = 12 * MS.cast_signed();
+        let event = prop_oneof![
+            4 => (uncertainty, -1.0..=1.0f64, -1.0..=1.0f64)
+                .prop_map(|(u, at, error)| Event::Read(u, at, error)),
+            2 => prop_oneof![-600..600i64, -step..step].prop_map(Event::Step),
+            1 => any::<prop::sample::Index>().prop_map(Event::Measure),
+            1 => Just(Event::Release),
+        ];
+        proptest::collection::vec(event, 1..40)
+    }
+
+    proptest! {
+        // `Carry.run_covers`: the system clock is off by how far it has moved
+        // since a reference moment chrony has taken in, and by the kernel's
+        // own error, which its bound covers.
+        #[test]
+        fn a_reading_contains_actual_time_across_steps_and_releases(events in events()) {
+            const MAXERROR: u64 = 300_000;
+            let at_offset = |monotonic: u64, offset: i64, uncertainty| {
+                let wall = (START + monotonic).wrapping_add_signed(offset);
+                moment(monotonic, wall, uncertainty)
+            };
+            let kernel = (libc::TIME_OK, 0, 300);
+            let mut state = State::new(at_offset(0, 0, 0));
+            let (mut offset, mut referenced, mut measured) = (0i64, 0i64, 0i64);
+            let mut past = vec![0i64];
+            let mut monotonic = 0;
+            for event in events {
+                match event {
+                    Event::Step(by) => offset += by,
+                    Event::Measure(which) => measured = *which.get(&past),
+                    Event::Release => {
+                        state.reference.carry = Carry::default();
+                        measured = referenced;
+                        past = vec![referenced];
+                    }
+                    Event::Read(uncertainty, at, error) => {
+                        monotonic += SECOND;
+                        let at = (at * uncertainty.div_ceil(2) as f64) as i64;
+                        let now = at_offset(monotonic, offset + at, uncertainty);
+                        let raw = state.unfloored(kernel, now);
+                        if state.reference.moment == now {
+                            referenced = offset;
+                            past.push(offset);
+                        }
+                        let error = (error * MAXERROR as f64) as i64;
+                        let wrong = offset - measured + error;
+                        let actual = now.wall.wrapping_add_signed(-wrong);
+                        if let Ok(reading) = raw {
+                            prop_assert!(
+                                reading.earliest.0 <= actual && actual <= reading.latest.0,
+                                "{reading:?} {actual}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
