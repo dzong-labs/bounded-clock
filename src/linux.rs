@@ -173,17 +173,17 @@ fn settle(
 }
 
 impl LinuxClock {
-    pub fn detect() -> Result<Self, ClockError> {
-        Self::detect_with(OsTime)
+    pub fn prime() -> Result<Self, ClockError> {
+        Self::prime_with(OsTime)
     }
 }
 
 impl<T: TimeSource> LinuxClock<T> {
-    pub fn detect_with(time: T) -> Result<Self, ClockError> {
-        Self::detect_from(time, Chrony::local())
+    pub fn prime_with(time: T) -> Result<Self, ClockError> {
+        Self::prime_from(time, Chrony::local())
     }
 
-    fn detect_from(time: T, chrony: Chrony) -> Result<Self, ClockError> {
+    fn prime_from(time: T, chrony: Chrony) -> Result<Self, ClockError> {
         chrony.tracking()?;
         let (state, status, maxerror) = read();
         assess(state, status, maxerror, 0)?;
@@ -419,9 +419,9 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-    fn detected(time: &Arc<ManualTime>) -> TestResult<Option<LinuxClock<Arc<ManualTime>>>> {
+    fn primed(time: &Arc<ManualTime>) -> TestResult<Option<LinuxClock<Arc<ManualTime>>>> {
         let (chrony, _) = chronyd(Chronyd::default())?;
-        Ok(LinuxClock::detect_from(time.clone(), chrony).ok())
+        Ok(LinuxClock::prime_from(time.clone(), chrony).ok())
     }
 
     fn built(time: &Arc<ManualTime>, chrony: Chrony) -> LinuxClock<Arc<ManualTime>> {
@@ -642,9 +642,9 @@ mod tests {
     }
 
     #[test]
-    fn a_detected_clock_behind_its_floor_faults_until_it_catches_up() -> TestResult {
+    fn a_primed_clock_behind_its_floor_faults_until_it_catches_up() -> TestResult {
         let time = Arc::new(ManualTime::new(wall::wall_nanos()));
-        if let Some(clock) = detected(&time)? {
+        if let Some(clock) = primed(&time)? {
             let ahead = time.wall() + 2 * SECOND;
             let mut floor = Floor::default();
             floor.hold(span(ahead, ahead))?;
@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn a_status_widens_by_a_step_not_yet_read_and_leaves_the_floor_alone() -> TestResult {
         let time = Arc::new(ManualTime::new(wall::wall_nanos()));
-        if let Some(clock) = detected(&time)? {
+        if let Some(clock) = primed(&time)? {
             clock.status();
             assert_eq!(clock.state.lock().floor, Floor::default());
             let latest = clock.now()?.latest.0;
@@ -692,9 +692,9 @@ mod tests {
     }
 
     #[test]
-    fn a_detected_clocks_earliest_holds_across_a_step() -> TestResult {
+    fn a_primed_clocks_earliest_holds_across_a_step() -> TestResult {
         let time = Arc::new(ManualTime::new(wall::wall_nanos()));
-        let Some(clock) = detected(&time)? else {
+        let Some(clock) = primed(&time)? else {
             eprintln!("SKIPPED: kernel {:?}", read());
             return Ok(());
         };
@@ -709,7 +709,7 @@ mod tests {
     fn every_reading_after_a_step_contains_actual_time() -> TestResult {
         let start = wall::wall_nanos();
         let time = Arc::new(ManualTime::new(start));
-        if let Some(clock) = detected(&time)? {
+        if let Some(clock) = primed(&time)? {
             time.step(8_000_000);
             for _ in 0..3 {
                 time.advance(Duration::from_millis(1));
@@ -735,11 +735,11 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_is_detected_when_chrony_answers_and_the_kernel_is_synchronized() -> TestResult {
+    fn a_clock_primes_when_chrony_answers_and_the_kernel_is_synchronized() -> TestResult {
         let (state, status, maxerror) = read();
         let time = Arc::new(ManualTime::new(wall::wall_nanos()));
         let (chrony, _) = chronyd(Chronyd::default())?;
-        match LinuxClock::detect_from(time.clone(), chrony) {
+        match LinuxClock::prime_from(time.clone(), chrony) {
             Ok(_) => assert!(assess(state, status, maxerror, 0).is_ok()),
             Err(error) => assert!(
                 matches!(error, ClockError::Fault(ClockFault::Unsynchronized)),
@@ -751,7 +751,7 @@ mod tests {
             ..Chronyd::default()
         })?;
         assert!(matches!(
-            LinuxClock::detect_from(time, silent),
+            LinuxClock::prime_from(time, silent),
             Err(ClockError::Chrony(ChronyError::Io(_)))
         ));
         Ok(())
@@ -971,9 +971,9 @@ mod tests {
     }
 
     #[test]
-    fn a_step_of_the_system_clock_faults_a_detected_clock() -> TestResult {
+    fn a_step_of_the_system_clock_faults_a_primed_clock() -> TestResult {
         let time = Arc::new(ManualTime::new(wall::wall_nanos()));
-        if let Some(clock) = detected(&time)? {
+        if let Some(clock) = primed(&time)? {
             time.advance(Duration::from_millis(1));
             assert!(clock.now().is_ok());
             time.step(20_000_000);
@@ -987,7 +987,7 @@ mod tests {
     #[test]
     fn a_status_reads_the_kernel_without_disturbing_jump_detection() -> TestResult {
         let time = Arc::new(ManualTime::new(wall::wall_nanos()));
-        if let Some(clock) = detected(&time)? {
+        if let Some(clock) = primed(&time)? {
             time.step(20_000_000);
             let status = clock.status();
             assert!(status.width.is_some_and(|width| width > 0));
@@ -999,8 +999,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_detected_clock_reads_the_system_clock_and_waits_it_out() -> TestResult {
-        if let Ok(clock) = LinuxClock::detect() {
+    async fn a_primed_clock_reads_the_system_clock_and_waits_it_out() -> TestResult {
+        if let Ok(clock) = LinuxClock::prime() {
             let before = wall::wall_nanos();
             let now = clock.now()?;
             let after = wall::wall_nanos();

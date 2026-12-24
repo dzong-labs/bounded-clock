@@ -466,7 +466,7 @@ fn all(nts: &[NtsServer]) -> Vec<&NtsServer> {
 #[test]
 fn a_key_exchange_gives_cookies_and_an_authenticated_sync() -> TestResult {
     let (nts, certificate) = four(&[])?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     let (before, now, after) = (wall()?, clock.now()?, wall()?);
     assert!(now.earliest.0 <= after && before <= now.latest.0);
     for server in &nts {
@@ -479,7 +479,7 @@ fn a_key_exchange_gives_cookies_and_an_authenticated_sync() -> TestResult {
 #[test]
 fn a_cookie_is_spent_once_and_each_reply_replaces_it() -> TestResult {
     let (nts, certificate) = four(&[])?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     for _ in 0..9 {
         clock.resync()?;
     }
@@ -496,7 +496,7 @@ fn a_cookie_is_spent_once_and_each_reply_replaces_it() -> TestResult {
 fn an_altered_or_wrongly_sealed_reply_is_refused() -> TestResult {
     for behavior in [Behavior::Tamper, Behavior::WrongKey] {
         let (nts, certificate) = four(&[behavior])?;
-        let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+        let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
         assert_eq!(
             clock.last_sync().unanswered,
             vec!["d.test".to_owned()],
@@ -509,7 +509,7 @@ fn an_altered_or_wrongly_sealed_reply_is_refused() -> TestResult {
 #[test]
 fn a_nak_exchanges_keys_again() -> TestResult {
     let (nts, certificate) = four(&[Behavior::Honest, Behavior::Nak])?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     clock.resync()?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     clock.resync()?;
@@ -521,7 +521,7 @@ fn a_nak_exchanges_keys_again() -> TestResult {
 #[test]
 fn a_nak_without_our_identifier_is_ignored() -> TestResult {
     let (nts, certificate) = four(&[Behavior::Honest, Behavior::NakWithoutId])?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     clock.resync()?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     clock.resync()?;
@@ -532,7 +532,7 @@ fn a_nak_without_our_identifier_is_ignored() -> TestResult {
 #[test]
 fn a_stray_packet_before_the_reply_is_skipped() -> TestResult {
     let (nts, certificate) = four(&[Behavior::Stray])?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     assert!(clock.last_sync().unanswered.is_empty());
     Ok(())
 }
@@ -555,7 +555,7 @@ fn four_exchanging(
 #[test]
 fn a_key_exchange_that_stalls_gives_up_at_its_deadline() -> TestResult {
     let (nts, certificate) = four_exchanging(&[], Exchange::Stalls)?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     Ok(())
 }
@@ -563,7 +563,7 @@ fn a_key_exchange_that_stalls_gives_up_at_its_deadline() -> TestResult {
 #[test]
 fn a_key_exchange_that_stalls_its_tls_handshake_gives_up_at_its_deadline() -> TestResult {
     let (nts, certificate) = four_exchanging(&[], Exchange::StallsTls)?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     Ok(())
 }
@@ -571,7 +571,7 @@ fn a_key_exchange_that_stalls_its_tls_handshake_gives_up_at_its_deadline() -> Te
 #[test]
 fn a_key_exchange_that_floods_is_refused() -> TestResult {
     let (nts, certificate) = four_exchanging(&[], Exchange::Flood)?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     Ok(())
 }
@@ -579,7 +579,7 @@ fn a_key_exchange_that_floods_is_refused() -> TestResult {
 #[test]
 fn a_reply_refilling_large_cookies_is_heard() -> TestResult {
     let (nts, certificate) = four_exchanging(&[Behavior::Tamper], Exchange::LargeCookies)?;
-    let clock = NtpClock::sync(servers(&all(&nts), &certificate)?)?;
+    let clock = NtpClock::prime(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     clock.resync()?;
     assert!(clock.last_sync().unanswered.is_empty());
@@ -596,7 +596,7 @@ fn public_nts_servers_sync() -> TestResult {
         "ptbtime1.ptb.de",
         "nts.time.nl",
     ];
-    let clock = NtpClock::sync(Servers::nts(hosts)?)?;
+    let clock = NtpClock::prime(Servers::nts(hosts)?)?;
     let report = clock.last_sync();
     let now = clock.now()?;
     println!("{report:?}");
@@ -612,7 +612,7 @@ fn public_nts_servers_sync() -> TestResult {
 fn an_authenticated_deny_is_honored_for_good() -> TestResult {
     let (nts, certificate) = four(&[Behavior::Honest, Behavior::Deny])?;
     let time = Arc::new(ManualTime::new(wall()?));
-    let clock = NtpClock::sync_with(servers(&all(&nts), &certificate)?, time.clone())?;
+    let clock = NtpClock::prime_with(servers(&all(&nts), &certificate)?, time.clone())?;
     clock.resync()?;
     let report = clock.last_sync();
     assert_eq!(report.kissed, vec![("d.test".to_owned(), *b"DENY")]);
@@ -637,10 +637,10 @@ fn a_failed_key_exchange_leaves_the_server_unanswered() -> TestResult {
         state: Arc::default(),
         _stalled: mpsc::channel().0,
     };
-    let clock = NtpClock::sync(servers(&[a, b, c, &missing], &certificate)?)?;
+    let clock = NtpClock::prime(servers(&[a, b, c, &missing], &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     let untrusted = certificate_of_another_authority()?;
-    let refused = NtpClock::sync(servers(&[a, b, c], &untrusted)?)
+    let refused = NtpClock::prime(servers(&[a, b, c], &untrusted)?)
         .err()
         .ok_or("a server with an untrusted certificate synced")?;
     assert!(refused.to_string().contains("certificate"), "{refused}");
@@ -656,7 +656,7 @@ fn an_address_that_drops_packets_gives_the_next_its_share_of_the_deadline() -> T
     let (nts, certificate) = four(&[])?;
     let blackhole: SocketAddr = "192.0.2.1:4460".parse()?;
     let servers = servers_after(&all(&nts), &certificate, Some(blackhole), None)?;
-    let clock = NtpClock::sync(servers)?;
+    let clock = NtpClock::prime(servers)?;
     assert!(clock.last_sync().unanswered.is_empty());
     Ok(())
 }
@@ -668,7 +668,7 @@ fn each_address_gets_a_request_and_cookie_of_its_own() -> TestResult {
     silent.set_nonblocking(true)?;
     let hole = silent.local_addr()?;
     let servers = servers_after(&all(&nts), &certificate, None, Some(hole))?;
-    let clock = NtpClock::sync(servers)?;
+    let clock = NtpClock::prime(servers)?;
     assert!(clock.last_sync().unanswered.is_empty());
     let spent: HashSet<Vec<u8>> = nts
         .iter()

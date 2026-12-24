@@ -40,7 +40,7 @@ fn ntp() -> Option<&'static NtpClock> {
     CLOCK
         .get_or_init(|| {
             let servers = (0..3).map(|_| server()).collect::<io::Result<Vec<_>>>();
-            NtpClock::sync(Servers::new(servers.ok()?)).ok()
+            NtpClock::prime(Servers::new(servers.ok()?)).ok()
         })
         .as_ref()
 }
@@ -74,7 +74,7 @@ fn manual_now() -> Result<Reading, ClockFault> {
 fn linux_now() -> Option<Result<Reading, ClockFault>> {
     static CLOCK: OnceLock<Option<bounded_clock::LinuxClock>> = OnceLock::new();
     let clock = CLOCK
-        .get_or_init(|| bounded_clock::LinuxClock::detect().ok())
+        .get_or_init(|| bounded_clock::LinuxClock::prime().ok())
         .as_ref()?;
     Some(clock.now())
 }
@@ -86,7 +86,7 @@ fn cross_check_now() -> Option<Result<Reading, ClockFault>> {
     let clock = CLOCK
         .get_or_init(|| {
             let servers = (0..3).map(|_| server()).collect::<io::Result<Vec<_>>>();
-            bounded_clock::CrossCheckClock::detect(Servers::new(servers.ok()?)).ok()
+            bounded_clock::CrossCheckClock::prime(Servers::new(servers.ok()?)).ok()
         })
         .as_ref()?;
     Some(clock.now())

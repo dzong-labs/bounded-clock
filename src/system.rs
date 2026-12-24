@@ -30,7 +30,7 @@ pub enum SystemClock {
 }
 
 impl SystemClock {
-    pub fn detect(mode: Mode) -> Result<Self, ClockError> {
+    pub fn prime(mode: Mode) -> Result<Self, ClockError> {
         match mode {
             Mode::Chrony { fallback } => Self::chrony(fallback),
             Mode::CrossCheck(servers) => Self::cross_check(servers),
@@ -39,22 +39,22 @@ impl SystemClock {
 
     fn cross_check(servers: Servers) -> Result<Self, ClockError> {
         #[cfg(target_os = "linux")]
-        if let Ok(primary) = LinuxClock::detect() {
+        if let Ok(primary) = LinuxClock::prime() {
             return CrossCheckClock::over(primary, servers, OsTime).map(Self::CrossCheck);
         }
-        NtpClock::sync(servers).map(Self::Ntp)
+        NtpClock::prime(servers).map(Self::Ntp)
     }
 
     fn chrony(fallback: Option<Servers>) -> Result<Self, ClockError> {
         #[cfg(target_os = "linux")]
-        let unavailable = match LinuxClock::detect() {
+        let unavailable = match LinuxClock::prime() {
             Ok(clock) => return Ok(Self::Linux(clock)),
             Err(error) => error,
         };
         #[cfg(not(target_os = "linux"))]
         let unavailable = ClockError::NotLinux;
         match fallback {
-            Some(servers) => NtpClock::sync(servers).map(Self::Ntp),
+            Some(servers) => NtpClock::prime(servers).map(Self::Ntp),
             None => Err(unavailable),
         }
     }

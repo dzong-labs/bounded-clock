@@ -242,14 +242,14 @@ mod linux {
     pub struct CrossCheckClock<T = OsTime>(CrossCheck<LinuxClock<T>, T>);
 
     impl CrossCheckClock {
-        pub fn detect(servers: Servers) -> Result<Self, ClockError> {
-            Self::detect_with(servers, OsTime)
+        pub fn prime(servers: Servers) -> Result<Self, ClockError> {
+            Self::prime_with(servers, OsTime)
         }
     }
 
     impl<T: TimeSource + Clone> CrossCheckClock<T> {
-        pub fn detect_with(servers: Servers, time: T) -> Result<Self, ClockError> {
-            Self::over(LinuxClock::detect_with(time.clone())?, servers, time)
+        pub fn prime_with(servers: Servers, time: T) -> Result<Self, ClockError> {
+            Self::over(LinuxClock::prime_with(time.clone())?, servers, time)
         }
     }
 
@@ -264,7 +264,7 @@ mod linux {
             servers: Servers,
             time: T,
         ) -> Result<Self, ClockError> {
-            let reference = NtpClock::sync_with(servers, time)?;
+            let reference = NtpClock::prime_with(servers, time)?;
             Ok(Self(CrossCheck::new(primary, reference)))
         }
 

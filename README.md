@@ -31,15 +31,15 @@ The crate isn't on crates.io. Depend on a release's tag through Git:
 bounded-clock = { git = "https://github.com/dzong-labs/bounded-clock", tag = "v0.1.0" }
 ```
 
-The operator chooses whether the clock may reach NTP servers. `SystemClock::detect` takes a `Mode`:
+The operator chooses whether the clock may reach NTP servers. `SystemClock::prime` takes a `Mode`:
 
 ```rust
 // chrony's bound, checked at each reading against these servers
-let clock = SystemClock::detect(Mode::CrossCheck(servers))?;
+let clock = SystemClock::prime(Mode::CrossCheck(servers))?;
 // chrony, or NTP from these servers when chrony can't be read
-let clock = SystemClock::detect(Mode::Chrony { fallback: Some(servers) })?;
+let clock = SystemClock::prime(Mode::Chrony { fallback: Some(servers) })?;
 // chrony only, no network: an error when chrony can't be read
-let clock = SystemClock::detect(Mode::Chrony { fallback: None })?;
+let clock = SystemClock::prime(Mode::Chrony { fallback: None })?;
 ```
 
 Or clone the repository and run the example, which takes the production clock, `SystemClock`, in cross-check mode against four public NTS servers, and prints a reading and the clock's status every five seconds:

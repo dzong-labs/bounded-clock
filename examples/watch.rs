@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Servers::nts(hosts)?
     };
     let mode = Mode::CrossCheck(servers);
-    let clock = Arc::new(tokio::task::spawn_blocking(move || SystemClock::detect(mode)).await??);
+    let clock = Arc::new(tokio::task::spawn_blocking(move || SystemClock::prime(mode)).await??);
     match clock.as_ref() {
         #[cfg(target_os = "linux")]
         SystemClock::Linux(_) => println!("clock: the Linux kernel's, synced by chrony"),
