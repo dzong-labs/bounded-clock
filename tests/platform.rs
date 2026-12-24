@@ -16,14 +16,14 @@ fn a_synced_kernel_gives_a_linux_clock() -> TestResult {
     use bounded_clock::Clock;
     use bounded_clock::{LinuxClock, Mode, SystemClock};
 
-    let clock = LinuxClock::detect()?;
+    let clock = LinuxClock::prime()?;
     let (before, now, after) = (wall()?, clock.now()?, wall()?);
     assert!(now.earliest.0 <= after && before <= now.latest.0);
     let status = clock.status();
     println!("kernel bound: ±{} µs", now.width() / 2_000);
     println!("{status:?}");
     clock.refresh()?;
-    let system = SystemClock::detect(Mode::Chrony { fallback: None })?;
+    let system = SystemClock::prime(Mode::Chrony { fallback: None })?;
     assert!(matches!(system, SystemClock::Linux(_)));
     Ok(())
 }
@@ -40,7 +40,7 @@ fn a_synced_kernel_checked_against_nts_reads_actual_time() -> TestResult {
         "ptbtime1.ptb.de",
         "nts.time.nl",
     ])?;
-    let system = SystemClock::detect(Mode::CrossCheck(servers))?;
+    let system = SystemClock::prime(Mode::CrossCheck(servers))?;
     assert!(matches!(system, SystemClock::CrossCheck(_)));
     let (before, now, after) = (wall()?, system.now()?, wall()?);
     assert!(now.earliest.0 <= after && before <= now.latest.0);

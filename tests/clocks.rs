@@ -244,7 +244,7 @@ fn a_manual_fault_ends_a_wait_and_every_reading() {
 
 #[test]
 fn an_ntp_clock_reads_the_servers_time() -> TestResult {
-    let clock = NtpClock::sync(patient(trio("127.0.0.1:0", vec![3])?))?;
+    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![3])?))?;
     reads_ahead(&clock, 3)?;
     Ok(())
 }
@@ -252,7 +252,7 @@ fn an_ntp_clock_reads_the_servers_time() -> TestResult {
 #[test]
 fn an_ntp_clock_reaches_a_server_over_ipv6() -> TestResult {
     if UdpSocket::bind("[::1]:0").is_ok() {
-        let clock = NtpClock::sync(patient(trio("[::1]:0", vec![0])?))?;
+        let clock = NtpClock::prime(patient(trio("[::1]:0", vec![0])?))?;
         reads_ahead(&clock, 0)?;
     }
     Ok(())
@@ -266,7 +266,7 @@ fn servers_that_disagree_fail_the_sync() -> TestResult {
         server("127.0.0.1:0", vec![200])?,
     ];
     assert!(matches!(
-        NtpClock::sync(patient(servers)),
+        NtpClock::prime(patient(servers)),
         Err(ClockError::Disagree)
     ));
     Ok(())
@@ -275,7 +275,7 @@ fn servers_that_disagree_fail_the_sync() -> TestResult {
 #[test]
 fn a_server_that_doesnt_answer_is_skipped() -> TestResult {
     let (_socket, quiet) = silent()?;
-    let clock = NtpClock::sync(patient(
+    let clock = NtpClock::prime(patient(
         [vec![quiet], trio("127.0.0.1:0", vec![2])?].concat(),
     ))?;
     reads_ahead(&clock, 2)?;
@@ -286,12 +286,12 @@ fn a_server_that_doesnt_answer_is_skipped() -> TestResult {
 fn a_sync_with_no_answer_fails() -> TestResult {
     let (_socket, quiet) = silent()?;
     assert!(matches!(
-        NtpClock::sync(Servers::new([quiet])),
+        NtpClock::prime(Servers::new([quiet])),
         Err(ClockError::Io(_))
     ));
     let none: [&str; 0] = [];
     assert!(matches!(
-        NtpClock::sync(Servers::new(none)),
+        NtpClock::prime(Servers::new(none)),
         Err(ClockError::NoServers)
     ));
     Ok(())
@@ -299,7 +299,7 @@ fn a_sync_with_no_answer_fails() -> TestResult {
 
 #[test]
 fn a_resync_adds_to_the_window_and_a_failed_one_keeps_it() -> TestResult {
-    let clock = NtpClock::sync(patient(trio("127.0.0.1:0", vec![3, 3])?))?;
+    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![3, 3])?))?;
     reads_ahead(&clock, 3)?;
     clock.resync()?;
     reads_ahead(&clock, 3)?;
@@ -310,7 +310,7 @@ fn a_resync_adds_to_the_window_and_a_failed_one_keeps_it() -> TestResult {
 
 #[test]
 fn a_resync_that_disagrees_is_a_drift_until_one_that_agrees() -> TestResult {
-    let clock = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50, 50])?))?;
+    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50, 50])?))?;
     reads_ahead(&clock, 0)?;
     assert!(matches!(
         clock.resync(),
@@ -327,7 +327,7 @@ fn a_resync_that_disagrees_is_a_drift_until_one_that_agrees() -> TestResult {
 
 #[tokio::test]
 async fn an_ntp_clock_waits_until_earliest_passes() -> TestResult {
-    let clock = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0])?))?;
+    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0])?))?;
     let stamped = clock.now()?;
     timeout(Duration::from_secs(5), clock.wait(stamped.latest)).await??;
     assert!(clock.now()?.earliest > stamped.latest);
@@ -348,7 +348,7 @@ async fn reads_actual_time_and_waits_it_out(clock: &(impl Clock + Sync)) -> Test
 
 #[tokio::test]
 async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
-    let clock = SystemClock::detect(Mode::Chrony {
+    let clock = SystemClock::prime(Mode::Chrony {
         fallback: Some(patient(trio("127.0.0.1:0", vec![0])?)),
     })?;
     reads_actual_time_and_waits_it_out(&clock).await
@@ -356,7 +356,7 @@ async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
 
 #[tokio::test]
 async fn a_cross_checked_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
-    let clock = SystemClock::detect(Mode::CrossCheck(patient(trio("127.0.0.1:0", vec![0])?)))?;
+    let clock = SystemClock::prime(Mode::CrossCheck(patient(trio("127.0.0.1:0", vec![0])?)))?;
     reads_actual_time_and_waits_it_out(&clock).await
 }
 
@@ -364,13 +364,13 @@ async fn a_cross_checked_system_clock_reads_actual_time_and_waits_it_out() -> Te
 fn a_cross_check_without_ntp_fails_at_construction() -> TestResult {
     let (_socket, address) = silent()?;
     let mode = Mode::CrossCheck(Servers::new([address, address, address]));
-    assert!(SystemClock::detect(mode).is_err());
+    assert!(SystemClock::prime(mode).is_err());
     Ok(())
 }
 
 #[test]
 fn a_system_clock_over_ntp_refreshes_with_a_new_sample() -> TestResult {
-    let ntp = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
+    let ntp = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
     let clock = SystemClock::Ntp(ntp);
     reads_ahead(&clock, 0)?;
     // The new sample is 50 s off the first, so the refresh reports a drift.
@@ -384,7 +384,7 @@ fn a_system_clock_over_ntp_refreshes_with_a_new_sample() -> TestResult {
 
 #[test]
 fn a_system_clock_refresh_keeps_it_reading() -> TestResult {
-    let clock = SystemClock::detect(Mode::Chrony {
+    let clock = SystemClock::prime(Mode::Chrony {
         fallback: Some(patient(trio("127.0.0.1:0", vec![0, 0])?)),
     })?;
     clock.refresh()?;
@@ -406,7 +406,7 @@ fn a_system_clock_refresh_keeps_it_reading() -> TestResult {
 fn an_ntp_clock_reads_its_time_source() -> TestResult {
     let start = wall()?;
     let time = Arc::new(ManualTime::new(start));
-    let clock = NtpClock::sync_with(patient(trio("127.0.0.1:0", vec![3])?), time.clone())?;
+    let clock = NtpClock::prime_with(patient(trio("127.0.0.1:0", vec![3])?), time.clone())?;
     let reading = |clock: &NtpClock<Arc<ManualTime>>| -> TestResult<u64> {
         let now = clock.now()?;
         Ok((now.earliest.0 + now.latest.0) / 2)
@@ -436,7 +436,7 @@ fn resynced_half_a_second_behind()
 -> TestResult<(Arc<ManualTime>, NtpClock<Arc<ManualTime>>, Reading)> {
     let time = Arc::new(ManualTime::new(wall()?));
     let answers = vec![Answer::Ahead(0), Answer::Off(-500_000_000)];
-    let clock = NtpClock::sync_with(patient(counting_trio(answers)?), time.clone())?;
+    let clock = NtpClock::prime_with(patient(counting_trio(answers)?), time.clone())?;
     let before = clock.now()?;
     assert!(clock.resync().is_err());
     Ok((time, clock, before))
@@ -474,7 +474,7 @@ async fn a_wait_on_a_regressed_clock_ends_with_the_fault() -> TestResult {
 fn driven(answers: usize) -> TestResult<(Arc<ManualTime>, NtpClock<Arc<ManualTime>>)> {
     let time = Arc::new(ManualTime::new(wall()?));
     let servers = trio("127.0.0.1:0", vec![0; answers])?;
-    let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+    let clock = NtpClock::prime_with(patient(servers), time.clone())?;
     Ok((time, clock))
 }
 
@@ -539,7 +539,7 @@ fn a_falseticker_is_outvoted_and_named() -> TestResult {
     let honest = counting_trio(vec![Answer::Ahead(0)])?;
     let (wrong, _) = counting(vec![Answer::Ahead(100)])?;
     let servers: Vec<_> = honest.into_iter().chain([wrong]).collect();
-    let clock = NtpClock::sync(patient(servers))?;
+    let clock = NtpClock::prime(patient(servers))?;
     reads_ahead(&clock, 0)?;
     assert_eq!(clock.last_sync().falsetickers, vec![wrong.to_string()]);
     Ok(())
@@ -552,7 +552,7 @@ fn two_wrong_servers_of_four_fail_the_sync() -> TestResult {
         .map(|ahead| Ok(counting(vec![Answer::Ahead(ahead)])?.0))
         .collect::<TestResult<Vec<_>>>()?;
     assert!(matches!(
-        NtpClock::sync(patient(servers)),
+        NtpClock::prime(patient(servers)),
         Err(ClockError::Disagree)
     ));
     Ok(())
@@ -560,7 +560,7 @@ fn two_wrong_servers_of_four_fail_the_sync() -> TestResult {
 
 #[test]
 fn a_sync_asks_every_server_at_once() -> TestResult {
-    let clock = NtpClock::sync(patient(gathered()?))?;
+    let clock = NtpClock::prime(patient(gathered()?))?;
     assert!(clock.last_sync().unanswered.is_empty());
     reads_ahead(&clock, 0)?;
     Ok(())
@@ -577,7 +577,7 @@ fn a_rate_kiss_holds_the_server_off_for_twice_the_poll() -> TestResult {
     ])?;
     let honest = counting_trio(vec![Answer::Ahead(0); 7])?;
     let servers: Vec<_> = [kisser].into_iter().chain(honest).collect();
-    let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+    let clock = NtpClock::prime_with(patient(servers), time.clone())?;
     assert_eq!(
         clock.last_sync().kissed,
         vec![(kisser.to_string(), *b"RATE")]
@@ -608,7 +608,7 @@ fn a_deny_kiss_holds_the_server_for_1024_seconds() -> TestResult {
     let (denier, denied) = counting(vec![Answer::Kiss(b"DENY"), Answer::Ahead(0)])?;
     let honest = counting_trio(vec![Answer::Ahead(0); 3])?;
     let servers = [vec![denier], honest.to_vec()].concat();
-    let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+    let clock = NtpClock::prime_with(patient(servers), time.clone())?;
     assert_eq!(clock.last_sync().denied, vec![denier.to_string()]);
     time.advance(Duration::from_secs(1_023));
     clock.resync()?;
@@ -622,7 +622,7 @@ fn a_deny_kiss_holds_the_server_for_1024_seconds() -> TestResult {
     assert!(clock.last_sync().denied.is_empty());
     let (alone, _) = counting(vec![Answer::Kiss(b"DENY")])?;
     assert!(matches!(
-        NtpClock::sync(patient([alone])),
+        NtpClock::prime(patient([alone])),
         Err(ClockError::Kiss(code)) if &code == b"DENY"
     ));
     Ok(())
@@ -636,7 +636,7 @@ fn kisses_that_would_break_quorum_are_overridden() -> TestResult {
         Answer::Kiss(b"DENY"),
         Answer::Ahead(0),
     ])?;
-    let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+    let clock = NtpClock::prime_with(patient(servers), time.clone())?;
     assert!(matches!(clock.resync(), Err(ClockError::Kiss(code)) if &code == b"DENY"));
     clock.resync()?;
     let names: Vec<_> = servers.iter().map(SocketAddr::to_string).collect();
@@ -655,7 +655,7 @@ fn only_as_many_kisses_as_quorum_needs_are_overridden_soonest_first() -> TestRes
         counting(vec![Answer::Ahead(0); 3])?.0,
     ];
     let servers: Vec<_> = [first, second].into_iter().chain(honest).collect();
-    let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+    let clock = NtpClock::prime_with(patient(servers), time.clone())?;
     time.advance(Duration::from_secs(1));
     assert!(matches!(
         clock.resync(),
@@ -673,7 +673,7 @@ fn a_kiss_that_leaves_quorum_is_honored() -> TestResult {
     let (kisser, kissed) = counting(vec![Answer::Kiss(b"RATE")])?;
     let honest = counting_trio(vec![Answer::Ahead(0); 2])?;
     let servers = [vec![kisser], honest.to_vec()].concat();
-    let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+    let clock = NtpClock::prime_with(patient(servers), time.clone())?;
     clock.resync()?;
     assert_eq!(asked(&kissed), 1);
     assert!(clock.last_sync().overridden.is_empty());
@@ -696,7 +696,7 @@ fn a_name_is_resolved_again_on_every_sync() -> TestResult {
             }])
         },
     );
-    let clock = NtpClock::sync(servers)?;
+    let clock = NtpClock::prime(servers)?;
     *address.lock() = second;
     clock.resync()?;
     assert_eq!((asked(&asked_first), asked(&asked_second)), (1, 1));
@@ -706,7 +706,7 @@ fn a_name_is_resolved_again_on_every_sync() -> TestResult {
 #[test]
 fn a_failed_resync_reports_what_it_found() -> TestResult {
     let servers = counting_trio(vec![Answer::Ahead(0)])?;
-    let clock = NtpClock::sync(patient(servers))?;
+    let clock = NtpClock::prime(patient(servers))?;
     assert!(clock.last_sync().unanswered.is_empty());
     assert!(matches!(clock.resync(), Err(ClockError::Io(_))));
     let names: Vec<_> = servers.iter().map(SocketAddr::to_string).collect();
@@ -722,7 +722,7 @@ fn a_leap_second_a_server_announces_is_noted() -> TestResult {
         (2, vec![Leap::Delete]),
     ] {
         let servers = counting_trio(vec![Answer::Leap(indicator)])?;
-        let clock = NtpClock::sync(patient(servers))?;
+        let clock = NtpClock::prime(patient(servers))?;
         assert_eq!(clock.last_sync().leaps, leaps);
     }
     Ok(())
@@ -735,26 +735,26 @@ fn a_leap_one_agreeing_server_announces_is_heeded_over_a_silent_majority() -> Te
         counting(vec![Answer::Ahead(0)])?.0,
         counting(vec![Answer::Ahead(0)])?.0,
     ];
-    let clock = NtpClock::sync(patient(servers))?;
+    let clock = NtpClock::prime(patient(servers))?;
     assert_eq!(clock.last_sync().leaps, [Leap::Insert]);
     let servers = [
         counting(vec![Answer::Leap(2)])?.0,
         counting(vec![Answer::Leap(1)])?.0,
         counting(vec![Answer::Leap(2)])?.0,
     ];
-    let clock = NtpClock::sync(patient(servers))?;
+    let clock = NtpClock::prime(patient(servers))?;
     assert_eq!(clock.last_sync().leaps, [Leap::Insert, Leap::Delete]);
     Ok(())
 }
 
 #[test]
 fn a_refresh_takes_a_sample_from_the_servers() -> TestResult {
-    let ntp = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
+    let ntp = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
     assert!(matches!(
         Refresh::refresh(&ntp),
         Err(ClockError::Fault(ClockFault::Drifted))
     ));
-    let ntp = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
+    let ntp = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
     let system = SystemClock::Ntp(ntp);
     assert!(matches!(
         Refresh::refresh(&system),
@@ -767,7 +767,7 @@ fn a_refresh_takes_a_sample_from_the_servers() -> TestResult {
 fn two_of_three_agreeing_servers_pass_the_sync() -> TestResult {
     let honest = counting_trio(vec![Answer::Ahead(0)])?;
     let (wrong, _) = counting(vec![Answer::Ahead(100)])?;
-    let clock = NtpClock::sync(patient([honest[0], honest[1], wrong]))?;
+    let clock = NtpClock::prime(patient([honest[0], honest[1], wrong]))?;
     reads_ahead(&clock, 0)?;
     assert_eq!(clock.last_sync().falsetickers, vec![wrong.to_string()]);
     Ok(())
@@ -782,13 +782,13 @@ fn fewer_than_three_answers_fail_the_sync_and_are_reported() -> TestResult {
         counting(vec![Answer::Ahead(0)])?.0,
     ];
     assert!(matches!(
-        NtpClock::sync(patient(two)),
+        NtpClock::prime(patient(two)),
         Err(ClockError::TooFewAnswers { answered: 2 })
     ));
     let staying = counting_trio(vec![Answer::Ahead(0); 2])?;
     let (leaving, _) = counting(vec![Answer::Ahead(0)])?;
     let servers = [staying[0], staying[1], leaving, unreachable];
-    let clock = NtpClock::sync(patient(servers))?;
+    let clock = NtpClock::prime(patient(servers))?;
     let before = clock.now()?;
     assert!(matches!(
         clock.resync(),
@@ -839,11 +839,11 @@ fn a_status_reports_the_clock_without_counting_or_disturbing_it() -> TestResult 
 
 #[test]
 fn a_drift_found_by_a_resync_is_counted() -> TestResult {
-    let clock = NtpClock::sync(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
+    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
     assert!(clock.resync().is_err());
     let status = clock.status();
     assert_eq!((status.faults.drifted, status.failed_syncs), (1, 0));
-    let system = SystemClock::Ntp(NtpClock::sync(patient(trio("127.0.0.1:0", vec![0])?))?);
+    let system = SystemClock::Ntp(NtpClock::prime(patient(trio("127.0.0.1:0", vec![0])?))?);
     assert_eq!(system.status().fault, None);
     Ok(())
 }
@@ -867,7 +867,7 @@ fn an_address_that_refuses_gives_way_to_the_next() -> TestResult {
     let names = ["a.test:123", "b.test:123", "c.test:123"];
     let servers =
         patient(names).resolving_with(move |name: &str| Ok(vec![refusing, pick(&good, name)]));
-    let clock = NtpClock::sync(servers)?;
+    let clock = NtpClock::prime(servers)?;
     assert!(clock.last_sync().unanswered.is_empty());
     Ok(())
 }
@@ -887,7 +887,7 @@ fn a_slow_resolver_leaves_its_server_unanswered_in_time() -> TestResult {
         }
         Ok(vec![pick(&good, name)])
     });
-    let clock = NtpClock::sync(servers)?;
+    let clock = NtpClock::prime(servers)?;
     assert!(!finished.load(Ordering::SeqCst));
     assert_eq!(
         clock.last_sync().unanswered,
@@ -904,7 +904,7 @@ fn a_silent_address_gives_the_next_its_share_of_the_time() -> TestResult {
     let names = ["a.test:123", "b.test:123", "c.test:123"];
     let servers = patient(names)
         .resolving_with(move |name: &str| Ok(vec![silent_address, pick(&good, name)]));
-    let clock = NtpClock::sync(servers)?;
+    let clock = NtpClock::prime(servers)?;
     assert!(clock.last_sync().unanswered.is_empty());
     Ok(())
 }
@@ -946,7 +946,7 @@ fn straying() -> TestResult<SocketAddr> {
 #[test]
 fn stray_datagrams_before_a_reply_are_skipped() -> TestResult {
     let servers = (0..3).map(|_| straying()).collect::<TestResult<Vec<_>>>()?;
-    let clock = NtpClock::sync(patient(servers))?;
+    let clock = NtpClock::prime(patient(servers))?;
     assert!(clock.last_sync().unanswered.is_empty());
     reads_ahead(&clock, 0)?;
     Ok(())
@@ -982,7 +982,7 @@ fn a_step_during_a_sync_moves_actual_time_with_the_unslewed_clock() -> TestResul
         let (second, second_asked) = counting(vec![Answer::Ahead(0)])?;
         let third = stepping(time.clone(), by, vec![first_asked, second_asked])?;
         let servers = vec![first, second, third];
-        let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+        let clock = NtpClock::prime_with(patient(servers), time.clone())?;
         assert_eq!(time.wall(), actual.wrapping_add_signed(by));
         let now = clock.now()?;
         assert!(
@@ -1005,7 +1005,7 @@ fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestRes
             Answer::Ahead(0),
             Answer::Ahead(0),
         ])?;
-        let clock = NtpClock::sync_with(patient(servers), time.clone())?;
+        let clock = NtpClock::prime_with(patient(servers), time.clone())?;
         time.advance(Duration::from_secs(1));
         assert!(clock.now().is_ok());
         time.advance(Duration::from_secs(1));
@@ -1037,7 +1037,7 @@ impl Slewed {
         let time = Arc::new(ManualTime::new(start.saturating_add_signed(error)));
         let errors = std::iter::once(error).chain(later.iter().copied());
         let answers = errors.map(|error| Answer::Off(-error)).collect();
-        let clock = NtpClock::sync_with(patient(counting_trio(answers)?), time.clone())?;
+        let clock = NtpClock::prime_with(patient(counting_trio(answers)?), time.clone())?;
         Ok(Self { start, time, clock })
     }
 

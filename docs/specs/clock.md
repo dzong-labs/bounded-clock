@@ -125,7 +125,9 @@ A key exchange finishes within 5 s in all, counting resolving and connecting, an
 
 ## Clocks
 
-- `SystemClock` is the production clock. `SystemClock::detect(Mode::CrossCheck(servers))` builds a [cross-checked clock](#the-cross-checked-clock). `SystemClock::detect(Mode::Chrony { fallback })` takes the Linux kernel's clock when chrony answers on its command port and the kernel reports a bound. Otherwise it syncs an `NtpClock` from `fallback` when that is `Some(servers)`, and returns the error when it is `None`: `ClockError::Chrony` when chrony can't be reached, which a caller must not retry as it would a fault, or `ClockError::Fault(Unsynchronized)` while the kernel isn't synchronized. Off Linux, `fallback: None` fails with `ClockError::NotLinux`. The operator chooses the mode, since opening the network to NTP servers is a decision about the host's exposure. `SystemClock` is an enum, not a trait object, because `wait` returns `impl Future`.
+`SystemClock`, `LinuxClock`, `CrossCheckClock` and `NtpClock` are built by `prime`, which takes the first read a clock needs before it can give a reading, and fails if it can't; it returns the clock, not a reading. The last three also have `prime_with`, which takes the time source.
+
+- `SystemClock` is the production clock. `SystemClock::prime(Mode::CrossCheck(servers))` builds a [cross-checked clock](#the-cross-checked-clock). `SystemClock::prime(Mode::Chrony { fallback })` takes the Linux kernel's clock when chrony answers on its command port and the kernel reports a bound. Otherwise it syncs an `NtpClock` from `fallback` when that is `Some(servers)`, and returns the error when it is `None`: `ClockError::Chrony` when chrony can't be reached, which a caller must not retry as it would a fault, or `ClockError::Fault(Unsynchronized)` while the kernel isn't synchronized. Off Linux, `fallback: None` fails with `ClockError::NotLinux`. The operator chooses the mode, since opening the network to NTP servers is a decision about the host's exposure. `SystemClock` is an enum, not a trait object, because `wait` returns `impl Future`.
 - `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and chrony's reports over its command port; see [The Linux clock](#the-linux-clock).
 - `CrossCheckClock`, on Linux, reads a `LinuxClock` and an `NtpClock` at each reading; see [The cross-checked clock](#the-cross-checked-clock).
 - `NtpClock` asks the servers directly, and is the only clock on Windows.
@@ -134,7 +136,7 @@ A key exchange finishes within 5 s in all, counting resolving and connecting, an
 
 ### The Linux clock
 
-chrony keeps the kernel's `maxerror` current, and the kernel grows it by 500 ppm between updates. An unsynchronized kernel faults `Unsynchronized`, since the kernel stops growing `maxerror` at 16 s. chrony clears the kernel's `STA_UNSYNC` on Linux only when its configuration has `rtcsync`, so without it `SystemClock` never takes the Linux clock: it takes NTP where `fallback` allows, and otherwise `detect` fails `Unsynchronized`.
+chrony keeps the kernel's `maxerror` current, and the kernel grows it by 500 ppm between updates. An unsynchronized kernel faults `Unsynchronized`, since the kernel stops growing `maxerror` at 16 s. chrony clears the kernel's `STA_UNSYNC` on Linux only when its configuration has `rtcsync`, so without it `SystemClock` never takes the Linux clock: it takes NTP where `fallback` allows, and otherwise `prime` fails `Unsynchronized`.
 
 The kernel's bound doesn't cover a step it wasn't told of, so each reading compares the system clock with the monotonic clock since the last. It reads the kernel and both clocks under one lock, so readings are stored in order. A divergence within the moments' uncertainty is noise. A larger one is a step, and stays whole in the bound of every later reading until chrony has measured after it, as A12 in [assume-guarantee](../assume-guarantee.md) states. chrony doesn't detect a step it didn't make that is under 10 s, and rewrites `maxerror` from its own estimate on packets before it has measured the step, so a drop of the kernel's bound is no sign that it has.
 
@@ -147,7 +149,7 @@ A new step restarts the watch, and adds to what's carried, so steps that come fa
 
 A step chrony makes itself, as `makestep` does, is carried too: the clock can't tell it from another's. chrony corrects its samples on its own step instead of dropping them, so its sources keep samples from before the step, and the carry lasts until each one's regression has passed it, at chrony's longest polls for hours. A step of 1 s or more faults readings `Unsynchronized` for that time. An operator limits `makestep` to startup, as `makestep 1 3` does, before a service reads the clock.
 
-chrony answers these reports on UDP port 323 at `127.0.0.1` and `[::1]`, to any local process: chrony allows its command port from localhost whatever `cmdallow` says, and its default `opencommands`, from chrony 4.7, include `tracking`, `sources` and `sourcestats`. The client speaks version 6 of chrony's command protocol, whose four reports have kept one layout since chrony 3.0, and each request waits 100 ms for its reply. A reply that refuses, is malformed, answers another request or doesn't come counts as chrony unreachable, never as a report. chrony shifts its sources down when it drops one, so a report reads the update, the count and each source's address again after its walk, and a change counts as unreachable too. One refresh reads chrony at a time, so an older report never settles after a newer one. A container in its own network namespace doesn't reach the host's chrony. `LinuxClock::detect` fails with `ClockError::Chrony` when chrony doesn't answer. Unreachable later, as while chrony restarts, the clock keeps any carry whole, readings go on, `refresh` returns the error, and `ClockStatus` reports how long chrony has been unreachable and the step carried. The kernel's bound alone stays sound while it grows, so no reading faults for it.
+chrony answers these reports on UDP port 323 at `127.0.0.1` and `[::1]`, to any local process: chrony allows its command port from localhost whatever `cmdallow` says, and its default `opencommands`, from chrony 4.7, include `tracking`, `sources` and `sourcestats`. The client speaks version 6 of chrony's command protocol, whose four reports have kept one layout since chrony 3.0, and each request waits 100 ms for its reply. A reply that refuses, is malformed, answers another request or doesn't come counts as chrony unreachable, never as a report. chrony shifts its sources down when it drops one, so a report reads the update, the count and each source's address again after its walk, and a change counts as unreachable too. One refresh reads chrony at a time, so an older report never settles after a newer one. A container in its own network namespace doesn't reach the host's chrony. `LinuxClock::prime` fails with `ClockError::Chrony` when chrony doesn't answer. Unreachable later, as while chrony restarts, the clock keeps any carry whole, readings go on, `refresh` returns the error, and `ClockStatus` reports how long chrony has been unreachable and the step carried. The kernel's bound alone stays sound while it grows, so no reading faults for it.
 
 A process that starts after a step chrony hasn't yet measured has no earlier reading to compare with, and can't know of the step: E41 in [assume-guarantee](../assume-guarantee.md) is this known limitation.
 
@@ -165,7 +167,7 @@ The clock's one [floor](#the-floor) is over what it serves, so `earliest` never 
 
 `refresh` reads chrony, and syncs NTP when 64 s have passed since the last sync began, so the servers are never asked sooner, however often chrony is read. A sync can take seconds, so while one runs and a step is held, chrony is read each second beside it and once as it ends, which the release needs. `refresh_interval` is the kernel side's, or the time until the next sync is due when that is shorter, so a step released between syncs doesn't put the next one off. `refresh` returns the sync's error, or else chrony's last. The clock's fault counts are of its own readings and its syncs' faults.
 
-`CrossCheckClock::detect` fails as `LinuxClock::detect` does when chrony doesn't answer or the kernel isn't synchronized, and `SystemClock` then takes `NtpClock` from the same servers, unchecked for the life of the process, as it does off Linux. It fails when the first sync fails. NTP lost later shows in `ClockStatus` as `failed_syncs` and a growing `since_sample`, while the kernel reading is checked against a bound that grows.
+`CrossCheckClock::prime` fails as `LinuxClock::prime` does when chrony doesn't answer or the kernel isn't synchronized, and `SystemClock` then takes `NtpClock` from the same servers, unchecked for the life of the process, as it does off Linux. It fails when the first sync fails. NTP lost later shows in `ClockStatus` as `failed_syncs` and a growing `since_sample`, while the kernel reading is checked against a bound that grows.
 
 A step that leaves the kernel's reading overlapping NTP's is unseen ([E50](../assume-guarantee.md)).
 
@@ -349,9 +351,9 @@ The cases each class covers, at minimum.
 
 #### Choosing the clock
 
-1. `SystemClock::detect` with a simulated server as `fallback` reads actual time and waits it out on every platform.
+1. `SystemClock::prime` with a simulated server as `fallback` reads actual time and waits it out on every platform.
 2. A `SystemClock` over NTP takes a new sample on `refresh`.
-3. `LinuxClock::detect` with a simulated chronyd succeeds when the kernel is synchronized and fails `Unsynchronized` otherwise; with a chronyd that doesn't answer it fails `ClockError::Chrony`.
+3. `LinuxClock::prime` with a simulated chronyd succeeds when the kernel is synchronized and fails `Unsynchronized` otherwise; with a chronyd that doesn't answer it fails `ClockError::Chrony`.
 
 #### Test clocks
 
@@ -363,7 +365,7 @@ The cases each class covers, at minimum.
 
 #### Platforms
 
-1. Linux, with chrony synchronized, detects a `LinuxClock` whose reading contains the system time, prints the kernel's `maxerror`, refreshes it from chrony, and `SystemClock::detect` with no fallback takes it. The fallback when chrony stops is covered by the unit tests on the kernel's status and on a simulated chronyd.
+1. Linux, with chrony synchronized, primes a `LinuxClock` whose reading contains the system time, prints the kernel's `maxerror`, refreshes it from chrony, and `SystemClock::prime` with no fallback takes it. The fallback when chrony stops is covered by the unit tests on the kernel's status and on a simulated chronyd.
 2. Linux, with chrony synchronized, reads chrony's `sources` and `sourcestats` reports and finds that it selects a source.
 3. Linux syncs an `NtpClock` from the public NTS servers and reads within its bound.
 

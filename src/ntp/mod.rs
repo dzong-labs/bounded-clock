@@ -54,13 +54,13 @@ pub struct NtpClock<T = OsTime> {
 }
 
 impl NtpClock {
-    pub fn sync(servers: Servers) -> Result<Self, ClockError> {
-        Self::sync_with(servers, OsTime)
+    pub fn prime(servers: Servers) -> Result<Self, ClockError> {
+        Self::prime_with(servers, OsTime)
     }
 }
 
 impl<T: TimeSource> NtpClock<T> {
-    pub fn sync_with(servers: Servers, time: T) -> Result<Self, ClockError> {
+    pub fn prime_with(servers: Servers, time: T) -> Result<Self, ClockError> {
         let mut peers: Vec<Peer> = servers.list.iter().map(|_| Peer::default()).collect();
         let (taken, report) = sync(&servers, &mut peers, &time);
         let taken = taken?;
