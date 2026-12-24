@@ -250,18 +250,6 @@ impl Carry {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn stepped(step: Result<u64, ClockFault>, slack: u64) -> u64 {
-    match step {
-        Ok(widen) => {
-            let divergence = widen.saturating_sub(slack);
-            if divergence > slack { divergence } else { 0 }
-        }
-        Err(ClockFault::Jumped { by }) => by.unsigned_abs(),
-        Err(_) => 0,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Sample {
     pub(crate) offset: i64,
@@ -935,34 +923,6 @@ pub(crate) mod verification {
     }
 
     #[kani::proof]
-    fn stepped_matches_the_model() {
-        let slack: u64 = fits(near([0, i128::from(MAX_BOUND), U64_MAX]));
-        let limit = i128::from(MAX_STEP) + i128::from(slack);
-        let jump = near([
-            -2 * U64_MAX,
-            -limit,
-            -i128::from(slack),
-            0,
-            i128::from(slack),
-            limit,
-            U64_MAX,
-        ]);
-        let size = jump.abs();
-        let model = if limit < size {
-            i128::from(clamp_i64(jump)).abs()
-        } else {
-            let widen = (size.min(U64_MAX) + i128::from(slack)).min(U64_MAX);
-            let divergence = (widen - i128::from(slack)).max(0);
-            if i128::from(slack) < divergence {
-                divergence
-            } else {
-                0
-            }
-        };
-        assert_eq!(i128::from(stepped(step(jump, slack, 0), slack)), model);
-    }
-
-    #[kani::proof]
     fn reading_matches_the_model() {
         let at: u64 = fits(near([0, U64_MAX]));
         let bound: u64 = fits(near([0, i128::from(MAX_BOUND), U64_MAX]));
@@ -1165,15 +1125,6 @@ mod tests {
         let more = carry.next(2 * MS, 48 * MS);
         assert_eq!((more.steps(), more.since()), (10 * MS, 48 * MS));
         assert_eq!(more.next(u64::MAX, 50 * MS).steps(), u64::MAX);
-    }
-
-    #[test]
-    fn a_divergence_within_the_slack_is_noise() {
-        assert_eq!(stepped(Ok(5 + 5), 5), 0);
-        assert_eq!(stepped(Ok(5 + 6), 5), 6);
-        assert_eq!(stepped(Ok(3), 5), 0);
-        assert_eq!(stepped(Err(ClockFault::Jumped { by: -20 }), 5), 20);
-        assert_eq!(stepped(Err(ClockFault::Unsynchronized), 5), 0);
     }
 
     #[test]
