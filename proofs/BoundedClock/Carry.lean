@@ -79,7 +79,7 @@ structure Watch where
 
 def second : Int := 1000000000
 
-private def ms : Int := 1000000
+def ms : Int := 1000000
 
 def slackSeconds : Int := 2
 
@@ -294,7 +294,8 @@ inductive Event where
 
 /-- A release forgets the reference moments before the current one: the
 hypothesis on chrony, that its estimate has by then taken in `d`'s movement
-up to the reference moment, and no further than a reference moment. -/
+up to the reference moment, and no further than a reference moment.
+`Linux.lean` supplies it, by `refresh_keeps` and `Seen`. -/
 def World.step (w : World) : Event → World
   | .read n d =>
     if replaced w.clock.moment n then ⟨advance w.clock n, d, d :: w.past⟩

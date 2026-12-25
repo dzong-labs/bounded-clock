@@ -118,6 +118,7 @@ theorem hold_floor (f : Floor) (raw : Span) : f.earliest ≤ (hold f raw).1.earl
 inductive Event where
   | read (raw : Span) (point : Nat)
   | reset
+  deriving DecidableEq
 
 def step (f : Floor) : Event → Floor
   | .read raw _ => (hold f raw).1
