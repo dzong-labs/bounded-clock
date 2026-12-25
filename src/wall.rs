@@ -923,6 +923,15 @@ pub(crate) mod verification {
     }
 
     #[kani::proof]
+    fn until_past_matches_the_model() {
+        let earliest: u64 = fits(near([0, U64_MAX]));
+        let until: u64 = fits(near([0, i128::from(earliest), U64_MAX]));
+        let model = ((i128::from(until) - i128::from(earliest)).max(0) + 1).min(U64_MAX);
+        let sleep = until_past(Nanos(earliest), Nanos(until));
+        assert_eq!(sleep, Duration::from_nanos(fits(model)));
+    }
+
+    #[kani::proof]
     fn reading_matches_the_model() {
         let at: u64 = fits(near([0, U64_MAX]));
         let bound: u64 = fits(near([0, i128::from(MAX_BOUND), U64_MAX]));
@@ -941,6 +950,7 @@ pub(crate) mod verification {
 mod tests {
     use super::*;
     use crate::{OsTime, clock::span};
+    use proptest::prelude::*;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1205,10 +1215,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_fault_during_a_wait_ends_it() -> TestResult {
-        let clock = Scripted::new(&[Ok((10, 20)), Err(ClockFault::Drifted)]);
+    async fn a_clock_that_recovers_doesnt_resolve_a_faulted_wait() -> TestResult {
+        let clock = Scripted::new(&[Ok((10, 20)), Err(ClockFault::Drifted), Ok((15, 20))]);
         assert_eq!(waited(&clock, 14).await?, Err(ClockFault::Drifted));
+        assert_eq!(clock.left(), 1);
         Ok(())
+    }
+
+    // Readings lie this close to `until`, so every sleep is short.
+    fn read() -> impl Strategy<Value = Result<i64, ClockFault>> {
+        prop_oneof![
+            6 => (-4..=4i64).prop_map(Ok),
+            1 => Just(Err(ClockFault::Drifted)),
+            1 => Just(Err(ClockFault::Unsynchronized)),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn a_wait_resolves_as_the_model_does(
+            until in prop_oneof![0..8u64, any::<u64>(), u64::MAX - 7..=u64::MAX],
+            reads in proptest::collection::vec(read(), 1..8),
+        ) {
+            let readings: Vec<_> = reads
+                .into_iter()
+                .map(|read| read.map(|off| (until.saturating_add_signed(off), u64::MAX)))
+                .collect();
+            let model = readings
+                .iter()
+                .position(|read| read.map_or(true, |(earliest, _)| earliest > until));
+            let clock = Scripted::new(&readings);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()?;
+            let outcome = runtime.block_on(waited(&clock, until));
+            match model {
+                Some(at) => {
+                    let expected = readings.get(at).map(|read| read.map(drop));
+                    prop_assert_eq!(outcome.ok(), expected);
+                    prop_assert_eq!(clock.left(), (readings.len() - at - 1).max(1));
+                }
+                None => prop_assert!(outcome.is_err()),
+            }
+        }
     }
 
     fn taken(wall: u64, monotonic: u64, offset: i64, bound: u64) -> Taken {
