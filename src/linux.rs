@@ -48,6 +48,25 @@ const REFERENCE_MOMENTS: usize = 8;
 
 type Kernel = (c_int, c_int, c_long);
 
+// chrony slews only through the kernel's tick, held within 10% of nominal, and
+// its frequency, held within 500 ppm, so the system clock gains or loses less
+// than an eighth of the monotonic time on actual time. `maxerror` alone doesn't cover that: chrony
+// can write a new one and start slewing as soon as it has been read.
+const SLEW_DIVISOR: u64 = 8;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sampled {
+    before: u64,
+    kernel: Kernel,
+}
+
+impl Sampled {
+    fn slewed(self, now: Moment) -> u64 {
+        let latest = now.monotonic.saturating_add(now.uncertainty.div_ceil(2));
+        latest.saturating_sub(self.before).div_ceil(SLEW_DIVISOR)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Advanced {
     step: Result<(), ClockFault>,
@@ -56,9 +75,14 @@ struct Advanced {
 }
 
 impl Advanced {
-    fn reading(self, kernel: Kernel, wall: u64) -> Result<Reading, ClockFault> {
+    fn reading(self, sampled: Sampled, now: Moment) -> Result<Reading, ClockFault> {
         self.step?;
-        raw(kernel, self.widening, wall)
+        self.widened(sampled, now)
+    }
+
+    fn widened(self, sampled: Sampled, now: Moment) -> Result<Reading, ClockFault> {
+        let widening = self.widening.saturating_add(sampled.slewed(now));
+        raw(sampled.kernel, widening, now.wall)
     }
 }
 
@@ -128,8 +152,8 @@ impl State {
         }
     }
 
-    fn read(&mut self, kernel: Kernel, now: Moment) -> Result<Reading, ClockFault> {
-        let raw = self.advance(now).reading(kernel, now.wall)?;
+    fn read(&mut self, sampled: Sampled, now: Moment) -> Result<Reading, ClockFault> {
+        let raw = self.advance(now).reading(sampled, now)?;
         self.floor.hold(raw)
     }
 
@@ -141,8 +165,11 @@ impl State {
 
     // `now.wall` was read within its uncertainty of the instant `over` is
     // about.
-    fn widen(&mut self, (state, _, maxerror): Kernel, over: Reading, now: Moment) {
-        let margin = bound(state, maxerror).saturating_add(now.uncertainty);
+    fn widen(&mut self, sampled: Sampled, over: Reading, now: Moment) {
+        let (state, _, maxerror) = sampled.kernel;
+        let margin = bound(state, maxerror)
+            .saturating_add(sampled.slewed(now))
+            .saturating_add(now.uncertainty);
         let carry = self.reference.carry;
         self.reference.carry = carry.covering(over, now.wall, margin, now.monotonic);
     }
@@ -236,11 +263,13 @@ impl<T: TimeSource> LinuxClock<T> {
             let state = self.state.lock();
             (state.reference, state.floor, state.unreachable_since)
         };
-        let kernel = (self.kernel)();
+        let sampled = self.sample_kernel();
         let now = self.time.moment();
         let (_, advanced) = reference.next(now);
         // A jump is the next reading's to report.
-        let reading = raw(kernel, advanced.widening, now.wall).and_then(|raw| floor.peek(raw));
+        let reading = advanced
+            .widened(sampled, now)
+            .and_then(|raw| floor.peek(raw));
         let monotonic = self.time.monotonic();
         ClockStatus {
             carried: Some(advanced.carried),
@@ -285,41 +314,48 @@ impl<T: TimeSource> LinuxClock<T> {
         }
     }
 
+    fn sample_kernel(&self) -> Sampled {
+        Sampled {
+            before: self.time.monotonic(),
+            kernel: (self.kernel)(),
+        }
+    }
+
     fn reading(&self) -> Result<Reading, ClockFault> {
         let mut state = self.state.lock();
-        let kernel = (self.kernel)();
-        state.read(kernel, self.time.moment())
+        let sampled = self.sample_kernel();
+        state.read(sampled, self.time.moment())
     }
 }
 
 impl<T: TimeSource> Primary for LinuxClock<T> {
     // The reference is copied before the kernel is read: a refresh can release
     // its carry before the reading is made, which would still need it.
-    type Sample = (Reference, Kernel);
+    type Sample = (Reference, Sampled);
 
     fn sample(&self) -> Self::Sample {
         let reference = self.state.lock().reference;
-        (reference, (self.kernel)())
+        (reference, self.sample_kernel())
     }
 
-    fn read(&self, (reference, kernel): Self::Sample, now: Moment) -> Result<Reading, ClockFault> {
+    fn read(&self, (reference, sampled): Self::Sample, now: Moment) -> Result<Reading, ClockFault> {
         self.state.lock().advance(now);
         let (_, advanced) = reference.next(now);
-        advanced.reading(kernel, now.wall)
+        advanced.reading(sampled, now)
     }
 
-    fn peek(&self, (reference, kernel): Self::Sample, now: Moment) -> Peeked {
+    fn peek(&self, (reference, sampled): Self::Sample, now: Moment) -> Peeked {
         let unreachable_since = self.state.lock().unreachable_since;
         let (_, advanced) = reference.next(now);
         Peeked {
-            reading: advanced.reading(kernel, now.wall),
+            reading: advanced.reading(sampled, now),
             carried: advanced.carried,
             chrony_unreachable: since(unreachable_since, now.monotonic),
         }
     }
 
-    fn widen(&self, (_, kernel): Self::Sample, over: Reading, now: Moment) {
-        self.state.lock().widen(kernel, over, now);
+    fn widen(&self, (_, sampled): Self::Sample, over: Reading, now: Moment) {
+        self.state.lock().widen(sampled, over, now);
     }
 
     fn refresh(&self) -> Result<(), ClockError> {
@@ -502,6 +538,13 @@ mod tests {
         reading.earliest.0 <= actual && actual <= reading.latest.0
     }
 
+    fn unwidened(kernel: Kernel) -> Sampled {
+        Sampled {
+            before: u64::MAX,
+            kernel,
+        }
+    }
+
     fn moment(monotonic: u64, wall: u64, uncertainty: u64) -> Moment {
         Moment {
             wall,
@@ -662,7 +705,7 @@ mod tests {
             }
             let error = if now > stepped_at { step } else { 0 };
             let seen = moment(now, actual_at(now) + error, 0);
-            match state.read(kernel.adjtimex_read(now), seen) {
+            match state.read(unwidened(kernel.adjtimex_read(now)), seen) {
                 Ok(reading) => {
                     let actual = actual_at(now);
                     let by = reading.earliest.0.saturating_sub(actual)
@@ -698,8 +741,8 @@ mod tests {
                 (2 * SECOND, START + 2 * SECOND + step, 0),
                 (3 * SECOND, START + 3 * SECOND + step, 0),
             ] {
-                let reading =
-                    state.read(kernel.adjtimex_read(now), moment(now, wall, uncertainty))?;
+                let seen = moment(now, wall, uncertainty);
+                let reading = state.read(unwidened(kernel.adjtimex_read(now)), seen)?;
                 let actual = START + now;
                 assert!(holds(reading, actual), "{step} {now} {reading:?}");
             }
@@ -764,7 +807,7 @@ mod tests {
         };
         let at = |monotonic: u64| moment(monotonic, START + monotonic, 0);
         let mut state = State::new(at(0));
-        let mut read = |now: u64| state.read(kernel.adjtimex_read(now), at(now));
+        let mut read = |now: u64| state.read(unwidened(kernel.adjtimex_read(now)), at(now));
         let before = read(SECOND - 1_000)?;
         let after = read(SECOND)?;
         assert!(after.earliest >= before.earliest, "{before:?} {after:?}");
@@ -774,7 +817,7 @@ mod tests {
     #[test]
     fn earliest_holds_across_a_step_back_of_the_system_clock() -> TestResult {
         let mut state = State::new(moment(0, START + 5 * MS, 0));
-        let mut read = |now| state.read((libc::TIME_OK, 0, 6_000), now);
+        let mut read = |now| state.read(unwidened((libc::TIME_OK, 0, 6_000)), now);
         let before = read(moment(MS, START + 6 * MS, 0))?;
         let after = read(moment(2 * MS, START + 2 * MS, 0))?;
         assert!(after.earliest >= before.earliest, "{before:?} {after:?}");
@@ -1200,13 +1243,77 @@ mod tests {
         chrony: Chrony,
         offset: i64,
     ) -> CrossCheck<LinuxClock<C>, C> {
+        checked_within(time, chrony, offset, 10 * MS)
+    }
+
+    fn checked_within<C: TimeSource + Clone>(
+        time: C,
+        chrony: Chrony,
+        offset: i64,
+        bound: u64,
+    ) -> CrossCheck<LinuxClock<C>, C> {
         let mut primary = LinuxClock::new(time.clone(), chrony);
         primary.kernel = synced;
-        let sample = Sample {
-            offset,
-            bound: 10 * MS,
-        };
+        let sample = Sample { offset, bound };
         CrossCheck::new(primary, NtpClock::holding(Servers::none(), sample, time))
+    }
+
+    #[test]
+    fn a_reading_is_widened_by_an_eighth_of_the_time_since_the_kernel_was_read() {
+        let slewed = |before, uncertainty| {
+            let sampled = Sampled {
+                before,
+                kernel: synced(),
+            };
+            sampled.slewed(moment(1_800, START, uncertainty))
+        };
+        assert_eq!(slewed(1_000, 0), 100);
+        assert_eq!(slewed(1_000, 15), 101);
+        assert_eq!(slewed(2_000, 0), 0);
+    }
+
+    const SLEWED: u64 = 8_333_333;
+
+    // Each time, the process is paused after it reads the kernel, and chrony
+    // slews the system clock past the 1 ms `maxerror` already read.
+    fn keeps_actual_time_across_a_slew(
+        time: &Arc<ManualTime>,
+        now: impl FnOnce() -> Result<Reading, ClockFault>,
+        status: impl FnOnce() -> ClockStatus,
+    ) -> TestResult {
+        let paused = Duration::from_millis(100);
+        let pause = || {
+            let time = Arc::clone(time);
+            DURING_KERNEL_READ.set(Some(Box::new(move || {
+                time.advance_slewed(paused, paused + Duration::from_nanos(SLEWED));
+            })));
+        };
+        let actual = time.wall() + 100 * MS;
+        pause();
+        let read = now()?;
+        assert!(holds(read, actual), "actual {actual}, read {read:?}");
+        pause();
+        let status = status();
+        assert!(status.width >= Some(2 * (MS + SLEWED)), "{status:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_slew_during_a_reading_keeps_actual_time() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let mut clock = built(&time, chrony);
+        clock.kernel = synced;
+        keeps_actual_time_across_a_slew(&time, || clock.now(), || clock.status())
+    }
+
+    #[test]
+    fn a_slew_during_a_cross_checked_reading_keeps_actual_time() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        // Wide enough that the kernel's reading is served, widened or not.
+        let clock = checked_within(time.clone(), chrony, 0, 50 * MS);
+        keeps_actual_time_across_a_slew(&time, || clock.now(), || clock.status())
     }
 
     #[test]
@@ -1285,9 +1392,13 @@ mod tests {
     #[test]
     fn a_widening_reaches_the_far_edge_and_the_kernels_bound() {
         let mut state = State::new(moment(0, START, 2));
-        let margin = 1_000_002;
+        let margin = 1_000_003;
         let mut widen = |early, late, at| {
-            state.widen(synced(), span(early, late), moment(at, START, 2));
+            let sampled = Sampled {
+                before: 0,
+                kernel: synced(),
+            };
+            state.widen(sampled, span(early, late), moment(at, START, 2));
             (state.reference.carry.steps(), state.reference.carry.since())
         };
         assert_eq!(widen(START - 3, START + 9, 1), (margin + 9, 1));
@@ -1424,7 +1535,7 @@ mod tests {
                 self.wall().wrapping_add_signed(at),
                 uncertainty,
             );
-            let served = self.state.read((libc::TIME_OK, 0, 300), now);
+            let served = self.state.read(unwidened((libc::TIME_OK, 0, 300)), now);
             prop_assert!(
                 !matches!(served, Err(ClockFault::Regressed { .. })),
                 "{served:?}"
