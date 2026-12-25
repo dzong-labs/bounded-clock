@@ -1,7 +1,7 @@
 ---
 title: Proofs roadmap
 type: note
-summary: The order in which the Lean proofs under proofs/ take on the guarantees in docs/assume-guarantee.md; the bracket, G2, is the one everything else rests on, and its chain from NTP answers to a reading is proved, and on the Linux path from the moments and the kernel's bound to a reading, under A12; waits are next.
+summary: The order in which the Lean proofs under proofs/ take on the guarantees in docs/assume-guarantee.md; the bracket, G2, is the one everything else rests on, and its chain from NTP answers to a reading is proved, and on the Linux path from the moments and the kernel's bound to a reading, under A12, and waits over `wall::wait` are proved; G13 at leap seconds is next.
 status: evolving
 ---
 
@@ -14,7 +14,7 @@ status: evolving
 `proofs/` is a Lean 4 project. CI builds it with `--wfail`, so a `sorry` fails, and audits each theorem's axioms, failing on any beyond `propext`, `Classical.choice` and `Quot.sound`.
 
 - `Span`: a reading `{ earliest, latest }` brackets actual time `t` when `earliest ≤ t ≤ latest`, the form G2 takes.
-- `wait_sound` and `wait_ends`: a wait over a list of readings resolves only on one past its moment, and does resolve if any is. A step toward `Wait.Resolved` and G5.
+- `wait_iff`, `wait_sound`, `no_ok_after_fault`, `wait_faulted`, `wait_max`, `wait_ends` and `sleeps_past`: G4 and G6 over `wall::wait`. It resolves on the first call that faults or returns an `earliest` strictly past `until`, so never `Ok` at the moment itself or after a fault. `waits_resolved` makes such a wait `Wait.Resolved`, and `Floor.clockOf` waits this way, so `Linux.bracketed` and `Linux.cross_checked` carry G4 to their waits, and `waited_stays_passed` gives G8 on the floor. `sleeps_past` and `wait_ends` are steps toward G5. E1, E6, E36. The model is written by hand; Kani checks `until_past`, and a proptest checks the loop.
 - `meet_brackets` and `meet_none_iff`: a step of G2, over `wall::meet`'s `i128` ends. Ranges that each contain actual time meet, and where they meet contains it. `meet_ends`: any test of the low end and of the high end that every range passes, where they meet passes, which `measure_contains` uses for rates.
 - `Guarantees`: what a model of the code must prove, `Meets` (G1, G2, and waits that resolve as `wall::wait` does), and G7 as `KeepsEarliest`. From those, with no code in sight: G3 (`passed`, `not_yet`), G4 (`waited`), G8 (`passed_stays_passed`), G9 (`consistent`), G10 (`ordered`), G11 (`commit_wait`, and `behind`, the check on a stamp from another machine) and G12 (`lease_exclusive`). `ordered_calls_may_overlap` shows G10 can't order the calls themselves.
 - `keeps_earliest`, `honest_meets`, `honest_reads`, `latched_brackets` and `wrong_earliest_is_carried`: G7, and G1 and G2 through the floor. E45–E48.
@@ -40,13 +40,12 @@ Kani checks the Rust against the models written by hand: `select` and `holds_a_m
 
 Each item gets a Lean proof, a Kani harness checking the Rust against the Lean model, and a proptest.
 
-1. **G4 and G6 over `wall::wait`.** It resolves `Ok` only on a reading whose `earliest` is past `until`, strictly (E1), and `Err` on the first fault (E36).
-2. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
+1. **G13 at leap seconds.** The clock faults while a leap may lie within a reading (`may_be_past`), until it syncs after it. A1, A7; E25–E28.
    1. Calendar (`ntp/leap.rs`): the steps inlined in `end_of_month` give the next month's start, across year ends and in February of leap and common years, 2000 and 2100 included; `leap_at` guards an inserted leap at month end and a deleted one a second before.
    2. `Sampled::take` (`wall.rs`) past a leap: the window is replaced, and the result is `Drifted` exactly when the old ranges, widened by one second, don't overlap the new sample.
    3. The open question: does G11, commit-wait, hold across the repeated second of an inserted leap?
-3. **G7 and G8 on the clocks' own chains.** The floor is proved over any history of raw readings: `keeps_earliest` for G7, and `honest_meets` for G1 and G2 while each raw reading held actual time. What's left is to give it the raw readings: chain `bracketed` into `Honest` for `NtpClock`, as `Linux.bracketed` does for `LinuxClock`, apply `keeps_earliest` to both, and show `Sampled::take` resets only across a time step back, which `ResetsAtLeaps` assumes, with item 2. E25, E31, E32.
-4. **G14 and G15.** No `Ok` reading before a sync, and the width cap: the Linux path faults when the kernel's bound exceeds `MAX_BOUND`.
+2. **G7 and G8 on the clocks' own chains.** The floor is proved over any history of raw readings: `keeps_earliest` for G7, and `honest_meets` for G1 and G2 while each raw reading held actual time. What's left is to give it the raw readings: chain `bracketed` into `Honest` for `NtpClock`, as `Linux.bracketed` does for `LinuxClock`, apply `keeps_earliest` to both, and show `Sampled::take` resets only across a time step back, which `ResetsAtLeaps` assumes, with item 1. E25, E31, E32.
+3. **G14 and G15.** No `Ok` reading before a sync, and the width cap: the Linux path faults when the kernel's bound exceeds `MAX_BOUND`.
 
 ## Lower priority
 

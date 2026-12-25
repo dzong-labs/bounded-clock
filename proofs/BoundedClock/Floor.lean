@@ -1,4 +1,4 @@
-import BoundedClock.Guarantees
+import BoundedClock.Wait
 
 /-!
 # The floor
@@ -180,10 +180,14 @@ theorem honest_reads {τ : Nat → Nat} {pre post : List Event} {raw : Span} {p 
 
 /-- The calls a clock with history `es` answers with a reading: each took its
 sample, under the lock, during the call. -/
-def clockOf (es : List Event) : Clock where
-  calls c := ∃ i raw p, es[i]? = some (Event.read raw p) ∧ c.inv ≤ p ∧ p ≤ c.ret ∧
+def served (es : List Event) (c : Call) : Prop :=
+  ∃ i raw p, es[i]? = some (Event.read raw p) ∧ c.inv ≤ p ∧ p ≤ c.ret ∧
     (hold (after start (es.take i)) raw).2 = .ok c.reading
-  waits _ := False
+
+/-- The clock with history `es`, waiting as `wall::wait` does. -/
+def clockOf (es : List Event) : Clock where
+  calls := served es
+  waits := Waits (served es)
 
 /-- The lock orders the samples. -/
 def Locked (es : List Event) : Prop :=
@@ -236,7 +240,7 @@ theorem keeps_earliest {τ : Nat → Nat} {es : List Event} (locked : Locked es)
 /-- G1 and G2 for every call of an honest clock. -/
 theorem honest_meets {τ : Nat → Nat} {es : List Event} (honest : Honest τ 0 es) :
     Meets τ (clockOf es) := by
-  refine ⟨fun c ⟨i, raw, p, hi, inv, ret, h⟩ => ?_, fun _ w => w.elim⟩
+  refine ⟨fun c ⟨i, raw, p, hi, inv, ret, h⟩ => ?_, fun _ w => waits_resolved w⟩
   obtain ⟨il, ie⟩ := List.getElem?_eq_some_iff.mp hi
   have split : es = es.take i ++ Event.read raw p :: es.drop (i + 1) := by
     rw [← ie, List.getElem_cons_drop, List.take_append_drop]
@@ -245,5 +249,14 @@ theorem honest_meets {τ : Nat → Nat} {es : List Event} (honest : Honest τ 0 
   rw [h] at hr
   cases hr
   exact ⟨hw, p, inv, ret, hb⟩
+
+/-- G8 on the floor's clock, however wrong its raw readings: once a wait
+resolves, every later reading has its moment passed, until a leap second. -/
+theorem waited_stays_passed {τ : Nat → Nat} {es : List Event} {w : Guarantees.Wait} {c : Call}
+    (locked : Locked es) (leaps : ResetsAtLeaps τ es) (hw : (clockOf es).waits w)
+    (hc : (clockOf es).calls c) (after : w.res ≤ c.inv)
+    (noLeap : ∀ a b, w.on.inv ≤ a → a ≤ b → b ≤ c.ret → τ a ≤ τ b) :
+    w.moment < c.reading.earliest :=
+  (waits_resolved (k := clockOf es) hw).stays_passed (keeps_earliest locked leaps) hc after noLeap
 
 end BoundedClock.Floor
