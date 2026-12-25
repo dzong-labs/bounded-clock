@@ -13,9 +13,9 @@ refreshes between.
 
 chrony is modelled as what `settle`'s rule needs of it: the samples it holds,
 those its latest estimate rests on, and the mark of its latest update, each
-at a monotonic instant. `refresh_keeps` derives from the rule that once a
-carry is released, chrony's estimate rests only on samples measured since the
-step it carried.
+at a monotonic instant, and the steps it has made itself. `refresh_keeps`
+derives from the rule that once a carry is released, chrony's estimate rests
+only on samples measured since the step it carried.
 -/
 
 namespace BoundedClock.Linux
@@ -23,8 +23,8 @@ namespace BoundedClock.Linux
 open Sample Carry Guarantees
 
 /-- A sample: when its reports date it, when the earliest measurement in it
-was taken, and how far the system clock then stood ahead of the monotonic
-clock. -/
+was taken, and `d`, how far the system clock then stood ahead of the monotonic
+clock, less the steps chrony had made by then. -/
 structure Measured where
   dated : Int
   taken : Int
@@ -32,13 +32,18 @@ structure Measured where
   deriving DecidableEq
 
 /-- chrony, at each monotonic instant: every sample of every source, those
-its latest estimate rests on, and the mark `tracking` shows of its latest
-reference update. -/
+its latest estimate rests on, the mark `tracking` shows of its latest
+reference update, and the sum of the steps it has made itself. -/
 structure Chrony where
   held : Int → List Measured
   basis : Int → List Measured
   mark : Int → Int
   synced : Int → Bool
+  own : Int → Int
+
+/-- Where chrony has a measurement at `t`: it shifts what it holds by each step
+it makes itself. One it failed to shift has its `d` lower by the step. -/
+def Chrony.places (c : Chrony) (t : Int) (m : Measured) : Int := m.d + c.own t
 
 /-- Each sample is one measurement, dated when it was taken. #80. -/
 def Single (c : Chrony) : Prop := ∀ t, ∀ m ∈ c.held t, m.dated ≤ m.taken
@@ -165,14 +170,14 @@ def Reported (c : Chrony) (s : State) : Step → Prop
   | _ => True
 
 /-- A12's bound, at a reading the kernel is synchronized for: at its moment
-the system clock is off by no more than the kernel's bound and how far it has
-moved since a measurement chrony's estimate rested on when the bound was
-read. -/
+the system clock is off by no more than the kernel's bound and how far it is
+from where chrony, when the bound was read, had a measurement its estimate
+rested on. -/
 def A12 (c : Chrony) (τ : Nat → Nat) (s : State) : Step → Prop
   | .read n d p =>
     match s.held with
     | some h => h.synced = true →
-        0 ≤ h.kb ∧ ∃ m ∈ c.basis h.k, apart (n.wall - τ p) 0 ≤ h.kb + apart d m.d
+        0 ≤ h.kb ∧ ∃ m ∈ c.basis h.k, apart (n.wall - τ p) 0 ≤ h.kb + apart d (c.places h.k m)
     | none => True
   | _ => True
 
@@ -180,13 +185,14 @@ def After (forgot : Option Int) (t : Int) : Prop := ∀ f ∈ forgot, f < t
 
 /-- The readings saw what chrony measured: a measurement in the estimate the
 kernel's bound was read under, unless older than the step of a carry released
-before then, has `d` among the reference moments' since that release. E41 and
-E53 are runs where it doesn't. -/
+before then, is had by chrony at a `d` among the reference moments' since that
+release. E41 and E53 are runs where it isn't. -/
 def Seen (c : Chrony) (s : State) : Step → Prop
   | .read _ d _ =>
     match s.held with
     | some h => ∀ m ∈ c.basis h.k, After h.forgot m.taken →
-        ∃ lo ∈ d :: h.world.past, ∃ hi ∈ d :: h.world.past, lo ≤ m.d ∧ m.d ≤ hi
+        ∃ lo ∈ d :: h.world.past, ∃ hi ∈ d :: h.world.past,
+          lo ≤ c.places h.k m ∧ c.places h.k m ≤ hi
     | none => True
   | _ => True
 
@@ -469,6 +475,8 @@ private def new : Measured := ⟨20 * second, 20 * second, base + 5 * ms⟩
 /-- #80: dated after the step, with a measurement from before it in it. -/
 private def blend : Measured := ⟨20 * second, 0, base⟩
 
+private def stepless : Point := ⟨base + 10 * second, 10 * second, 100⟩
+
 private def up : Int := 30 * second + 500 * ms
 
 /-- chrony holds `old`, then `mid` from 20 s and `last` from 35 s, and its
@@ -478,6 +486,7 @@ private def chrony (mid last : List Measured) : Chrony where
   basis t := if t < up then [old] else if t < 36 * second then mid else last
   mark t := if t < up then 100 else if t < 36 * second then 101 else 102
   synced _ := true
+  own _ := 0
 
 private theorem behaves (mid last : List Measured) : Behaves (chrony mid last) := by
   have hs : second = 1000000000 := rfl
@@ -657,6 +666,65 @@ theorem an_unseen_step_undone_breaks_seen :
   refine ⟨⟨steady, ⟨by decide, ?_⟩, by decide, behaves _ _,
     ?_, ?_, ?_, by decide⟩, forward (by decide), single (by decide) (by decide), ?_, by decide,
     by decide⟩
+  · exact ⟨by decide, by decide, trivial⟩
+  · simp only [Throughout]; decide
+  · simp only [Throughout]; decide
+  · exact ⟨by decide, trivial⟩
+  · simp only [Throughout]; decide
+
+/-- chrony holding one sample, measured 10 s before the process started with
+the system clock at `d`, and having made `own` of steps. -/
+private def holding (d : Int) (own : Int → Int) : Chrony where
+  held _ := [⟨-10 * second, -10 * second, d⟩]
+  basis _ := [⟨-10 * second, -10 * second, d⟩]
+  mark _ := 100
+  synced _ := true
+  own := own
+
+private theorem holding_behaves (d : Int) (own : Int → Int) : Behaves (holding d own) :=
+  ⟨fun _ _ _ _ h => .inl h, fun _ _ _ ne => absurd rfl ne⟩
+
+private theorem holding_forward (d : Int) (own : Int → Int) : Forward (holding d own) :=
+  fun _ _ _ all _ _ => all
+
+private theorem holding_single (d : Int) (own : Int → Int) : Single (holding d own) := by
+  intro t m h
+  cases List.mem_singleton.mp h
+  exact Int.le_refl _
+
+/-- A `makestep` at boot. chrony measures the system clock 2 s behind, steps it,
+and keeps the sample, shifted. A process that starts then meets every
+hypothesis, and its reading holds actual time. -/
+theorem a_process_started_after_chronys_own_step :
+    let c := holding (base - 2 * second) fun t => if t < -5 * second then 0 else 2 * second
+    let steps : List Step := [.sample true 300000 second, .read stepless base 10000000000]
+    Assumed id c τ primed base steps ∧
+      events id (start primed base) steps =
+        [.read ⟨109999699900, 110000300100⟩ 10000000000] ∧
+      τ 10000000000 = 110000000000 := by
+  refine ⟨⟨⟨steady, ⟨by decide, ?_⟩, by decide, holding_behaves _ _, ?_, ?_, ?_, by decide⟩,
+    holding_forward _ _, holding_single _ _, ?_⟩, by decide, by decide⟩
+  · exact ⟨by decide, by decide, trivial⟩
+  · simp only [Throughout]; decide
+  · simp only [Throughout]; decide
+  · exact ⟨by decide, trivial⟩
+  · simp only [Throughout]; decide
+
+/-- E41 breaks `Seen` and nothing else. Someone else steps the system clock
+5 ms ahead before the process starts, so chrony's sample stays where it was
+taken, and the reading misses by 4.7 ms. -/
+theorem an_unmeasured_step_before_the_start_breaks_seen :
+    let c := holding base fun _ => 0
+    let m : Point := ⟨base + 5 * ms, 0, 100⟩
+    let late : Point := ⟨base + 10 * second + 5 * ms, 10 * second, 100⟩
+    let steps : List Step := [.sample true 300000 second, .read late (base + 5 * ms) 10000000000]
+    Grounds id c τ m (base + 5 * ms) steps ∧ Forward c ∧ Single c ∧
+      ¬Throughout id (Seen c) (start m (base + 5 * ms)) steps ∧
+      events id (start m (base + 5 * ms)) steps =
+        [.read ⟨110004699900, 110005300100⟩ 10000000000] ∧
+      τ 10000000000 = 110000000000 := by
+  refine ⟨⟨steady, ⟨by decide, ?_⟩, by decide, holding_behaves _ _, ?_, ?_, ?_, by decide⟩,
+    holding_forward _ _, holding_single _ _, ?_, by decide, by decide⟩
   · exact ⟨by decide, by decide, trivial⟩
   · simp only [Throughout]; decide
   · simp only [Throughout]; decide
