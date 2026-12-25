@@ -6,8 +6,9 @@ import BoundedClock.Floor
 `CrossCheckClock` in `crosscheck.rs` reads the Linux clock, the primary, and
 an `NtpClock`, the reference, and `judge` picks what to serve. Where the two
 don't overlap it raises the primary's carry to the distance from the system
-clock to the far edge of the reference's reading, plus the kernel's bound and
-the moment's uncertainty, and serves the reference.
+clock to the far edge of the reference's reading, plus the kernel's bound, what
+the system clock may have slewed since that was read, and the moment's
+uncertainty, and serves the reference.
 
 Neither clock is assumed to hold actual time: each theorem says which it takes
 as holding it. One floor, `Floor.lean`'s, takes what's served.
@@ -85,8 +86,9 @@ def Within (x : Int) (bound : Nat) : Prop := -(bound : Int) ≤ x ∧ x ≤ boun
 chrony slews the system clock and whatever it writes as the kernel's bound.
 
 At the disagreement, at actual time `t`, the system clock read `wall`, and was
-off by the step left in it, `left`, and an error within the kernel's bound and
-the moment's uncertainty, which is A12 and A6. `r` holds actual time. At a
+off by the step left in it, `left`, and an error within `margin`, the kernel's
+bound, what it may have slewed since that was read, and the moment's
+uncertainty, which is A12 and A6. `r` holds actual time. At a
 later reading, at `t'`, it's off by what's left of that step, `left'`, never
 more than it was, with any steps since, `stepped`, and an error within the
 bound and uncertainty of that reading. -/

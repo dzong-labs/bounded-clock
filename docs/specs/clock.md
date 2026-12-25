@@ -144,6 +144,8 @@ The kernel's bound doesn't cover a step it wasn't told of, so each reading compa
 - Otherwise nothing is carried. The reading's bound widens by `|m| + u_r/2 + u_n/2`, and the reference stays.
 - A new moment sharper than the reference, `u_r > 2 u_n + 10 µs`, replaces it, and `|m| + u_r/2 + u_n/2` is carried.
 
+The kernel is read before the system clock, and a process paused between the two can come back to a system clock chrony has since slewed past the `maxerror` it read. So each reading also reads the monotonic clock before the kernel, and widens by an eighth, rounded up, of the monotonic time from then to the latest its moment can have read the system clock: more than the kernel can slew, whatever chrony writes meanwhile. Unpaused it is well under a microsecond; a pause of about 8 s faults that reading `Unsynchronized`.
+
 The carry stays whole in the bound of every later reading until chrony has measured after it, as A12 in [assume-guarantee](../assume-guarantee.md) states. A release leaves the reference as it is. chrony doesn't detect a step it didn't make that is under 10 s, and rewrites `maxerror` from its own estimate on packets before it has measured the step, so a drop of the kernel's bound is no sign that it has.
 
 The clock asks chrony instead. `LinuxClock::refresh`, which the refresher calls through `SystemClock::refresh` every 64 s, and every second while a step is carried and chrony answers, reads chrony's `tracking` report, and while a step is carried its `sources` and `sourcestats` reports too. `refresh_interval` gives that schedule to a caller that refreshes on its own. The carry is released when two reads agree that chrony has measured after the latest step:
@@ -172,7 +174,7 @@ A process that starts after a step chrony hasn't yet measured has no earlier mom
 `CrossCheckClock` is a `LinuxClock`, its primary, checked at every reading against an `NtpClock`, its reference. Both are read at one moment, so time passing between the two reads can't separate them, and neither applies its own floor. The kernel is read just before that moment, and `refresh` doesn't wait for a reading, so it can release a carried step in between. The reading then has a `maxerror` and a system clock that may be from before chrony's update, so it keeps what was released since the kernel was read, adding any step it sees itself, and so does `status()`.
 
 - Where both read and their readings overlap, the narrower is served, the kernel's when they are as wide. Readings that share one nanosecond overlap.
-- Where they don't overlap, one of them is wrong. The kernel side raises what it carries, as a step, to the distance from the system clock to the far edge of NTP's reading, plus the `maxerror` it read and the moment's uncertainty, and NTP's is served. The step left in the system clock is no more than that, since the rest of the error is within those two, so its reading holds actual time whatever `maxerror` chrony writes, and however it slews out an earlier correction, before it has measured the step. A later step adds to the carry. Only [chrony's reports](#the-linux-clock) release it: NTP agreeing again doesn't. A kernel side released while the two are still apart is widened again at the next reading.
+- Where they don't overlap, one of them is wrong. The kernel side raises what it carries, as a step, to the distance from the system clock to the far edge of NTP's reading, plus the `maxerror` it read, what the system clock may have slewed since, and the moment's uncertainty, and NTP's is served. The step left in the system clock is no more than that, since the rest of the error is within those three, so its reading holds actual time whatever `maxerror` chrony writes, and however it slews out an earlier correction, before it has measured the step. A later step adds to the carry. Only [chrony's reports](#the-linux-clock) release it: NTP agreeing again doesn't. A kernel side released while the two are still apart is widened again at the next reading.
 - Where one faults, the other's reading is served, unchecked, and [`ClockStatus`](#status) says which faulted. A carry that takes the kernel's bound past 1 s faults the kernel side until it is released, so NTP's reading, where it has one, is served alone.
 - A step of the system clock past the jump limit and what `NtpClock` [excuses](#time-sources) faults the first reading that sees it `Jumped`, and then `NtpClock` until its next sync, up to 64 s while syncs succeed, so the check is off for that time. A step of about 1 s or more takes the kernel's bound past 1 s as well, so the whole clock faults until that sync.
 - Where both fault, the clock faults with the kernel side's fault.
@@ -355,7 +357,7 @@ The cases each class covers, at minimum.
 
 1. Overlapping readings serve the narrower, and readings that touch overlap.
 2. A kernel reading 50 ms ahead or behind is widened over all of NTP's, which is served, and is widened once.
-3. Linux: the widening reaches the far edge of NTP's reading plus `maxerror` and the moment's uncertainty, so a slew within them and any later `maxerror` keep actual time in the reading, and is carried until chrony has measured after it; NTP agreeing again doesn't release it, and a release with the two still apart is widened again.
+3. Linux: the widening reaches the far edge of NTP's reading plus `maxerror`, what may have slewed since it was read, and the moment's uncertainty, so a slew within them and any later `maxerror` keep actual time in the reading, and is carried until chrony has measured after it; NTP agreeing again doesn't release it, and a release with the two still apart is widened again.
 4. Either clock faulting serves the other, which the status says, and both faulting gives the kernel side's fault.
 5. `earliest` holds across a switch of clocks, a served reading short of the floor faults `Regressed`, and a `status()` neither widens nor raises anything.
 6. An inserted leap that resets the `NtpClock`'s floor resets the cross-check's.
@@ -363,6 +365,7 @@ The cases each class covers, at minimum.
 8. A first sync that fails fails construction. On every platform, `SystemClock` in cross-check mode reads actual time.
 9. A property test reads kernels honest and wrong: an honest one never faults, a wrong one misses by no more than the NTP reading's width, and `earliest` never steps back.
 10. Linux: a release while a reading or a `status()` is under way leaves it as wide as before the release, and a step in the same gap adds to that.
+11. Linux: a slew past `maxerror` between the kernel's read and the system clock's leaves actual time in the reading and in a `status()`, cross-checked or not.
 
 #### Choosing the clock
 

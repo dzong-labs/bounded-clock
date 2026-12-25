@@ -8,8 +8,9 @@ G1 and G2 for `LinuxClock`, from the moments it reads and the kernel's bound
 to the reading it serves through its floor, over any run of readings,
 cross-check widenings and refreshes, a refresh releasing the carry where
 `settle` does. A reading is two steps, as a cross-checked one is in the code:
-it samples the reference and the kernel, and later reads its moment, with any
-refreshes between.
+it samples the reference, the monotonic clock and the kernel, and later reads
+its moment, with any refreshes between, and widens by how far the system
+clock may have slewed since the sample.
 
 chrony is modelled as what `settle`'s rule needs of it: the samples it holds,
 those its latest estimate rests on, and the mark of its latest update, each
@@ -67,7 +68,15 @@ structure Behaves (c : Chrony) : Prop where
 def raw (synced : Bool) (kb wall x : Int) : Option Span :=
   if synced then Carry.reading wall (min u64Max (kb + x)) else none
 
-/-- `Reference::next`, then `Advanced::reading`. -/
+/-- `Sampled::slewed`: an eighth, rounded up, of the monotonic time from `b`, read
+before the kernel, to the latest the moment `n` can have read the system
+clock. -/
+def slewed (b : Int) (n : Point) : Int :=
+  (max 0 (n.monotonic + half n.uncertainty - b) + 7) / 8
+
+theorem slewed_nonneg (b : Int) (n : Point) : 0 ≤ slewed b n := by unfold slewed; omega
+
+/-- `Reference::next`, then `Advanced::reading`, with `slewed` in `kb`. -/
 def now (t : Reference) (n : Point) (synced : Bool) (kb : Int) : Option Span :=
   (widen t n).bind (raw synced kb n.wall)
 
@@ -100,8 +109,9 @@ theorem now_brackets {w : World} (inv : Invariant w) {n : Point} {d kb : Int} {�
 
 /-- What happens to the clock. -/
 inductive Step where
-  /-- A reading copies the reference, then `adjtimex` at `k`. -/
-  | sample (synced : Bool) (kb k : Int)
+  /-- A reading copies the reference, reads the monotonic clock, `b`, then
+  `adjtimex` at `k`. -/
+  | sample (synced : Bool) (kb b k : Int)
   /-- That reading's moment, `d` then, and the instant: the live reference
   takes the moment, and the reading is made from the copy. -/
   | read (n : Point) (d : Int) (p : Nat)
@@ -120,6 +130,7 @@ structure Sampled where
   forgot : Option Int
   synced : Bool
   kb : Int
+  b : Int
   k : Int
 
 /-- The clock's state; `forgot`, the latest step of the carry last released;
@@ -140,7 +151,7 @@ def Step.events : Step → List Carry.Event
 /-- `sees` is what of a report the rule looks at: all of it, `id`, for the
 code's. -/
 def next (sees : Report → Report) (s : State) : Step → State
-  | .sample synced kb k => { s with held := some ⟨s.world, s.forgot, synced, kb, k⟩ }
+  | .sample synced kb b k => { s with held := some ⟨s.world, s.forgot, synced, kb, b, k⟩ }
   | .read n d _ => { s with world := s.world.step (.read n d), held := none }
   | .raise a t => { s with world := s.world.step (.raise a t) }
   | .refresh r started _ ended =>
@@ -170,14 +181,15 @@ def Reported (c : Chrony) (s : State) : Step → Prop
   | _ => True
 
 /-- A12's bound, at a reading the kernel is synchronized for: at its moment
-the system clock is off by no more than the kernel's bound and how far it is
-from where chrony, when the bound was read, had a measurement its estimate
-rested on. -/
+the system clock is off by no more than the kernel's bound, what it may have
+slewed since, and how far it is from where chrony, when the bound was read,
+had a measurement its estimate rested on. -/
 def A12 (c : Chrony) (τ : Nat → Nat) (s : State) : Step → Prop
   | .read n d p =>
     match s.held with
     | some h => h.synced = true →
-        0 ≤ h.kb ∧ ∃ m ∈ c.basis h.k, apart (n.wall - τ p) 0 ≤ h.kb + apart d (c.places h.k m)
+        0 ≤ h.kb ∧ ∃ m ∈ c.basis h.k,
+          apart (n.wall - τ p) 0 ≤ h.kb + slewed h.b n + apart d (c.places h.k m)
     | none => True
   | _ => True
 
@@ -201,7 +213,7 @@ reference after every refresh that has settled, and reads the kernel after
 that. A refresh that settles later is under no order with it. -/
 def Ordered : Int → List Step → Prop
   | _, [] => True
-  | g, .sample _ _ k :: rest => g ≤ k ∧ Ordered g rest
+  | g, .sample _ _ _ k :: rest => g ≤ k ∧ Ordered g rest
   | g, .refresh _ started shown ended :: rest =>
     g ≤ started ∧ started ≤ shown ∧ shown ≤ ended ∧ Ordered ended rest
   | g, _ :: rest => Ordered g rest
@@ -309,7 +321,7 @@ theorem next_invariant {sees : Report → Report} {s : State} (inv : Invariant s
       s.world.clock.moment.monotonic ≤ (next sees s x).world.clock.moment.monotonic := by
   rw [List.flatMap_cons] at a6
   cases x with
-  | sample synced kb k => exact ⟨inv, a6, Int.le_refl _⟩
+  | sample synced kb b k => exact ⟨inv, a6, Int.le_refl _⟩
   | drop => exact ⟨inv, a6, Int.le_refl _⟩
   | raise a t => exact ⟨step_invariant inv a6, step_honest a6, Int.le_refl _⟩
   | read n d p =>
@@ -335,7 +347,8 @@ theorem reading_brackets_at {c : Chrony} {τ : Nat → Nat} {s : State} {h : Sam
     (good : Good c s h) (held : s.held = some h) {n : Point} {d : Int} {p : Nat}
     (near : Near n d) (later : s.world.clock.moment.monotonic ≤ n.monotonic)
     (a9 : (τ p : Int) ≤ u64Max) (a12 : A12 c τ s (.read n d p)) (seen : Seen c s (.read n d p))
-    {r : Span} (served : now h.world.clock n h.synced h.kb = some r) : r.Brackets (τ p) := by
+    {r : Span} (served : now h.world.clock n h.synced (h.kb + slewed h.b n) = some r) :
+    r.Brackets (τ p) := by
   have sync : h.synced = true := by
     obtain ⟨_, _, served⟩ := Option.bind_eq_some_iff.mp served
     unfold raw at served
@@ -346,8 +359,8 @@ theorem reading_brackets_at {c : Chrony} {τ : Nat → Nat} {s : State} {h : Sam
   simp only [Seen, held] at seen
   obtain ⟨kb0, m, mem, covered⟩ := a12 sync
   obtain ⟨lo, mlo, hi, mhi, low, high⟩ := seen m mem (good.basis m mem)
-  exact now_brackets good.inv near (Int.le_trans good.earlier later) a9 kb0 mlo mhi low high
-    covered served
+  exact now_brackets good.inv near (Int.le_trans good.earlier later) a9
+    (Int.add_nonneg kb0 (slewed_nonneg h.b n)) mlo mhi low high covered served
 
 def reads {F : Type} (sees : Report → Report) (fault : F) (reference : Nat → Except F Span) :
     State → List Step → List (CrossCheck.Read F)
@@ -355,7 +368,8 @@ def reads {F : Type} (sees : Report → Report) (fault : F) (reference : Nat →
   | s, .read n d p :: rest =>
     match s.held with
     | some h =>
-      ⟨(now h.world.clock n h.synced h.kb).elim (.error fault) .ok, reference p, p⟩ ::
+      ⟨(now h.world.clock n h.synced (h.kb + slewed h.b n)).elim (.error fault) .ok,
+          reference p, p⟩ ::
         reads sees fault reference (next sees s (.read n d p)) rest
     | none => reads sees fault reference (next sees s (.read n d p)) rest
   | s, x :: rest => reads sees fault reference (next sees s x) rest
@@ -387,10 +401,10 @@ theorem reads_held {F : Type} {fault : F} {reference : Nat → Except F Span} {c
     have still : ∀ h, s.held = some h → Good c (next id s x) h :=
       fun h had => let old := good h had; ⟨old.inv, Int.le_trans old.earlier moved, old.basis⟩
     cases x with
-    | sample synced kb k =>
+    | sample synced kb b k =>
       obtain ⟨ge, ordered⟩ := ordered
-      have good' : ∀ h, (next id s (.sample synced kb k)).held = some h →
-          Good c (next id s (.sample synced kb k)) h := by
+      have good' : ∀ h, (next id s (.sample synced kb b k)).held = some h →
+          Good c (next id s (.sample synced kb b k)) h := by
         intro h hh
         cases hh
         exact ⟨inv, Int.le_refl _, kept.basis k ge⟩
@@ -407,7 +421,7 @@ theorem reads_held {F : Type} {fault : F} {reference : Nat → Except F Span} {c
       · rename_i h held
         refine ⟨fun r hr => ?_, ntp p List.mem_cons_self, from' p List.mem_cons_self, tail⟩
         dsimp only at hr
-        cases served : now h.world.clock n h.synced h.kb with
+        cases served : now h.world.clock n h.synced (h.kb + slewed h.b n) with
         | none => rw [served] at hr; cases hr
         | some r' =>
           rw [served] at hr
@@ -467,7 +481,7 @@ private def τ (p : Nat) : Nat := 100000000000 + p
 private def primed : Point := ⟨base, 0, 100⟩
 private def before : Point := ⟨base + second, second, 100⟩
 private def stepped : Point := ⟨base + 10 * second + 5 * ms, 10 * second, 100⟩
-private def slewed : Point := ⟨base + 40 * second, 40 * second - 5 * ms, 100⟩
+private def settled : Point := ⟨base + 40 * second, 40 * second - 5 * ms, 100⟩
 private def unslewed : Point := ⟨base + 40 * second + 5 * ms, 40 * second, 100⟩
 
 private def old : Measured := ⟨0, 0, base⟩
@@ -538,15 +552,18 @@ private theorem single {mid last : List Measured} (a : ∀ m ∈ mid, m.dated �
 
 private theorem steady : Steady τ := fun _ _ h => by unfold τ; omega
 
-/-- A run up to a reading at `last`: the system clock is stepped 5 ms ahead,
+/-- A run up to a reading at `last`, each reading's moment 1 µs after its
+sample: the system clock is stepped 5 ms ahead,
 a reading carries it, and two refreshes see reports of `first` and then
 `second'`. -/
 private def run (first second' : List Source) (last : Point) : List Step :=
-  [.sample true 300000 second, .read before base 1000000000,
-    .sample true 300000 (10 * second), .read stepped (base + 5 * ms) 10000000000,
+  [.sample true 300000 (second - 1000) second, .read before base 1000000000,
+    .sample true 300000 (10 * second - 1000) (10 * second),
+    .read stepped (base + 5 * ms) 10000000000,
     .refresh ⟨100, true, first⟩ (30 * second) (30 * second) (30 * second),
     .refresh ⟨101, true, second'⟩ (31 * second) (31 * second) (31 * second),
-    .sample true 300000 (39 * second), .read last (base + 5 * ms) 40000000000]
+    .sample true 300000 (last.monotonic - 1000) (39 * second),
+    .read last (base + 5 * ms) 40000000000]
 
 private theorem grounds (sees : Report → Report) (c : Chrony) (a b : List Source) {last : Point}
     (near : Near last (base + 5 * ms)) (later : stepped.monotonic ≤ last.monotonic)
@@ -572,11 +589,11 @@ on the second report; and every reading, before and after, brackets actual
 time. -/
 theorem a_run_that_meets_every_hypothesis :
     let c := chrony [new] [new]
-    Assumed id c τ primed base (run one one' slewed) ∧
-      events id (start primed base) (run one one' slewed) =
-        [.read ⟨100999699900, 101000300100⟩ 1000000000,
-          .read ⟨109999699900, 110010300100⟩ 10000000000,
-          .read ⟨139999699900, 140000300100⟩ 40000000000] := by
+    Assumed id c τ primed base (run one one' settled) ∧
+      events id (start primed base) (run one one' settled) =
+        [.read ⟨100999699768, 101000300232⟩ 1000000000,
+          .read ⟨109999699768, 110010300232⟩ 10000000000,
+          .read ⟨139999699768, 140000300232⟩ 40000000000] := by
   refine ⟨⟨grounds _ _ _ _ (by decide) (by decide)
     (behaves _ _) ?_ ?_, forward (by decide), single (by decide) (by decide),
     ?_⟩, by decide⟩ <;> simp only [run, Throughout] <;> decide
@@ -593,7 +610,7 @@ theorem the_rule_that_skipped_offline_sources_misses :
     let c := chrony [new, old] [new, old]
     Assumed reachable c τ primed base (run two two' unslewed) ∧
       (events reachable (start primed base) (run two two' unslewed)).getLast? =
-        some (.read ⟨140004699900, 140005300100⟩ 40000000000) ∧
+        some (.read ⟨140004699768, 140005300232⟩ 40000000000) ∧
       τ 40000000000 = 140000000000 := by
   refine ⟨⟨grounds _ _ _ _ (by decide) (by decide)
     (behaves _ _) ?_ ?_, forward (by decide), single (by decide) (by decide),
@@ -603,7 +620,7 @@ theorem the_rule_that_skipped_offline_sources_misses :
 actual time. -/
 theorem the_rule_keeps_that_carry :
     (events id (start primed base) (run two two' unslewed)).getLast? =
-      some (.read ⟨139999699800, 140010300200⟩ 40000000000) := by decide
+      some (.read ⟨139999699668, 140010300332⟩ 40000000000) := by decide
 
 /-- A release between a reading's sample and its moment. The run meets every
 hypothesis: the kernel is read before chrony's update, and the second refresh
@@ -612,19 +629,22 @@ reference, holds actual time. Made from the live one with the same kernel
 sample, as before #83, it ends 4.7 ms past it. -/
 theorem a_release_between_a_sample_and_its_moment :
     let c := chrony [new] [new]
+    let soon : Point := ⟨base + up + 2000 + 5 * ms, up + 2000, 100⟩
     let sampled : List Step :=
-      [.sample true 300000 second, .read before base 1000000000,
-        .sample true 300000 (10 * second), .read stepped (base + 5 * ms) 10000000000,
+      [.sample true 300000 (second - 1000) second, .read before base 1000000000,
+        .sample true 300000 (10 * second - 1000) (10 * second),
+        .read stepped (base + 5 * ms) 10000000000,
         .refresh ⟨100, true, one⟩ (30 * second) (30 * second) (30 * second),
-        .sample true 300000 (30 * second),
-        .refresh ⟨101, true, one'⟩ (31 * second) (31 * second) (31 * second)]
-    let steps := sampled ++ [.read unslewed (base + 5 * ms) 40000000000]
+        .sample true 300000 (up - 1000) (up - 1000),
+        .refresh ⟨101, true, one'⟩ (up + 1000) (up + 1000) (up + 1000)]
+    let steps := sampled ++ [.read soon (base + 5 * ms) 30500002000]
     let live := (sampled.foldl (next id) (start primed base)).world.clock
     Assumed id c τ primed base steps ∧ live.carry = Carry.start ∧
       (events id (start primed base) steps).getLast? =
-        some (.read ⟨139999699800, 140010300200⟩ 40000000000) ∧
-      now live unslewed true 300000 = some ⟨140004699900, 140005300100⟩ ∧
-      τ 40000000000 = 140000000000 := by
+        some (.read ⟨130499701418, 130510302582⟩ 30500002000) ∧
+      now live soon true (300000 + slewed (up - 1000) soon) =
+        some ⟨130504701518, 130505302482⟩ ∧
+      τ 30500002000 = 130500002000 := by
   refine ⟨⟨⟨steady, ⟨by decide, ?_⟩, by decide, behaves _ _, ?_, ?_, ?_, by decide⟩,
     forward (by decide), single (by decide) (by decide), ?_⟩, by decide, by decide, by decide,
     by decide⟩
@@ -643,7 +663,7 @@ theorem a_filtered_sample_breaks_single :
     Grounds id c τ primed base (run one one' unslewed) ∧ Forward c ∧
       Throughout id (Seen c) (start primed base) (run one one' unslewed) ∧ ¬Single c ∧
       (events id (start primed base) (run one one' unslewed)).getLast? =
-        some (.read ⟨140004699900, 140005300100⟩ 40000000000) := by
+        some (.read ⟨140004699768, 140005300232⟩ 40000000000) := by
   refine ⟨grounds _ _ _ _ (by decide) (by decide)
     (behaves _ _) ?_ ?_, forward (by decide), ?_, ?_, by decide⟩
   iterate 3 (simp only [run, Throughout]; decide)
@@ -657,11 +677,12 @@ step of it as A12 has it, and nothing is carried. -/
 theorem an_unseen_step_undone_breaks_seen :
     let c := chrony [new] [new]
     let late : Point := ⟨base + 40 * second - 5 * ms, 40 * second - 5 * ms, 100⟩
-    let steps : List Step := [.sample true 300000 (39 * second), .read late base 40000000000]
+    let steps : List Step :=
+      [.sample true 300000 (late.monotonic - 1000) (39 * second), .read late base 40000000000]
     Grounds id c τ primed base steps ∧ Forward c ∧ Single c ∧
       ¬Throughout id (Seen c) (start primed base) steps ∧
       events id (start primed base) steps =
-        [.read ⟨139994699900, 139995300100⟩ 40000000000] ∧
+        [.read ⟨139994699768, 139995300232⟩ 40000000000] ∧
       τ 40000000000 = 140000000000 := by
   refine ⟨⟨steady, ⟨by decide, ?_⟩, by decide, behaves _ _,
     ?_, ?_, ?_, by decide⟩, forward (by decide), single (by decide) (by decide), ?_, by decide,
@@ -697,10 +718,10 @@ and keeps the sample, shifted. A process that starts then meets every
 hypothesis, and its reading holds actual time. -/
 theorem a_process_started_after_chronys_own_step :
     let c := holding (base - 2 * second) fun t => if t < -5 * second then 0 else 2 * second
-    let steps : List Step := [.sample true 300000 second, .read stepless base 10000000000]
+    let steps : List Step := [.sample true 300000 (10 * second - 1000) (10 * second - 1000), .read stepless base 10000000000]
     Assumed id c τ primed base steps ∧
       events id (start primed base) steps =
-        [.read ⟨109999699900, 110000300100⟩ 10000000000] ∧
+        [.read ⟨109999699768, 110000300232⟩ 10000000000] ∧
       τ 10000000000 = 110000000000 := by
   refine ⟨⟨⟨steady, ⟨by decide, ?_⟩, by decide, holding_behaves _ _, ?_, ?_, ?_, by decide⟩,
     holding_forward _ _, holding_single _ _, ?_⟩, by decide, by decide⟩
@@ -717,11 +738,12 @@ theorem an_unmeasured_step_before_the_start_breaks_seen :
     let c := holding base fun _ => 0
     let m : Point := ⟨base + 5 * ms, 0, 100⟩
     let late : Point := ⟨base + 10 * second + 5 * ms, 10 * second, 100⟩
-    let steps : List Step := [.sample true 300000 second, .read late (base + 5 * ms) 10000000000]
+    let steps : List Step := [.sample true 300000 (late.monotonic - 1000) (late.monotonic - 1000),
+      .read late (base + 5 * ms) 10000000000]
     Grounds id c τ m (base + 5 * ms) steps ∧ Forward c ∧ Single c ∧
       ¬Throughout id (Seen c) (start m (base + 5 * ms)) steps ∧
       events id (start m (base + 5 * ms)) steps =
-        [.read ⟨110004699900, 110005300100⟩ 10000000000] ∧
+        [.read ⟨110004699768, 110005300232⟩ 10000000000] ∧
       τ 10000000000 = 110000000000 := by
   refine ⟨⟨steady, ⟨by decide, ?_⟩, by decide, holding_behaves _ _, ?_, ?_, ?_, by decide⟩,
     holding_forward _ _, holding_single _ _, ?_, by decide, by decide⟩
@@ -741,7 +763,7 @@ theorem a_late_old_sample_breaks_forward :
       Grounds id c τ primed base (run one one' unslewed) ∧ Single c ∧
         Throughout id (Seen c) (start primed base) (run one one' unslewed) ∧ ¬Forward c ∧
         (events id (start primed base) (run one one' unslewed)).getLast? =
-          some (.read ⟨140004699900, 140005300100⟩ 40000000000) := by
+          some (.read ⟨140004699768, 140005300232⟩ 40000000000) := by
   intro then' h
   simp only [List.mem_cons, List.not_mem_nil, or_false] at h
   rcases h with rfl | rfl

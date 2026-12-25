@@ -14,7 +14,7 @@ NTP cross-check mode in [chrony or NTP says when a step is measured](chrony-or-n
 
 - A clock of its own, composed of two in named roles: a `LinuxClock` as primary and an `NtpClock` as reference.
 - A disagreement is carried as a step of the Linux clock, so the one rule that releases a step, chrony's reports, ends it too.
-- The carry is the distance from the system clock to the far edge of NTP's reading, plus `maxerror` and the moment's uncertainty. chrony rewrites `maxerror` before it has measured a step, and may still be slewing out an error that offset part of the step, so the step left can be that much larger than the distance.
+- The carry is the distance from the system clock to the far edge of NTP's reading, plus `maxerror`, what the system clock may have slewed since `maxerror` was read, and the moment's uncertainty. chrony rewrites `maxerror` before it has measured a step, and may still be slewing out an error that offset part of the step, so the step left can be that much larger than the distance.
 - The narrower reading is served, with no state of doubt.
 - The clock faults only when both of its clocks do, or its own floor does, so losing one side costs the check, not the clock. `ClockStatus` shows the check is off.
 - A chosen reading that ends short of the floor faults `Regressed`, even where the other clock's would not: an earlier reading was wrong, and the clock can't tell which side to trust.
