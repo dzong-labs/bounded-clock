@@ -62,8 +62,9 @@ pub(crate) struct Sampled {
 
 impl Sampled {
     fn slewed(self, now: Moment) -> u64 {
-        let latest = now.monotonic.saturating_add(now.uncertainty.div_ceil(2));
-        latest.saturating_sub(self.before).div_ceil(SLEW_DIVISOR)
+        now.latest()
+            .saturating_sub(self.before)
+            .div_ceil(SLEW_DIVISOR)
     }
 }
 
@@ -90,6 +91,8 @@ impl Advanced {
 pub(crate) struct Reference {
     moment: Moment,
     carry: Carry,
+    // A jump `refresh` saw, which the next reading still has to report.
+    unreported: Option<ClockFault>,
 }
 
 impl Reference {
@@ -105,21 +108,47 @@ impl Reference {
             .saturating_add(now.uncertainty.div_ceil(2));
         let divergence = moved - wall::nanos(elapsed);
         let size = divergence.unsigned_abs();
-        let reach = wall::saturate(size).saturating_add(fuzz);
+        let suspended = self.moment.suspended_before(now);
+        // A suspend adds more than any bound can hold, so readings fault until
+        // chrony has measured after it: nothing bounds how far off the kernel
+        // puts the time slept.
+        // A moment that spans the resume has its middle before it, and samples
+        // taken since that middle may be from before the suspend.
+        let (penalty, since) = if suspended {
+            (MAX_BOUND + 1, now.latest())
+        } else {
+            (0, now.monotonic)
+        };
+        let reach = wall::saturate(size)
+            .saturating_add(fuzz)
+            .saturating_add(penalty);
         let sharper =
             self.moment.uncertainty > now.uncertainty.saturating_mul(2).saturating_add(SHARPER_BY);
         // Against a new reference, what hid against the old one is carried.
-        let (moment, carry) = if sharper || size > u128::from(fuzz) {
-            (now, self.carry.next(reach, now.monotonic))
+        let (mut moment, carry) = if suspended || sharper || size > u128::from(fuzz) {
+            (now, self.carry.next(reach, since))
         } else {
             (self.moment, self.carry)
         };
+        // The least upper bound since the last suspend seen, so one a held-up
+        // moment misses is still told by the next.
+        if !suspended {
+            moment.suspended_at_most = self.moment.suspended_at_most.min(now.suspended_at_most);
+        }
         let advanced = Advanced {
-            step: wall::step(divergence, fuzz, SLEWED_TOGETHER).map(drop),
+            step: match self.unreported {
+                Some(fault) => Err(fault),
+                None => wall::step(divergence, fuzz, SLEWED_TOGETHER).map(drop),
+            },
             widening: self.carry.steps().saturating_add(reach),
             carried: carry.steps(),
         };
-        (Self { moment, carry }, advanced)
+        let next = Self {
+            moment,
+            carry,
+            unreported: None,
+        };
+        (next, advanced)
     }
 }
 
@@ -145,6 +174,7 @@ impl State {
             reference: Reference {
                 moment,
                 carry: Carry::default(),
+                unreported: None,
             },
             watch: None,
             unreachable_since: None,
@@ -161,6 +191,11 @@ impl State {
         let (next, advanced) = self.reference.next(now);
         self.reference = next;
         advanced
+    }
+
+    fn observe(&mut self, now: Moment) {
+        let advanced = self.advance(now);
+        self.reference.unreported = advanced.step.err();
     }
 
     // `now.wall` was read within its uncertainty of the instant `over` is
@@ -236,19 +271,19 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     fn prime_from(time: T, chrony: Chrony, kernel: fn() -> Kernel) -> Result<Self, ClockError> {
-        chrony.tracking()?;
+        // The reference is taken first, so a suspend while chrony or the kernel
+        // is read faults the readings.
+        let clock = Self::new(time, chrony);
+        clock.chrony.tracking()?;
         let (state, status, maxerror) = kernel();
         assess(state, status, maxerror, 0)?;
-        Ok(Self {
-            kernel,
-            ..Self::new(time, chrony)
-        })
+        Ok(Self { kernel, ..clock })
     }
 
     fn new(time: T, chrony: Chrony) -> Self {
         let sharpest = std::iter::repeat_with(|| time.moment())
             .take(REFERENCE_MOMENTS)
-            .min_by_key(|moment| moment.uncertainty)
+            .min_by_key(|moment| moment.width())
             .unwrap_or_else(|| time.moment());
         let state = Mutex::new(State::new(sharpest));
         Self {
@@ -282,6 +317,18 @@ impl<T: TimeSource> LinuxClock<T> {
     }
 
     pub fn refresh(&self) -> Result<(), ClockError> {
+        self.observe();
+        self.ask_chrony()
+    }
+
+    // Dates a step or suspend no reading has seen: chrony's samples from before
+    // it is dated never release its carry.
+    fn observe(&self) {
+        let mut state = self.state.lock();
+        state.observe(self.time.moment());
+    }
+
+    fn ask_chrony(&self) -> Result<(), ClockError> {
         let _refreshing = self.refreshing.lock();
         let started = self.time.monotonic();
         let held = self.state.lock().reference.carry.steps() > 0;
@@ -361,8 +408,12 @@ impl<T: TimeSource> Primary for LinuxClock<T> {
         self.state.lock().widen(sampled, over, now);
     }
 
-    fn refresh(&self) -> Result<(), ClockError> {
-        LinuxClock::refresh(self)
+    fn observe(&self) {
+        LinuxClock::observe(self);
+    }
+
+    fn ask_chrony(&self) -> Result<(), ClockError> {
+        LinuxClock::ask_chrony(self)
     }
 
     fn refresh_interval(&self) -> Duration {
@@ -467,8 +518,11 @@ mod verification {
                 monotonic: start,
                 unslewed: start,
                 uncertainty: fits(near([128, 10_128, MAX])),
+                suspended_at_most: fits(near([0])),
+                suspended_at_least: fits(near([0])),
             },
             carry: Carry::default().next(held, start),
+            unreported: None,
         };
         let elapsed: u64 = if kani::any() { 64_000_000_000 } else { 0 };
         let uncertainty: u64 = fits(near([128, MAX]));
@@ -482,21 +536,44 @@ mod verification {
             monotonic: start + elapsed,
             unslewed: start + elapsed,
             uncertainty,
+            suspended_at_most: fits(near([0])),
+            suspended_at_least: fits(near([0])),
         };
         let (next, advanced) = reference.next(now);
 
-        let reach = (jump.abs().min(MAX) + fuzz).min(MAX);
+        let suspended = reference.moment.suspended_at_most < now.suspended_at_least
+            || now.suspended_at_most < reference.moment.suspended_at_least;
+        let penalty = if suspended {
+            i128::from(MAX_BOUND) + 1
+        } else {
+            0
+        };
+        let reach = ((jump.abs().min(MAX) + fuzz).min(MAX) + penalty).min(MAX);
         let widening = (i128::from(held) + reach).min(MAX);
         let jumped = jump.abs() > step + fuzz;
         let sharper = i128::from(reference.moment.uncertainty)
             > (2 * i128::from(uncertainty) + 10_000).min(MAX);
-        let replaced = sharper || jump.abs() > fuzz;
+        let replaced = suspended || sharper || jump.abs() > fuzz;
         let carried = if replaced { widening } else { i128::from(held) };
         assert_eq!(i128::from(advanced.widening), widening);
         assert_eq!(i128::from(advanced.carried), carried);
         assert_eq!(next.carry.steps(), advanced.carried);
-        let kept = if replaced { now } else { reference.moment };
+        let mut kept = if replaced { now } else { reference.moment };
+        if !suspended {
+            kept.suspended_at_most = reference
+                .moment
+                .suspended_at_most
+                .min(now.suspended_at_most);
+        }
         assert_eq!(next.moment, kept);
+        let since = if suspended {
+            (i128::from(now.monotonic) + half(uncertainty)).min(MAX)
+        } else {
+            i128::from(now.monotonic)
+        };
+        let size = if replaced { reach } else { 0 };
+        assert_eq!(next.carry, reference.carry.next(fits(size), fits(since)));
+        assert!(!suspended || advanced.widening > MAX_BOUND);
         assert_eq!(advanced.step.is_err(), jumped);
 
         let within = |u: u64| {
@@ -527,7 +604,7 @@ mod tests {
             fake::{self, Chronyd, chronyd},
         },
         clock::span,
-        crosscheck::CrossCheck,
+        crosscheck::{CrossCheck, tests::server},
         wall::Sample,
     };
 
@@ -563,6 +640,8 @@ mod tests {
             monotonic,
             unslewed: monotonic,
             uncertainty,
+            suspended_at_most: 0,
+            suspended_at_least: 0,
         }
     }
 
@@ -685,6 +764,400 @@ mod tests {
         }
     }
 
+    mod timekeeping {
+        use super::SECOND;
+
+        // Linux v6.12 kernel/time/timekeeping.c on x86, where
+        // read_persistent_clock64 is the CMOS RTC in whole seconds
+        // (arch/x86/kernel/rtc.c:56-80,108-111). Returns the sleep added to
+        // CLOCK_REALTIME and CLOCK_BOOTTIME alike (1817-1835). NTP state isn't
+        // touched (1956, no TK_CLEAR_NTP), and second_overflow doesn't run for the sleep.
+        pub(super) fn suspend_and_resume(
+            xtime: u64,
+            persistent_at_suspend: u64,
+            persistent_at_resume: u64,
+        ) -> u64 {
+            let second = SECOND.cast_signed();
+            let mut suspend_time = persistent_at_suspend.cast_signed();
+            // timekeeping_suspend, 2003-2023, on the first suspend: old_delta
+            // is 0.
+            let delta = xtime.cast_signed() - suspend_time;
+            if delta.div_euclid(second).abs() < 2 {
+                suspend_time += delta;
+            }
+            // timekeeping_resume, 1940-1947.
+            u64::try_from(persistent_at_resume.cast_signed() - suspend_time).unwrap_or(0)
+        }
+    }
+
+    const SUSPENDS: [(u64, u64); 3] = [
+        (5 * SECOND, 0),
+        (600 * SECOND, 30 * MS),
+        (8 * 3600 * SECOND, 1_440 * MS),
+    ];
+
+    const ASLEEP_AT: u64 = 10 * SECOND + 900 * MS;
+
+    fn suspended(slept: u64, rtc_behind: u64) -> (u64, u64) {
+        let xtime = START + ASLEEP_AT;
+        let actual = xtime + slept;
+        let whole = |at: u64| at - at % SECOND;
+        let injected =
+            timekeeping::suspend_and_resume(xtime, whole(xtime), whole(actual - rtc_behind));
+        (injected, actual)
+    }
+
+    const UNSYNCHRONIZED: Result<Reading, ClockFault> = Err(ClockFault::Unsynchronized);
+
+    // chrony slews the system clock to actual time, and a later update rests
+    // only on samples taken since. Reads `status().carried` after each, so a
+    // sample from before the suspend is seen to release nothing.
+    fn measured(
+        time: &ManualTime,
+        state: &std::sync::Mutex<Chronyd>,
+        actual: u64,
+        refresh: impl Fn() -> Result<(), ClockError>,
+        carried: impl Fn() -> Option<u64>,
+    ) -> TestResult<u64> {
+        let slew = Duration::from_secs(20);
+        let behind = Duration::from_nanos(actual) - Duration::from_nanos(time.wall());
+        let counted = slew + behind;
+        time.advance_slewed(slew, counted);
+        let actual = actual + slew.as_nanos() as u64;
+        let held = carried();
+        // As old as the slew or older, so from before the suspend.
+        let old = u32::try_from(counted.as_secs())?;
+        for (update, since_sample) in [(100, old), (110, old), (120, old - 4)] {
+            if let Ok(mut chronyd) = state.lock() {
+                *chronyd = measuring(update, since_sample);
+            }
+            refresh()?;
+            assert_eq!(carried(), held, "{update} {since_sample}");
+        }
+        for update in [130, 140] {
+            if let Ok(mut chronyd) = state.lock() {
+                *chronyd = measuring(update, 3);
+            }
+            refresh()?;
+        }
+        assert_eq!(carried(), Some(0));
+        Ok(actual)
+    }
+
+    #[test]
+    fn a_linux_clock_faults_after_a_suspend_until_chrony_has_measured() -> TestResult {
+        for (slept, rtc_behind) in SUSPENDS {
+            let time = Arc::new(ManualTime::new(START));
+            let (chrony, state) = chronyd(measuring(100, 0))?;
+            let mut clock = built(&time, chrony);
+            clock.kernel = synced;
+            time.advance(Duration::from_nanos(ASLEEP_AT));
+            clock.now()?;
+            let (injected, actual) = suspended(slept, rtc_behind);
+            time.suspend(Duration::from_nanos(injected));
+            assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
+            assert_eq!(clock.now(), UNSYNCHRONIZED);
+            assert_eq!(clock.refresh_interval(), crate::HELD_POLL);
+            let actual = measured(
+                &time,
+                &state,
+                actual,
+                || clock.refresh(),
+                || clock.status().carried,
+            )?;
+            let reading = clock.now()?;
+            assert!(holds(reading, actual), "{actual} {reading:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_suspend_is_dated_by_the_refresh_after_it_on_a_clock_nothing_reads() -> TestResult {
+        for (slept, rtc_behind) in SUSPENDS {
+            let time = Arc::new(ManualTime::new(START));
+            let (chrony, state) = chronyd(measuring(100, 0))?;
+            let mut clock = built(&time, chrony);
+            clock.kernel = synced;
+            time.advance(Duration::from_nanos(ASLEEP_AT));
+            let (injected, actual) = suspended(slept, rtc_behind);
+            time.suspend(Duration::from_nanos(injected));
+            clock.refresh()?;
+            assert_eq!(clock.refresh_interval(), crate::HELD_POLL);
+            let actual = measured(
+                &time,
+                &state,
+                actual,
+                || clock.refresh(),
+                || clock.status().carried,
+            )?;
+            let hour = Duration::from_secs(3_600);
+            time.advance(hour);
+            let reading = clock.now()?;
+            assert!(
+                holds(reading, actual + hour.as_nanos() as u64),
+                "{reading:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_jump_a_refresh_sees_is_still_the_next_readings_to_report() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let mut clock = built(&time, chrony);
+        clock.kernel = synced;
+        let by = 20 * MS as i64;
+        time.step(by);
+        clock.refresh()?;
+        assert_eq!(clock.refresh_interval(), crate::HELD_POLL);
+        clock.refresh()?;
+        assert_eq!(clock.status().fault, None);
+        assert_eq!(clock.now(), Err(ClockFault::Jumped { by }));
+        clock.now()?;
+        // The sync beside chrony's read has no servers to ask.
+        let checked = checked(time.clone(), chronyd(Chronyd::default())?.0, 0);
+        assert_eq!(checked.refresh_interval(), crate::POLL);
+        time.suspend(Duration::from_secs(5));
+        let _ = checked.refresh();
+        assert_eq!(checked.refresh_interval(), crate::HELD_POLL);
+        Ok(())
+    }
+
+    #[test]
+    fn an_ntp_clock_faults_after_a_suspend_until_the_next_sync() -> TestResult {
+        for (slept, rtc_behind) in SUSPENDS {
+            let time = Arc::new(ManualTime::new(START));
+            let sample = Sample {
+                offset: 0,
+                bound: 2 * MS,
+            };
+            let clock = NtpClock::holding(Servers::none(), sample, time.clone());
+            // Enough of a window that the old samples would measure the
+            // kernel's error as drift.
+            time.advance(Duration::from_nanos(ASLEEP_AT));
+            clock.sampled().add(sample)?;
+            let (injected, actual) = suspended(slept, rtc_behind);
+            time.suspend(Duration::from_nanos(injected));
+            assert_eq!(clock.now(), UNSYNCHRONIZED);
+            assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
+            let offset = actual.cast_signed() - time.wall().cast_signed();
+            clock.sampled().add(Sample {
+                offset,
+                bound: 2 * MS,
+            })?;
+            let reading = clock.now()?;
+            assert!(holds(reading, actual), "{actual} {reading:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cross_checked_clock_serves_the_side_that_has_measured_after_a_suspend() -> TestResult {
+        for (slept, rtc_behind) in SUSPENDS {
+            let time = Arc::new(ManualTime::new(START));
+            let (chrony, state) = chronyd(measuring(100, 0))?;
+            let clock = checked(time.clone(), chrony, 0);
+            time.advance(Duration::from_nanos(ASLEEP_AT));
+            clock.now()?;
+            let (injected, actual) = suspended(slept, rtc_behind);
+            time.suspend(Duration::from_nanos(injected));
+            assert_eq!(clock.now(), UNSYNCHRONIZED);
+            assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
+            let offset = actual.cast_signed() - time.wall().cast_signed();
+            clock.reference().sampled().add(Sample {
+                offset,
+                bound: 10 * MS,
+            })?;
+            let reading = clock.now()?;
+            assert!(holds(reading, actual), "{actual} {reading:?}");
+            assert_eq!(
+                clock.status().unchecked,
+                Some(Unchecked::Kernel(ClockFault::Unsynchronized))
+            );
+            let actual = measured(
+                &time,
+                &state,
+                actual,
+                // The sync beside chrony's read has no servers to ask.
+                || {
+                    let _ = clock.refresh();
+                    Ok(())
+                },
+                || clock.status().carried,
+            )?;
+            clock.reference().sampled().add(Sample {
+                offset: actual.cast_signed() - time.wall().cast_signed(),
+                bound: 10 * MS,
+            })?;
+            let reading = clock.now()?;
+            assert!(holds(reading, actual), "{actual} {reading:?}");
+            assert_eq!(clock.status().unchecked, None);
+        }
+        Ok(())
+    }
+
+    struct Interrupted {
+        time: Arc<ManualTime>,
+        between: Duration,
+        asleep_before: Mutex<Option<u32>>,
+    }
+
+    impl Interrupted {
+        fn new(between: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                time: Arc::new(ManualTime::new(START)),
+                between,
+                asleep_before: Mutex::new(None),
+            })
+        }
+
+        fn interrupt(&self) -> &ManualTime {
+            self.time.advance(self.between);
+            let mut left = self.asleep_before.lock();
+            if *left == Some(0) {
+                self.time.suspend(Duration::from_micros(1));
+            }
+            *left = left.and_then(|reads| reads.checked_sub(1));
+            &self.time
+        }
+    }
+
+    impl TimeSource for Interrupted {
+        fn wall(&self) -> u64 {
+            self.interrupt().wall()
+        }
+
+        fn monotonic(&self) -> u64 {
+            self.interrupt().monotonic()
+        }
+
+        fn unslewed(&self) -> u64 {
+            self.interrupt().unslewed()
+        }
+
+        fn awake(&self) -> u64 {
+            self.interrupt().awake()
+        }
+    }
+
+    #[test]
+    fn no_reading_after_a_suspend_is_served_wherever_in_a_reading_it_falls() -> TestResult {
+        // The monotonic read and the kernel's, then the six of a moment.
+        for read in 0..7 {
+            for cross_checked in [false, true] {
+                let time = Interrupted::new(Duration::ZERO);
+                let (chrony, _) = chronyd(Chronyd::default())?;
+                let mut primary = LinuxClock::new(time.clone(), chrony);
+                primary.kernel = synced;
+                let actual = time.time.wall();
+                let now: Box<dyn Fn() -> Result<Reading, ClockFault>> = if cross_checked {
+                    let sample = Sample {
+                        offset: 0,
+                        bound: 10 * MS,
+                    };
+                    let reference = NtpClock::holding(Servers::none(), sample, time.clone());
+                    let clock = CrossCheck::new(primary, reference);
+                    Box::new(move || clock.now())
+                } else {
+                    Box::new(move || primary.now())
+                };
+                *time.asleep_before.lock() = Some(read);
+                // A reading served holds actual time before the suspend, as
+                // the call began before it.
+                if let Ok(reading) = now() {
+                    assert!(holds(reading, actual), "{read} {reading:?}");
+                }
+                assert_eq!(now(), UNSYNCHRONIZED, "{read} {cross_checked}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_primed_across_a_suspend_faults() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let asleep = time.clone();
+        DURING_KERNEL_READ.set(Some(Box::new(move || {
+            asleep.suspend(Duration::from_secs(5));
+        })));
+        let clock = LinuxClock::prime_from(time, chrony, synced)?;
+        assert_eq!(clock.now(), UNSYNCHRONIZED);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reading_preempted_between_every_clock_read_doesnt_fault() -> TestResult {
+        let time = Interrupted::new(Duration::from_millis(10));
+        let (chrony, _) = chronyd(Chronyd::default())?;
+        let mut clock = LinuxClock::new(time.clone(), chrony);
+        clock.kernel = synced;
+        let sample = Sample {
+            offset: 0,
+            bound: 100 * MS,
+        };
+        let ntp = NtpClock::holding(Servers::none(), sample, time.clone());
+        for _ in 0..3 {
+            clock.now()?;
+            ntp.now()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_suspend_alone_carries_more_than_any_bound() {
+        let at = |suspended| Moment {
+            suspended_at_most: suspended,
+            suspended_at_least: suspended,
+            ..moment(0, START, 0)
+        };
+        let (_, advanced) = State::new(at(0)).reference.next(at(1));
+        assert!(advanced.widening > MAX_BOUND);
+    }
+
+    #[test]
+    fn a_suspend_a_held_up_moment_misses_is_told_by_the_next() {
+        let held = |monotonic: u64, suspended: (i64, i64), uncertainty| Moment {
+            suspended_at_most: suspended.0,
+            suspended_at_least: suspended.1,
+            ..moment(monotonic, START + monotonic, uncertainty)
+        };
+        let reference = State::new(held(0, (0, 0), 100_000)).reference;
+        // Held up between its reads for longer than the millisecond slept, and
+        // sharper, so it replaces the reference.
+        let (next, missed) = reference.next(held(MS, (1_000_000, -9_000_000), 0));
+        assert!(missed.widening < MAX_BOUND);
+        assert_eq!(next.moment.monotonic, MS);
+        let (_, told) = next.next(held(2 * MS, (1_000_000, 1_000_000), 0));
+        assert!(told.widening > MAX_BOUND);
+    }
+
+    #[test]
+    fn an_exchange_over_a_suspend_is_no_sample() -> TestResult {
+        let time = Arc::new(ManualTime::new(START));
+        let suspending = || {
+            let time = time.clone();
+            server(move || time.suspend(Duration::from_millis(1)))
+        };
+        let servers = Servers::new([suspending()?, suspending()?, suspending()?])
+            .answering_within(Duration::from_secs(4));
+        let faulted = |synced: Result<(), ClockError>| {
+            matches!(synced, Err(ClockError::Fault(ClockFault::Unsynchronized)))
+        };
+        let primed = NtpClock::prime_with(servers.clone(), time.clone()).map(drop);
+        assert!(faulted(primed));
+        let sample = Sample {
+            offset: 0,
+            bound: 10 * MS,
+        };
+        let clock = NtpClock::holding(servers, sample, time);
+        assert!(faulted(clock.resync()));
+        assert_eq!(clock.status().failed_syncs, 1);
+        assert_eq!(clock.now(), UNSYNCHRONIZED);
+        Ok(())
+    }
+
     #[test]
     fn a_foreign_step_is_carried_until_chrony_has_measured_it() -> TestResult {
         let step = 5 * MS;
@@ -783,6 +1256,10 @@ mod tests {
     struct Widths(Mutex<Vec<u64>>);
 
     impl TimeSource for Widths {
+        fn awake(&self) -> u64 {
+            0
+        }
+
         fn wall(&self) -> u64 {
             START
         }

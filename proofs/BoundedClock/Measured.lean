@@ -250,16 +250,18 @@ theorem measured_covers {q : Int} {τ : Taken → Int} {samples : List Taken} {n
 unslewed count justified by the measured allowance rather than assumed. -/
 theorem range_contains_measured {q : Int} {τ : Taken → Int} {samples : List Taken} {num den : Int}
     {t : Taken} {now : Moment} {τ₀ τ₁ lo hi : Int} (h : A6 t.moment now τ₀ τ₁)
-    (seen : h.Seen (grown (of samples) (elapsed t.moment now)))
+    (seen : ¬t.moment.suspendedBefore now → h.Seen (grown (of samples) (elapsed t.moment now)))
     (hq : 0 < q) (hd : 0 < den) (held : ∀ s ∈ samples, Held q s (τ s))
     (steady : Steady q τ num den samples)
-    (c : Counted num den (of samples) (elapsed t.moment now) h.counted)
+    (c : ¬t.moment.suspendedBefore now →
+      Counted num den (of samples) (elapsed t.moment now) h.counted)
     (nanos : 0 ≤ τ₀ ∧ τ₁ ≤ u64Max) (valid : t.moment.Valid ∧ now.Valid)
     (inRange : InRange t.sample (τ₀ - t.moment.wall))
     (read : range t now (of samples) = some (lo, hi)) : lo ≤ τ₁ ∧ τ₁ ≤ hi := by
   have he : 0 ≤ elapsed t.moment now ∧ elapsed t.moment now ≤ u64Max := by
     simp only [elapsed, Aged.elapsed, Moment.Valid, Aged.Moment.Valid] at *; omega
-  exact range_contains h seen (measured_covers hq hd he held steady c) nanos valid inRange read
+  exact range_contains h seen (fun still => measured_covers hq hd he held steady (c still)) nanos
+    valid inRange read
 
 /-- `FASTEST_PPB`. -/
 def fastestPpb : Int := ρ * 1000000000 / (1000000 - ρ)

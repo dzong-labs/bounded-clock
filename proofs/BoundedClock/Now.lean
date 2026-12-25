@@ -66,8 +66,8 @@ def now (older : List Taken) (newest : Taken) (m : Moment) (past : Nat → Bool)
     else (meet ((window older newest).filterMap (range · m g))).bind fun p =>
       (spanning p.1 p.2).bind fun r => if past r.latest then none else some r
 
-example : now [⟨⟨100, 50⟩, ⟨⟨1000, 500⟩, 0, 500⟩⟩] ⟨⟨100, 7⟩, ⟨⟨1000, 500⟩, 2, 500⟩⟩
-    ⟨⟨11000, 10500⟩, 3, 10500⟩ (fun _ => false) = some ⟨11082, 11118⟩ := by decide
+example : now [⟨⟨100, 50⟩, ⟨⟨1000, 500⟩, 0, 500, 0, 0⟩⟩] ⟨⟨100, 7⟩, ⟨⟨1000, 500⟩, 2, 500, 0, 0⟩⟩
+    ⟨⟨11000, 10500⟩, 3, 10500, 0, 0⟩ (fun _ => false) = some ⟨11082, 11118⟩ := by decide
 
 theorem now_spans {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
     {r : Span} (h : now older newest m past = some r) :
@@ -111,11 +111,13 @@ theorem now_brackets {older : List Taken} {newest : Taken} {m : Moment} {past : 
 
 /-- What a sample of the window, read at `m`, rests on: A6 from its moment
 to `m`, with `τ₀` and `τ₁` actual time at each; the unslewed count within
-A5 and, over the baseline, A11's floor; and its moment a valid one. -/
+A5 and, over the baseline, A11's floor; and its moment a valid one. A6's
+limitation and the count are asked only with no change in the time suspended:
+across one, `range` faults. -/
 structure Read (g : Drifting) (num den : Int) (t : Taken) (m : Moment) (τ₀ τ₁ : Int) where
   a6 : A6 t.moment m τ₀ τ₁
-  seen : a6.Seen (grown g (elapsed t.moment m))
-  counted : Counted num den g (elapsed t.moment m) a6.counted
+  seen : ¬t.moment.suspendedBefore m → a6.Seen (grown g (elapsed t.moment m))
+  counted : ¬t.moment.suspendedBefore m → Counted num den g (elapsed t.moment m) a6.counted
   nanos : 0 ≤ τ₀
   valid : t.moment.Valid
 

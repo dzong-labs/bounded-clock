@@ -16,6 +16,10 @@ postdates the latest carry, and chrony has made a reference update since that
 was seen, resting only on sources that were checked. `wall::reading` turns
 the kernel's bound, widened so, into a reading.
 
+A change in the time suspended since the reference, as `Moment::suspended_before`
+tells it, carries more than any bound, so no reading is served until the carry
+is released.
+
 The system clock runs `d` ahead of the monotonic clock, which a time service
 slews with it, so only a step changes `d`. `run_covers` proves the widening
 covers how far `d` has moved since any earlier reference moment. That the
@@ -43,7 +47,7 @@ def carried (c : Carry) : Int := c.steps
 
 /-- `Carry::next`. -/
 def next (c : Carry) (size now : Int) : Carry :=
-  if 0 < size then ⟨min u64Max (c.steps + size), now⟩ else c
+  if 0 < size then ⟨min u64Max (c.steps + size), max c.since now⟩ else c
 
 /-- At the reading that sees it, a step adds to what's carried, saturating at
 `u64::MAX`, and a reading with no step leaves it as it is. -/
@@ -215,11 +219,14 @@ example : settle ⟨5 * ms, 0⟩ (some ⟨0, 10 * second, 100, [1]⟩) ⟨101, t
     (11 * second) (11 * second) =
     (⟨5 * ms, 0⟩, some ⟨0, 11 * second, 101, [1, 2]⟩) := by decide
 
-/-- A `Moment`, as the step comparison reads it. -/
+/-- A `Moment`, as the step comparison reads it: `atMost` and `atLeast` are
+`suspended_at_most` and `suspended_at_least`. -/
 structure Point where
   wall : Int
   monotonic : Int
   uncertainty : Int
+  atMost : Int
+  atLeast : Int
   deriving DecidableEq
 
 /-- `linux::Reference`: the moment readings are compared with, and the carry. -/
@@ -244,21 +251,41 @@ instance (r n : Point) : Decidable (sharper r n) := by unfold sharper; infer_ins
 /-- The system clock's move against the monotonic clock since the reference. -/
 def jump (r n : Point) : Int := n.wall - r.wall - max 0 (n.monotonic - r.monotonic)
 
-/-- The most the system clock can have moved since the reference. -/
-def reach (r n : Point) : Int :=
-  min u64Max (min u64Max (max (jump r n) (-jump r n)) + fuzz r n)
+/-- `Moment::suspended_before`: the time suspended has certainly changed. -/
+def suspends (r n : Point) : Prop := r.atMost < n.atLeast ∨ n.atMost < r.atLeast
 
-/-- The new moment is sharp enough, or the divergence past the fuzz. -/
-def replaced (r n : Point) : Prop := sharper r n ∨ fuzz r n < max (jump r n) (-jump r n)
+instance (r n : Point) : Decidable (suspends r n) := by unfold suspends; infer_instance
+
+/-- Past any bound `wall::reading` takes. -/
+def penalty (r n : Point) : Int := if suspends r n then Now.maxBound + 1 else 0
+
+/-- The most the system clock can have moved since the reference, and past any
+bound across a suspend. -/
+def reach (r n : Point) : Int :=
+  min u64Max (min u64Max (min u64Max (max (jump r n) (-jump r n)) + fuzz r n) + penalty r n)
+
+/-- A suspend, a new moment sharp enough, or the divergence past the fuzz. -/
+def replaced (r n : Point) : Prop :=
+  suspends r n ∨ sharper r n ∨ fuzz r n < max (jump r n) (-jump r n)
 
 instance (r n : Point) : Decidable (replaced r n) := by unfold replaced; infer_instance
 
 /-- What `Reference::next` carries: nothing keeps the reference. -/
 def size (r n : Point) : Int := if replaced r n then reach r n else 0
 
+/-- The reference's moment after `n`: the least upper bound on the time
+suspended since the last suspend seen. -/
+def keptMoment (r n : Point) : Point :=
+  let m := if replaced r n then n else r
+  if suspends r n then m else { m with atMost := min r.atMost n.atMost }
+
+/-- When the carry dates from: after a suspend, the latest end of the moment. -/
+def since (r n : Point) : Int :=
+  if suspends r n then min u64Max (n.monotonic + half n.uncertainty) else n.monotonic
+
 /-- `Reference::next`. -/
 def advance (t : Reference) (n : Point) : Reference :=
-  ⟨if replaced t.moment n then n else t.moment, next t.carry (size t.moment n) n.monotonic⟩
+  ⟨keptMoment t.moment n, next t.carry (size t.moment n) (since t.moment n)⟩
 
 /-- What the reading at `n` widens the kernel's bound by: the steps carried
 before it, and `reach`; `none` for `Jumped`. -/
@@ -302,6 +329,11 @@ def World.step (w : World) : Event → World
     else { w with clock := advance w.clock n }
   | .raise s now => { w with clock := { w.clock with carry := next w.clock.carry s now } }
   | .release => ⟨{ w.clock with carry := start }, w.d, [w.d]⟩
+
+theorem step_read_clock (w : World) (n : Point) (d : Int) :
+    (w.step (.read n d)).clock = advance w.clock n := by
+  simp only [World.step]
+  split <;> rfl
 
 def World.run (w : World) (es : List Event) : World := es.foldl World.step w
 
@@ -347,15 +379,51 @@ theorem fuzz_nonneg {r n : Point} (hr : 0 ≤ r.uncertainty) (hn : 0 ≤ n.uncer
   unfold fuzz half u64Max
   omega
 
+theorem penalty_nonneg (r n : Point) : 0 ≤ penalty r n := by
+  unfold penalty Now.maxBound
+  split <;> omega
+
+theorem reach_nonneg {r n : Point} (hr : 0 ≤ r.uncertainty) (hn : 0 ≤ n.uncertainty) :
+    0 ≤ reach r n := by
+  have := fuzz_nonneg hr hn
+  have := penalty_nonneg r n
+  unfold reach u64Max
+  omega
+
 theorem size_nonneg {r n : Point} (hr : 0 ≤ r.uncertainty) (hn : 0 ≤ n.uncertainty) :
     0 ≤ size r n := by
-  have hf := fuzz_nonneg hr hn
-  unfold size reach u64Max
+  have := reach_nonneg hr hn
+  unfold size
   split <;> omega
+
+/-- A widening `wall::reading` can take comes with no suspend since the
+reference, and no carry past it. -/
+theorem served {t : Reference} {n : Point} (hc : 0 ≤ t.carry.steps) (hr : 0 ≤ t.moment.uncertainty)
+    (hn : 0 ≤ n.uncertainty) (h : min u64Max (carried t.carry + reach t.moment n) ≤ Now.maxBound) :
+    ¬suspends t.moment n ∧ t.carry.steps ≤ Now.maxBound := by
+  have := reach_nonneg hr hn
+  have := fuzz_nonneg hr hn
+  refine ⟨fun s => ?_, by unfold carried Now.maxBound u64Max at *; omega⟩
+  have : penalty t.moment n = Now.maxBound + 1 := ite_eq_left s
+  unfold reach carried Now.maxBound u64Max at *
+  omega
+
+theorem kept_near {r n : Point} {d : Int} (h : Near (if replaced r n then n else r) d) :
+    Near (keptMoment r n) d := by
+  unfold keptMoment
+  dsimp only
+  split <;> exact h
+
+theorem kept_monotonic (r n : Point) :
+    (keptMoment r n).monotonic = (if replaced r n then n else r).monotonic := by
+  unfold keptMoment
+  dsimp only
+  split <;> rfl
 
 /-- `reach` is as far as `d` has moved since the reference. -/
 theorem reach_covers {r n : Point} {dr dn : Int} (hr : Near r dr) (hn : Near n dn)
     (le : r.monotonic ≤ n.monotonic) : min i64Max (apart dn dr) ≤ reach r n := by
+  have := penalty_nonneg r n
   unfold Near half at hr hn
   unfold apart reach jump fuzz half u64Max i64Max at *
   omega
@@ -367,20 +435,19 @@ theorem step_invariant {w : World} (inv : Invariant w) {e : Event} {rest : List 
   | read n d =>
     obtain ⟨near, le, _⟩ := honest
     have hs := size_nonneg (r := w.clock.moment) (n := n) inv.near.1 near.1
-    have raised := next_valid v (size w.clock.moment n) n.monotonic
+    have raised := next_valid v (size w.clock.moment n) (since w.clock.moment n)
     simp only [World.step]
     split
     · rename_i h
-      have moved : (advance w.clock n).moment = n := by
-        unfold advance
-        exact ite_eq_left h
+      have moved : Near (advance w.clock n).moment d :=
+        kept_near (by rw [ite_eq_left h]; exact near)
       have carry : (advance w.clock n).carry.steps =
           min u64Max (w.clock.carry.steps + reach w.clock.moment n) := by
         have sized : size w.clock.moment n = reach w.clock.moment n := ite_eq_left h
         rw [← sized]
-        exact next_carried inv.valid hs n.monotonic
+        exact next_carried inv.valid hs (since w.clock.moment n)
       have covers := reach_covers inv.near near le
-      refine ⟨by rw [moved]; exact near, by unfold advance; exact raised.1, ?_⟩
+      refine ⟨moved, by unfold advance; exact raised.1, ?_⟩
       intro a mem
       dsimp only at mem ⊢
       rw [carry]
@@ -392,13 +459,16 @@ theorem step_invariant {w : World} (inv : Invariant w) {e : Event} {rest : List 
         unfold apart i64Max u64Max at *
         omega
     · rename_i h
-      have same : advance w.clock n = w.clock := by
+      have same : (advance w.clock n).carry = w.clock.carry := by
         have sized : size w.clock.moment n = 0 := ite_eq_right h
         unfold advance next
-        rw [sized, ite_eq_right h]
+        rw [sized]
         rfl
+      refine ⟨kept_near (by rw [ite_eq_right h]; exact inv.near), by rw [same]; exact v, ?_⟩
+      intro a mem
+      dsimp only at mem ⊢
       rw [same]
-      exact inv
+      exact inv.within a mem
   | raise s now =>
     have raised := next_valid v s now
     exact ⟨inv.near, raised.1, fun a ha => Int.le_trans (inv.within a ha) raised.2⟩
@@ -429,21 +499,20 @@ theorem step_honest {w : World} {e : Event} {rest : List Event}
   cases e with
   | read n d =>
     obtain ⟨_, le, tail⟩ := honest
+    have moved : (advance w.clock n).moment.monotonic =
+        (if replaced w.clock.moment n then n else w.clock.moment).monotonic :=
+      kept_monotonic _ _
     simp only [World.step]
     split
     · rename_i h
-      have moved : (advance w.clock n).moment = n := by
-        unfold advance
-        exact ite_eq_left h
+      rw [ite_eq_left h] at moved
       dsimp only
       rw [moved]
       exact tail
     · rename_i h
-      have same : (advance w.clock n).moment = w.clock.moment := by
-        unfold advance
-        exact ite_eq_right h
+      rw [ite_eq_right h] at moved
       dsimp only
-      rw [same]
+      rw [moved]
       exact weaken _ _ _ le tail
   | raise s now => exact honest.2
   | release => exact honest
@@ -466,10 +535,7 @@ theorem widen_covers {w : World} (inv : Invariant w) {n : Point} {d x : Int} (ne
   have v := inv.valid
   unfold Carry.Valid at v
   have covers := reach_covers inv.near near le
-  have self : 0 ≤ reach w.clock.moment n := by
-    have := fuzz_nonneg (r := w.clock.moment) (n := n) inv.near.1 near.1
-    unfold reach u64Max
-    omega
+  have self := reach_nonneg (r := w.clock.moment) (n := n) inv.near.1 near.1
   rcases List.mem_cons.mp mem with rfl | mem
   · unfold apart carried u64Max at *
     omega
@@ -489,10 +555,10 @@ theorem run_covers {m n : Point} {dm d x a : Int} {es : List Event} (start : Nea
     (es := es) (post := [.read n d]) honest
   exact widen_covers inv near le h cap mem
 
-private def primed : Point := ⟨0, 0, 8 * ms⟩
-private def sharp : Point := ⟨second, second, 100⟩
-private def stepped5 : Point := ⟨2 * second + 5 * ms, 2 * second, 100⟩
-private def later : Point := ⟨3 * second + 5 * ms, 3 * second, 100⟩
+private def primed : Point := ⟨0, 0, 8 * ms, 0, 0⟩
+private def sharp : Point := ⟨second, second, 100, 0, 0⟩
+private def stepped5 : Point := ⟨2 * second + 5 * ms, 2 * second, 100, 0, 0⟩
+private def later : Point := ⟨3 * second + 5 * ms, 3 * second, 100, 0, 0⟩
 private def history : List Event :=
   [.read sharp 0, .read stepped5 (5 * ms), .release, .read later (5 * ms)]
 
@@ -517,13 +583,20 @@ estimate stands 5 ms off, at no reference moment. -/
 theorem unseen_step_undone_is_missed :
     ∃ (m n : Point) (d a x : Int), Near m d ∧ Near n d ∧ m.monotonic ≤ n.monotonic ∧
       widen (prime m d).clock n = some x ∧ a ∉ d :: (prime m d).past ∧ x < apart d a :=
-  ⟨⟨0, 0, 0⟩, ⟨second, second, 0⟩, 0, 5 * ms, 0, by decide, by decide, by decide, by decide,
+  ⟨⟨0, 0, 0, 0, 0⟩, ⟨second, second, 0, 0, 0⟩, 0, 5 * ms, 0, by decide, by decide, by decide, by decide,
     by decide, by decide⟩
 
 /-- `wall::reading`. -/
 def reading (at' bound : Int) : Option Span :=
   if Now.maxBound < bound then none
   else some ⟨Now.clamp (at' - bound), Now.clamp (at' + bound)⟩
+
+theorem reading_bound {at' bound : Int} {r : Span} (h : reading at' bound = some r) :
+    bound ≤ Now.maxBound := by
+  unfold reading at h
+  split at h
+  · cases h
+  · omega
 
 example : reading 5 7 = some ⟨0, 12⟩ := by decide
 example : reading (u64Max - 1) 7 = some ⟨18446744073709551607, 18446744073709551615⟩ := by decide

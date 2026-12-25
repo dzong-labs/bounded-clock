@@ -187,6 +187,7 @@ fn sync(
             entry.peer.association.take()
         })
         .collect();
+    let asked_at = time.moment();
     let answered = query_all(&asked, associations, time);
     let mut replies = Vec::new();
     for (entry, (reply, association)) in asked.iter_mut().zip(answered) {
@@ -194,8 +195,12 @@ fn sync(
         replies.push(reply);
     }
     let at = time.moment();
-    let sample =
+    let mut sample =
         agree(&mut asked, replies, now, at, &mut report).map(|sample| Taken { sample, at });
+    // A round trip over a suspend is counted no better than the suspend.
+    if asked_at.suspended_before(at) {
+        sample = sample.and(Err(ClockFault::Unsynchronized.into()));
+    }
     for (server, peer) in servers.list.iter().zip(peers.iter()) {
         let name = &server.name;
         if peer.schedule.denied {
@@ -315,6 +320,8 @@ mod fixtures {
             monotonic,
             unslewed: monotonic,
             uncertainty,
+            suspended_at_most: 0,
+            suspended_at_least: 0,
         }
     }
 }

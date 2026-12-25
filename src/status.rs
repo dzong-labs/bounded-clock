@@ -32,6 +32,8 @@ pub struct ClockStatus {
     pub failed_syncs: u64,
     pub last_sync: Option<SyncReport>,
     pub drift: Option<Drift>,
+    /// The steps of the system clock a `LinuxClock` still carries, in
+    /// nanoseconds. A suspend counts as more than 1 s, however long it was.
     pub carried: Option<u64>,
     pub chrony_unreachable: Option<Duration>,
     pub unchecked: Option<Unchecked>,

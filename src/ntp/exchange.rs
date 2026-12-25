@@ -273,7 +273,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::ntp::fixtures::{NOW, TestResult, reply};
+    use crate::ntp::fixtures::{NOW, TestResult, moment, reply};
 
     #[test]
     fn each_address_gets_an_equal_share_of_the_time_left() {
@@ -514,6 +514,10 @@ mod tests {
     struct Preempted(AtomicU64);
 
     impl TimeSource for Preempted {
+        fn awake(&self) -> u64 {
+            0
+        }
+
         fn wall(&self) -> u64 {
             0
         }
@@ -530,12 +534,7 @@ mod tests {
 
     #[test]
     fn a_reply_is_never_received_before_it_came() {
-        let sent = Moment {
-            wall: 50_000_000_000,
-            monotonic: 0,
-            unslewed: 0,
-            uncertainty: 0,
-        };
+        let sent = moment(50_000_000_000, 0, 0);
         let received = received(sent, &Preempted(AtomicU64::new(0)));
         assert!(received >= 50_030_000_000, "{received}");
     }
