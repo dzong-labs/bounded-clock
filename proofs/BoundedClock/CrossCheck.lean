@@ -228,6 +228,12 @@ theorem honest_earlier {τ : Nat → Nat} {es : List Floor.Event} {early late : 
     | read raw p => exact ⟨h.1, Nat.le_trans le h.2.1, h.2.2⟩
     | reset => exact h
 
+theorem held_earlier {F : Type} {τ : Nat → Nat} {reads : List (Read F)} {early late : Nat}
+    (le : early ≤ late) (h : Held τ late reads) : Held τ early reads := by
+  cases reads with
+  | nil => trivial
+  | cons x rest => exact ⟨h.1, h.2.1, Nat.le_trans le h.2.2.1, h.2.2.2⟩
+
 /-- While both clocks hold actual time, what's served is an honest history, so
 `Floor.honest_reads` holds of it: the floor never faults `Regressed`, and
 each reading served holds actual time. `Floor.earliest_never_falls` needs no

@@ -388,6 +388,23 @@ mod verification {
     use crate::wall::verification::{fits, near};
 
     #[kani::proof]
+    fn a_raw_reading_matches_the_model() {
+        const MAX: i128 = u64::MAX as i128;
+        let kernel: Kernel = (kani::any(), kani::any(), kani::any());
+        let widen: u64 = fits(near([0, i128::from(MAX_BOUND), MAX]));
+        let wall: u64 = fits(near([0, MAX]));
+        let kb = i128::from(bound(kernel.0, kernel.2));
+        let x = (kb + i128::from(widen)).min(MAX);
+        let wall_at = i128::from(wall);
+        let model = (synchronized(kernel.0, kernel.1) && x <= i128::from(MAX_BOUND))
+            .then(|| ((wall_at - x).max(0), (wall_at + x).min(MAX)));
+        let reading = raw(kernel, widen, wall)
+            .ok()
+            .map(|reading| (i128::from(reading.earliest.0), i128::from(reading.latest.0)));
+        assert_eq!(reading, model);
+    }
+
+    #[kani::proof]
     fn a_reading_compared_with_the_reference_matches_the_model() {
         const MAX: i128 = u64::MAX as i128;
         let start = 1u64 << 62;
@@ -450,7 +467,10 @@ mod tests {
 
     use std::{cell::Cell, sync::Arc};
 
-    use proptest::prelude::*;
+    use proptest::{
+        prelude::*,
+        test_runner::{TestCaseError, TestRunner},
+    };
 
     use crate::{
         CrossCheckClock, ManualTime, NtpClock, Refresh, Servers, SystemClock,
@@ -1321,70 +1341,211 @@ mod tests {
     enum Event {
         Read(u64, f64, f64),
         Step(i64),
-        Measure(prop::sample::Index),
-        Release,
+        Measure(u8, bool),
+        Update(prop::sample::Index),
+        Refresh(u64),
+        Cycle(u8, bool, [u64; 2], prop::sample::Index),
     }
 
     fn events() -> impl Strategy<Value = Vec<Event>> {
         let uncertainty = prop_oneof![0u64..2, 0u64..400, 0u64..30_000, 0..8 * MS];
         let step = 12 * MS.cast_signed();
+        let long = 5 * SECOND.cast_signed();
+        let index = any::<prop::sample::Index>;
         let event = prop_oneof![
-            4 => (uncertainty, -1.0..=1.0f64, -1.0..=1.0f64)
+            5 => (uncertainty, -1.0..=1.0f64, -1.0..=1.0f64)
                 .prop_map(|(u, at, error)| Event::Read(u, at, error)),
-            2 => prop_oneof![-600..600i64, -step..step].prop_map(Event::Step),
-            1 => any::<prop::sample::Index>().prop_map(Event::Measure),
-            1 => Just(Event::Release),
+            2 => prop_oneof![-600..600i64, -step..step, -long..long].prop_map(Event::Step),
+            2 => (0..SOURCES, any::<bool>()).prop_map(|(source, prune)| Event::Measure(source, prune)),
+            1 => index().prop_map(Event::Update),
+            2 => (0..4u64).prop_map(Event::Refresh),
+            4 => (
+                prop_oneof![3 => Just((1u8 << SOURCES) - 1), 1 => 0..1u8 << SOURCES],
+                prop::bool::weighted(0.8),
+                [0..12u64, 0..8u64],
+                index(),
+            )
+                .prop_map(|(mask, prune, waits, which)| Event::Cycle(mask, prune, waits, which)),
         ];
-        proptest::collection::vec(event, 1..40)
+        proptest::collection::vec(event, 1..60)
     }
 
-    proptest! {
-        // `Carry.run_covers`: the system clock is off by how far it has moved
-        // since a reference moment chrony has taken in, and by the kernel's
-        // own error, which its bound covers.
-        #[test]
-        fn a_reading_contains_actual_time_across_steps_and_releases(events in events()) {
-            const MAXERROR: u64 = 300_000;
-            let at_offset = |monotonic: u64, offset: i64, uncertainty| {
-                let wall = (START + monotonic).wrapping_add_signed(offset);
-                moment(monotonic, wall, uncertainty)
+    const SOURCES: u8 = 3;
+    const MAXERROR: u64 = 300_000;
+
+    #[derive(Clone, Copy)]
+    struct Taken {
+        wall: u64,
+        offset: i64,
+    }
+
+    // chrony and the clocks it reads. `offset` is how far the system clock is
+    // ahead of the monotonic clock, `taken_in` what it was where chrony's
+    // estimate has it, so A12 puts actual time within `maxerror` and their
+    // difference of the system clock.
+    struct Run {
+        state: State,
+        monotonic: u64,
+        offset: i64,
+        referenced: i64,
+        held: Vec<Vec<Taken>>,
+        taken_in: i64,
+        mark: u32,
+        released: bool,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            let first = Taken {
+                wall: START,
+                offset: 0,
             };
-            let kernel = (libc::TIME_OK, 0, 300);
-            let mut state = State::new(at_offset(0, 0, 0));
-            let (mut offset, mut referenced, mut measured) = (0i64, 0i64, 0i64);
-            let mut past = vec![0i64];
-            let mut monotonic = 0;
-            for event in events {
-                match event {
-                    Event::Step(by) => offset += by,
-                    Event::Measure(which) => measured = *which.get(&past),
-                    Event::Release => {
-                        state.reference.carry = Carry::default();
-                        measured = referenced;
-                        past = vec![referenced];
-                    }
-                    Event::Read(uncertainty, at, error) => {
-                        monotonic += SECOND;
-                        let at = (at * uncertainty.div_ceil(2) as f64) as i64;
-                        let now = at_offset(monotonic, offset + at, uncertainty);
-                        let raw = state.advance(now).reading(kernel, now.wall);
-                        if state.reference.moment == now {
-                            referenced = offset;
-                            past.push(offset);
-                        }
-                        let error = (error * MAXERROR as f64) as i64;
-                        let wrong = offset - measured + error;
-                        let actual = now.wall.wrapping_add_signed(-wrong);
-                        if let Ok(reading) = raw {
-                            prop_assert!(
-                                holds(reading, actual),
-                                "{reading:?} {actual}"
-                            );
-                        }
-                    }
-                }
+            Self {
+                state: State::new(moment(0, START, 0)),
+                monotonic: 0,
+                offset: 0,
+                referenced: 0,
+                held: (0..SOURCES).map(|_| vec![first]).collect(),
+                taken_in: 0,
+                mark: 100,
+                released: false,
             }
         }
+
+        fn wall(&self) -> u64 {
+            (START + self.monotonic).wrapping_add_signed(self.offset)
+        }
+
+        fn read(&mut self, uncertainty: u64, at: f64, error: f64) -> Result<(), TestCaseError> {
+            self.monotonic += SECOND;
+            let at = (at * uncertainty.div_ceil(2) as f64) as i64;
+            let now = moment(
+                self.monotonic,
+                self.wall().wrapping_add_signed(at),
+                uncertainty,
+            );
+            let served = self.state.read((libc::TIME_OK, 0, 300), now);
+            prop_assert!(
+                !matches!(served, Err(ClockFault::Regressed { .. })),
+                "{served:?}"
+            );
+            if self.state.reference.moment == now {
+                self.referenced = self.offset;
+            }
+            let error = (error * MAXERROR as f64) as i64;
+            let actual = now
+                .wall
+                .wrapping_add_signed(self.taken_in - self.offset - error);
+            if let Ok(reading) = served {
+                prop_assert!(holds(reading, actual), "{reading:?} {actual}");
+            }
+            Ok(())
+        }
+
+        // chrony measures only where a reading has seen the system clock
+        // stand, which leaves out E53.
+        fn measure(&mut self, source: u8, prune: bool) {
+            if self.offset != self.referenced {
+                return;
+            }
+            let taken = Taken {
+                wall: self.wall(),
+                offset: self.offset,
+            };
+            if let Some(samples) = self.held.get_mut(usize::from(source)) {
+                if prune {
+                    samples.clear();
+                }
+                samples.push(taken);
+            }
+        }
+
+        fn update(&mut self, which: prop::sample::Index) {
+            let taken_in = which.get(&self.held.concat()).offset;
+            // Slewing back takes the monotonic clock as long as it loses.
+            self.monotonic += u64::try_from(self.taken_in - taken_in).unwrap_or(0);
+            self.taken_in = taken_in;
+            self.mark += 1;
+        }
+
+        // A step back of seconds that no reading has seen makes old samples
+        // look younger by more than the rule allows for, so chrony isn't asked
+        // then.
+        fn refresh(&mut self, after: u64) {
+            self.monotonic += after * SECOND;
+            if self.referenced - self.offset > SECOND.cast_signed() {
+                return;
+            }
+            let carry = self.state.reference.carry;
+            if carry.steps() == 0 {
+                return;
+            }
+            let wall = self.wall();
+            let sources = (0..SOURCES)
+                .zip(&self.held)
+                .filter_map(|(last, samples)| {
+                    let oldest = samples
+                        .iter()
+                        .map(|taken| wall.saturating_sub(taken.wall) / SECOND)
+                        .max()?;
+                    Some(source(last, oldest))
+                })
+                .collect();
+            let report = report(self.mark, sources);
+            let watch = self.state.watch.take();
+            let at = self.monotonic;
+            (self.state.reference.carry, self.state.watch) = settle(carry, watch, &report, at, at);
+            self.released |= self.state.reference.carry.steps() == 0;
+        }
+
+        fn apply(&mut self, event: Event) -> Result<(), TestCaseError> {
+            match event {
+                Event::Read(uncertainty, at, error) => self.read(uncertainty, at, error)?,
+                Event::Step(by) => self.offset += by,
+                Event::Measure(source, prune) => self.measure(source, prune),
+                Event::Update(which) => self.update(which),
+                Event::Refresh(after) => self.refresh(after),
+                Event::Cycle(mask, prune, [before, after], which) => {
+                    self.read(0, 0.0, 0.0)?;
+                    self.monotonic += before * SECOND;
+                    for source in (0..SOURCES).filter(|source| mask & (1 << source) != 0) {
+                        self.measure(source, prune);
+                    }
+                    self.refresh(after);
+                    self.update(which);
+                    self.refresh(1);
+                    self.read(0, 0.0, 0.0)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // `Linux.bracketed`, with `settle` deciding each release from the reports
+    // of a simulated chrony.
+    #[test]
+    fn a_reading_contains_actual_time_across_steps_and_releases() -> TestResult {
+        let cases = ProptestConfig::default().cases.max(4096);
+        let released = Cell::new(0);
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        runner.run(&events(), |events| {
+            let mut run = Run::new();
+            for event in events {
+                run.apply(event)?;
+            }
+            released.set(released.get() + u32::from(run.released));
+            Ok(())
+        })?;
+        assert!(
+            released.get() > cases / 2,
+            "{} of {cases} runs released",
+            released.get()
+        );
+        Ok(())
     }
 
     type Raced = Arc<CrossCheck<LinuxClock<Arc<ManualTime>>, Arc<ManualTime>>>;
