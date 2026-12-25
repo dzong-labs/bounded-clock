@@ -8,6 +8,8 @@ use crate::{
     wall::{self, Floor, Unfloored},
 };
 
+const OBSERVE_WITHIN: Duration = Duration::from_millis(500);
+
 /// Its readings are raw: no floor of its own raises them.
 pub(crate) trait Primary {
     type Sample: Copy;
@@ -16,7 +18,8 @@ pub(crate) trait Primary {
     fn read(&self, sample: Self::Sample, now: Moment) -> Result<Reading, ClockFault>;
     fn peek(&self, sample: Self::Sample, now: Moment) -> Peeked;
     fn widen(&self, sample: Self::Sample, over: Reading, now: Moment);
-    fn refresh(&self) -> Result<(), ClockError>;
+    fn observe(&self);
+    fn ask_chrony(&self) -> Result<(), ClockError>;
     fn refresh_interval(&self) -> Duration;
 }
 
@@ -167,10 +170,20 @@ impl<P: Primary, T: TimeSource> CrossCheck<P, T> {
         true
     }
 
+    // Under `state`, so no reading takes a moment older than the one this
+    // stores. `status` holds it only briefly, and a reading held up for longer
+    // compares the clocks itself.
+    fn refresh_primary(&self) -> Result<(), ClockError> {
+        if let Some(_state) = self.state.try_lock_for(OBSERVE_WITHIN) {
+            self.primary.observe();
+        }
+        self.primary.ask_chrony()
+    }
+
     // A sync can take seconds, and a carried step is released only by reads of
     // chrony a second apart, so those go on beside it.
     pub(crate) fn refresh(&self) -> Result<(), ClockError> {
-        let mut primary = self.primary.refresh();
+        let mut primary = self.refresh_primary();
         // Claimed after the read, so a slow one can't bring two syncs closer.
         if !self.claim_resync() {
             return primary;
@@ -186,7 +199,7 @@ impl<P: Primary, T: TimeSource> CrossCheck<P, T> {
                 })?;
             while let Err(mpsc::RecvTimeoutError::Timeout) = syncing.recv_timeout(HELD_POLL) {
                 if self.primary.refresh_interval() == HELD_POLL {
-                    primary = self.primary.refresh();
+                    primary = self.refresh_primary();
                 }
             }
             sync.join().unwrap_or_else(|panic| {
@@ -199,7 +212,7 @@ impl<P: Primary, T: TimeSource> CrossCheck<P, T> {
         // chrony's next read is a tick after this one ends, which may be too
         // long after the last one made beside the sync.
         if self.primary.refresh_interval() == HELD_POLL {
-            primary = self.primary.refresh();
+            primary = self.refresh_primary();
         }
         reference.and(primary)
     }
@@ -293,7 +306,7 @@ mod linux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         net::{SocketAddr, UdpSocket},
         sync::{
@@ -331,6 +344,7 @@ mod tests {
     struct Fake {
         kernel: Arc<Mutex<Kernel>>,
         refreshes: Arc<AtomicUsize>,
+        observed: Arc<AtomicUsize>,
     }
 
     impl Fake {
@@ -346,6 +360,7 @@ mod tests {
             Self {
                 kernel: Arc::new(Mutex::new(kernel)),
                 refreshes: Arc::default(),
+                observed: Arc::default(),
             }
         }
 
@@ -389,7 +404,11 @@ mod tests {
             kernel.carry = kernel.carry.covering(over, middle, bound, now.monotonic);
         }
 
-        fn refresh(&self) -> Result<(), ClockError> {
+        fn observe(&self) {
+            self.observed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn ask_chrony(&self) -> Result<(), ClockError> {
             self.refreshes.fetch_add(1, Ordering::SeqCst);
             if let Some((time, takes)) = &self.kernel.lock().read_takes {
                 time.advance(*takes);
@@ -732,7 +751,22 @@ mod tests {
         Ok(())
     }
 
-    fn server() -> TestResult<SocketAddr> {
+    #[test]
+    fn a_refresh_beside_a_status_still_compares_the_clocks() -> TestResult {
+        let Checked { clock, kernel, .. } = checked(0, MS);
+        let status = clock.state.lock();
+        thread::scope(|scope| {
+            let refresh = scope.spawn(|| clock.refresh());
+            thread::sleep(Duration::from_millis(10));
+            drop(status);
+            refresh.join()
+        })
+        .map_err(|_| "the refresh panicked")??;
+        assert_eq!(kernel.observed.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    pub(crate) fn server(before_reply: impl Fn() + Send + 'static) -> TestResult<SocketAddr> {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         let address = socket.local_addr()?;
         thread::spawn(move || {
@@ -746,6 +780,7 @@ mod tests {
                 reply[24..32].copy_from_slice(sent);
                 reply[32..40].copy_from_slice(sent);
                 reply[40..48].copy_from_slice(sent);
+                before_reply();
                 if socket.send_to(&reply, client).is_err() {
                     return;
                 }
@@ -756,7 +791,7 @@ mod tests {
 
     #[test]
     fn a_sync_that_faults_is_counted() -> TestResult {
-        let addresses = [server()?, server()?, server()?];
+        let addresses = [server(|| {})?, server(|| {})?, server(|| {})?];
         let servers = Servers::new(addresses).answering_within(Duration::from_secs(4));
         let time = Arc::new(ManualTime::new(START));
         let sample = Sample {

@@ -11,6 +11,8 @@ pub(super) const UNSENT: Moment = Moment {
     monotonic: 0,
     unslewed: 0,
     uncertainty: 0,
+    suspended_at_most: 0,
+    suspended_at_least: 0,
 };
 
 const UNIX_EPOCH_SECONDS: i128 = 2_208_988_800;
@@ -276,6 +278,8 @@ mod verification {
                 monotonic: 0,
                 unslewed: 0,
                 uncertainty: 0,
+                suspended_at_most: 0,
+                suspended_at_least: 0,
             },
         };
         let stamped = Moment {
@@ -283,6 +287,8 @@ mod verification {
             monotonic: 0,
             unslewed: elapsed,
             uncertainty: 0,
+            suspended_at_most: 0,
+            suspended_at_least: 0,
         };
         let span = 1_000_000 * i128::from(elapsed);
         let actual = fits(near([span / 1_000_500, span / 999_500]));

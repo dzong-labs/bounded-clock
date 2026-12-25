@@ -16,7 +16,7 @@ bounded-clock is one Rust library crate. A service links it, picks a clock, and 
 
 ## Time sources
 
-A clock reads the system clock, a monotonic clock and an unslewed clock through a `TimeSource`. Samples age, and drift is measured, on the unslewed clock; the monotonic clock is slewed along with the system clock, so comparing those two finds a step without taking a slew for one. `OsTime` reads the operating system's, as [the spec](docs/specs/clock.md#time-sources) says. `ManualTime`, behind `test-util`, lets a test pass time, slew, step the system clock, or pause it, so the tests drive every clock through steps, suspends and drift without waiting on real time.
+A clock reads the system clock, a monotonic clock, an unslewed clock and an awake clock through a `TimeSource`. Samples age, and drift is measured, on the unslewed clock; the monotonic clock is slewed along with the system clock, so comparing those two finds a step without taking a slew for one. The monotonic clock less the awake one is the time suspended, and no sample or reference is read across a change in it. `OsTime` reads the operating system's, as [the spec](docs/specs/clock.md#time-sources) says. `ManualTime`, behind `test-util`, lets a test pass time, slew, step the system clock, or pause it, so the tests drive every clock through steps, suspends and drift without waiting on real time.
 
 ## Modules
 

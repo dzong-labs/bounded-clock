@@ -501,7 +501,7 @@ fn a_suspend_the_monotonic_clock_misses_is_a_jump() -> TestResult {
 }
 
 #[test]
-fn a_suspend_the_monotonic_clock_counts_widens_the_bound() -> TestResult {
+fn a_minute_on_every_clock_widens_the_bound() -> TestResult {
     let (time, clock) = driven(1)?;
     let before = clock.now()?;
     time.advance(Duration::from_secs(60));
@@ -531,6 +531,27 @@ async fn a_long_outage_refuses_waits_instead_of_hanging_them() -> TestResult {
     assert_eq!(wait?, Err(ClockFault::Unsynchronized));
     assert!(matches!(clock.resync(), Err(ClockError::Io(_))));
     assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wait_across_a_suspend_faults_only_if_it_reads_before_a_sync() -> TestResult {
+    for synced in [false, true] {
+        let (time, clock) = driven(2)?;
+        let wait = clock.wait(clock.now()?.latest);
+        tokio::pin!(wait);
+        assert!(timeout(Duration::ZERO, &mut wait).await.is_err());
+        time.suspend(Duration::from_secs(60));
+        if synced {
+            clock.resync()?;
+        }
+        let expected = if synced {
+            Ok(())
+        } else {
+            Err(ClockFault::Unsynchronized)
+        };
+        assert_eq!(timeout(Duration::from_secs(1), wait).await?, expected);
+    }
     Ok(())
 }
 

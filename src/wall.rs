@@ -234,7 +234,9 @@ impl Carry {
         }
         Self {
             steps: self.steps.saturating_add(size),
-            since: now,
+            // Never back, so no later step releases sooner than a suspend,
+            // carried from its moment's latest end, would.
+            since: self.since.max(now),
         }
     }
 
@@ -344,6 +346,11 @@ impl Taken {
     }
 
     fn range(&self, now: Moment, drifting: Drift) -> Result<(i128, i128), ClockFault> {
+        // Both clocks count a suspend only as well as the kernel puts it, which
+        // no drift allowance covers.
+        if self.at.suspended_before(now) {
+            return Err(ClockFault::Unsynchronized);
+        }
         let elapsed = Duration::from_nanos(now.unslewed.saturating_sub(self.at.unslewed));
         // Slewed as the system clock is, so a slew isn't taken for a jump.
         let counted = Duration::from_nanos(now.monotonic.saturating_sub(self.at.monotonic));
@@ -640,6 +647,11 @@ pub(crate) mod verification {
     }
 
     fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
+        if taken.at.suspended_at_most < now.suspended_at_least
+            || now.suspended_at_most < taken.at.suspended_at_least
+        {
+            return None;
+        }
         let elapsed = (i128::from(now.unslewed) - i128::from(taken.at.unslewed)).max(0);
         let counted = (i128::from(now.monotonic) - i128::from(taken.at.monotonic)).max(0);
         let jump = i128::from(now.wall) - i128::from(taken.at.wall) - counted;
@@ -673,6 +685,8 @@ pub(crate) mod verification {
             monotonic: slewed,
             unslewed: to,
             uncertainty,
+            suspended_at_most: fits(near([0])),
+            suspended_at_least: fits(near([0])),
         };
         assert_eq!(taken.range(now, drift).ok(), range(&taken, now, drift));
     }
@@ -760,6 +774,8 @@ pub(crate) mod verification {
                 monotonic: unslewed,
                 unslewed,
                 uncertainty: fits(near([0, U64_MAX])),
+                suspended_at_most: fits(near([0])),
+                suspended_at_least: fits(near([0])),
             },
         }
     }
@@ -777,6 +793,8 @@ pub(crate) mod verification {
                 monotonic: unslewed,
                 unslewed,
                 uncertainty: 0,
+                suspended_at_most: 0,
+                suspended_at_least: 0,
             },
         }
     }
@@ -907,7 +925,7 @@ pub(crate) mod verification {
         }
         Carry {
             steps: fits((i128::from(carry.steps) + i128::from(size)).min(U64_MAX)),
-            since: now,
+            since: carry.since.max(now),
         }
     }
 
@@ -1080,6 +1098,10 @@ mod tests {
     }
 
     impl TimeSource for Stalling {
+        fn awake(&self) -> u64 {
+            0
+        }
+
         fn wall(&self) -> u64 {
             self.time.wall()
         }
@@ -1269,6 +1291,8 @@ mod tests {
                 monotonic,
                 unslewed: monotonic,
                 uncertainty: 0,
+                suspended_at_most: 0,
+                suspended_at_least: 0,
             },
         }
     }
@@ -1340,7 +1364,7 @@ mod tests {
             wall: newest.at.wall + 1_000 * second,
             monotonic: newest.at.monotonic + 1_000 * second,
             unslewed: newest.at.unslewed + 1_000 * second,
-            uncertainty: 0,
+            ..taken(0, 0, 0, 0).at
         };
         let (low, high) = newest.range(later, drift)?;
         let grown = drift_at(Duration::from_secs(448), drift.allowance)
@@ -1506,6 +1530,7 @@ mod tests {
             monotonic,
             unslewed: monotonic,
             uncertainty,
+            ..taken(0, 0, 0, 0).at
         };
         let taken = Taken {
             sample: sample(100, 7),
@@ -1537,7 +1562,7 @@ mod tests {
             wall: 2 * second - 100 * MS,
             monotonic: 2 * second - 100 * MS,
             unslewed: 2 * second,
-            uncertainty: 0,
+            ..taken(0, 0, 0, 0).at
         };
         let (low, high) = first.range(later, Drift::UNMEASURED)?;
         let grown = i128::from(MS + drift_at(Duration::from_secs(2), MAX_DRIFT_PPB));
@@ -1567,7 +1592,7 @@ mod tests {
             wall: counted + pause - step_back,
             monotonic: counted,
             unslewed,
-            uncertainty: 0,
+            ..taken(0, 0, 0, 0).at
         };
         let (_, high) = first.range(later, Drift::UNMEASURED)?;
         let actual = i128::from(counted + pause);
@@ -1577,28 +1602,20 @@ mod tests {
 
     #[test]
     fn a_system_clock_slewed_against_the_monotonic_one_isnt_a_jump() -> TestResult {
-        let taken = Taken {
-            sample: sample(0, 0),
-            at: Moment {
-                wall: 0,
-                monotonic: 0,
-                unslewed: 0,
-                uncertainty: 0,
-            },
-        };
+        let first = taken(0, 0, 0, 0);
         let after = |wall| Moment {
             wall,
             monotonic: 100 * 1_000 * MS,
             unslewed: 100 * 1_000 * MS,
-            uncertainty: 0,
+            ..first.at
         };
         let slewed = 100 * 1_000 * MS + 40 * MS;
         let drifted = i128::from(drift(Duration::from_secs(100)));
-        let (low, high) = taken.range(after(slewed), Drift::UNMEASURED)?;
+        let (low, high) = first.range(after(slewed), Drift::UNMEASURED)?;
         assert_eq!(high - low, 2 * (drifted + i128::from(40 * MS)));
         let past = 100 * 1_000 * MS + 110 * MS + 1;
         assert!(matches!(
-            taken.range(after(past), Drift::UNMEASURED),
+            first.range(after(past), Drift::UNMEASURED),
             Err(ClockFault::Jumped { .. })
         ));
         Ok(())
@@ -2300,6 +2317,8 @@ mod simulation {
                             monotonic: unslewed,
                             unslewed,
                             uncertainty,
+                            suspended_at_most: 0,
+                            suspended_at_least: 0,
                         },
                     })
                 })
