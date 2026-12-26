@@ -30,7 +30,15 @@ const WINDOW: usize = 8;
 pub(crate) const SECOND: u64 = 1_000_000_000;
 
 pub(crate) fn wall_nanos() -> u64 {
-    since_epoch(SystemTime::now())
+    since_epoch(system_now())
+}
+
+fn system_now() -> SystemTime {
+    #[cfg(test)]
+    if let Some(since) = crate::time::host::read(crate::time::host::Source::System) {
+        return UNIX_EPOCH + since;
+    }
+    SystemTime::now()
 }
 
 fn since_epoch(time: SystemTime) -> u64 {
@@ -967,7 +975,10 @@ pub(crate) mod verification {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OsTime, clock::span};
+    use crate::{
+        clock::span,
+        time::host::{Source, scripted},
+    };
     use proptest::prelude::*;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -1160,10 +1171,10 @@ mod tests {
     }
 
     #[test]
-    fn the_wall_clock_reads_the_system_clock() -> TestResult {
-        let system = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        assert!(wall_nanos().abs_diff(saturate(system.as_nanos())) < 1_000_000_000);
-        Ok(())
+    fn the_wall_clock_reads_the_system_clock() {
+        let now = 1_791_417_600_000_000_700;
+        let (wall, asked) = scripted(&[now], wall_nanos);
+        assert_eq!((wall, asked), (now, vec![Source::System]));
     }
 
     #[test]
@@ -1631,12 +1642,11 @@ mod tests {
 
     #[test]
     fn a_window_reads_where_its_samples_meet() -> TestResult {
-        let sampled = Sampled::new(sample(0, 10 * MS), OsTime);
-        assert!((20 * MS..21 * MS).contains(&sampled.now()?.width()));
+        let wall = 5_000 * MS;
+        let sampled = Sampled::new(sample(0, 10 * MS), crate::ManualTime::new(wall));
+        assert_eq!(sampled.now()?, span(wall - 10 * MS, wall + 10 * MS));
         sampled.add(sample(5 * MS as i64, 10 * MS))?;
-        let now = sampled.now()?;
-        assert!((15 * MS..16 * MS).contains(&now.width()));
-        assert!(now.earliest.0.abs_diff(wall_nanos()) < 10 * MS);
+        assert_eq!(sampled.now()?, span(wall - 5 * MS, wall + 10 * MS));
         Ok(())
     }
 
@@ -1907,22 +1917,22 @@ mod tests {
 
     #[test]
     fn a_window_holds_the_last_eight_samples() -> TestResult {
-        let sampled = Sampled::new(sample(0, MS), OsTime);
+        let wall = 5_000 * MS;
+        let sampled = Sampled::new(sample(0, MS), crate::ManualTime::new(wall));
         for _ in 0..7 {
             sampled.add(sample(0, 100 * MS))?;
         }
-        let held = sampled.now()?;
-        assert!(held.width() < 3 * MS);
+        assert_eq!(sampled.now()?, span(wall - MS, wall + MS));
         sampled.add(sample(0, 100 * MS))?;
-        let now = sampled.now()?;
-        assert!(now.latest.0 >= held.latest.0 + 98 * MS);
-        assert!(now.earliest.0 - held.earliest.0 < MS);
+        // The floor holds `earliest` where the dropped sample put it.
+        assert_eq!(sampled.now()?, span(wall - MS, wall + 100 * MS));
         Ok(())
     }
 
     #[test]
     fn a_window_too_wide_is_unsynchronized() {
-        let sampled = Sampled::new(sample(0, 2 * MAX_BOUND), OsTime);
+        let time = crate::ManualTime::new(5_000 * MS);
+        let sampled = Sampled::new(sample(0, 2 * MAX_BOUND), time);
         assert_eq!(sampled.now(), Err(ClockFault::Unsynchronized));
     }
 }

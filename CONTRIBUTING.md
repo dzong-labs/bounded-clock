@@ -52,7 +52,7 @@ scripts/linux.sh kani
 
 ## Tests
 
-Tests come with the change, written first where you can. New behaviour gets tests of that behaviour, and a bug fix gets a test that fails without the fix. [The clock's spec](docs/specs/clock.md#required-tests) lists the classes of test each clock requires, and a change keeps every class covered. A pull request that adds functionality without tests won't merge.
+Tests come with the change, written first where you can. New behaviour gets tests of that behaviour, and a bug fix gets a test that fails without the fix. [The clock's spec](docs/specs/clock.md#required-tests) lists the classes of test each clock requires, and a change keeps every class covered. A pull request that adds functionality without tests won't merge. A test is deterministic: it reads no real clock, never sleeps and doesn't depend on timing, but drives the clocks through `ManualTime` or scripted reads. [The spec](docs/specs/clock.md#required-tests) lists the tests that don't yet.
 
 ## Code
 
