@@ -80,9 +80,15 @@ impl<T: TimeSource> NtpClock<T> {
         let (taken, report) = sync(&self.servers, &mut peers, self.sampled.time());
         let synced = taken.map(|taken| (taken, leap_at(&report.leaps, taken)));
         *self.last.lock() = report;
-        let Ok((taken, leap)) = synced else {
-            self.failed_syncs.fetch_add(1, Ordering::Relaxed);
-            return synced.map(|_| ());
+        let (taken, leap) = match synced {
+            Ok(synced) => synced,
+            Err(failed) => {
+                self.failed_syncs.fetch_add(1, Ordering::Relaxed);
+                if let ClockError::Fault(fault) = failed {
+                    self.faults.record(Err(fault))?;
+                }
+                return Err(failed);
+            }
         };
         Ok(self.faults.record(self.sampled.take(taken, leap))?)
     }
@@ -167,7 +173,6 @@ fn sync(
             entry.peer.association.take()
         })
         .collect();
-    let asked_at = time.moment();
     let answered = query_all(&asked, associations, time);
     let mut replies = Vec::new();
     for (entry, (reply, association)) in asked.iter_mut().zip(answered) {
@@ -175,12 +180,8 @@ fn sync(
         replies.push(reply);
     }
     let at = time.moment();
-    let mut sample =
+    let sample =
         agree(&mut asked, replies, now, at, &mut report).map(|sample| Taken { sample, at });
-    // A round trip over a suspend is counted no better than the suspend.
-    if asked_at.suspended_before(at) {
-        sample = sample.and(Err(ClockFault::Unsynchronized.into()));
-    }
     for (server, peer) in servers.list.iter().zip(peers.iter()) {
         let name = &server.name;
         if peer.schedule.denied {
@@ -241,7 +242,7 @@ fn agree(
             Ok(answer) => {
                 schedule.answered(reply.authenticated);
                 names.push(name);
-                answers.push((answer.aged(stamped), answer.leap));
+                answers.push(answer.aged(stamped).map(|sample| (sample, answer.leap)));
             }
             Err(ClockError::Kiss(code)) => {
                 schedule.kissed(code, now, reply.authenticated);
@@ -254,6 +255,9 @@ fn agree(
             }
         }
     }
+    // Dropping only the answers that fault could take honest ones out of the
+    // majority.
+    let answers = answers.into_iter().collect::<Result<Vec<_>, _>>()?;
     if answers.is_empty() {
         return Err(error);
     }
@@ -357,15 +361,43 @@ mod tests {
     #[test]
     fn servers_vote_on_their_answers_moved_to_one_moment() -> TestResult {
         let wall = 50_000_000_000;
+        // The system and monotonic clocks, slewed, count 950 ms of a second.
+        let stamped = Moment {
+            unslewed: SECOND,
+            ..moment(wall + 950 * MS, 950 * MS, 0)
+        };
         let replies = vec![
             reply(0, moment(wall, 0, 0)),
             reply(0, moment(wall, 0, 0)),
-            reply(-50 * MS as i64, moment(wall + 50 * MS, 0, 0)),
+            reply(50 * MS as i64, stamped),
+        ];
+        let (sample, report) = agreed(replies, stamped);
+        assert!(report.falsetickers.is_empty(), "{report:?}");
+        assert_eq!(sample?.offset, 50 * MS as i64);
+        Ok(())
+    }
+
+    #[test]
+    fn one_answer_over_a_pause_fails_the_sync_and_every_reply_is_still_noted() {
+        let wall = 50_000_000_000;
+        let kiss = Reply {
+            result: Err(ClockError::Kiss(*b"RATE")),
+            authenticated: false,
+        };
+        let replies = vec![
+            reply(0, moment(wall, 0, 0)),
+            reply(0, moment(wall + 50 * MS, 0, 0)),
+            kiss,
         ];
         let (sample, report) = agreed(replies, moment(wall + 50 * MS, 0, 0));
-        assert!(report.falsetickers.is_empty(), "{report:?}");
-        assert_eq!(sample?.offset, -50 * MS as i64);
-        Ok(())
+        assert!(
+            matches!(
+                sample,
+                Err(ClockError::Fault(ClockFault::Jumped { by })) if by == 50 * MS as i64
+            ),
+            "{sample:?}"
+        );
+        assert_eq!(report.kissed, [("c".to_owned(), *b"RATE")]);
     }
 
     #[test]
@@ -582,7 +614,8 @@ mod tests {
         };
         let clock = NtpClock::holding(servers, sample, time);
         assert!(faulted(clock.resync()));
-        assert_eq!(clock.status().failed_syncs, 1);
+        let status = clock.status();
+        assert_eq!((status.failed_syncs, status.faults.unsynchronized), (1, 1));
         assert_eq!(clock.now(), UNSYNCHRONIZED);
         Ok(())
     }

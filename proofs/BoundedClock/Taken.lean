@@ -1,4 +1,4 @@
-import BoundedClock.Aged
+import BoundedClock.Drift
 
 /-!
 # A sample read at a later moment
@@ -6,10 +6,13 @@ import BoundedClock.Aged
 `Taken::range` in `wall.rs` reads a stored sample at a later moment `now`.
 Actual time is read off the unslewed clock: the sample's middle moves by the
 unslewed time elapsed, and its bound grows by `Drift::grown` of it. The
-system clock enters only through the widening: its move against the
-monotonic clock, which a time service slews along with it, plus both
-moments' uncertainty, joins the bound, or past `MAX_STEP` and the excused
-slew is a `Jumped` fault.
+system clock enters only through the widening, `wall::widening`, which
+`Aged.lean` uses too: its move against the monotonic clock, which a time
+service slews along with it, plus both moments' uncertainty, joins the bound,
+or past `MAX_STEP` and the excused slew is a `Jumped` fault.
+
+A moment is one point on the line it draws, its wall clock at its unslewed
+value.
 
 The widening is for A6. Clocks that stop in a pause don't count the actual
 time that passed; the system clock does, and shows the pause as a jump
@@ -30,7 +33,9 @@ open Sample Drift
 /-- `Moment`: its system clock, its unslewed clock, its monotonic midpoint,
 the gap between its two monotonic reads, and its bounds on the time
 suspended. -/
-structure Moment extends Aged.Moment where
+structure Moment where
+  wall : Int
+  unslewed : Int
   uncertainty : Int
   monotonic : Int
   atMost : Int
@@ -44,8 +49,8 @@ instance (x later : Moment) : Decidable (x.suspendedBefore later) := by
   unfold Moment.suspendedBefore; infer_instance
 
 def Moment.Valid (x : Moment) : Prop :=
-  x.toMoment.Valid ∧ 0 ≤ x.uncertainty ∧ x.uncertainty ≤ u64Max ∧
-    0 ≤ x.monotonic ∧ x.monotonic ≤ u64Max
+  0 ≤ x.wall ∧ x.wall ≤ u64Max ∧ 0 ≤ x.unslewed ∧ x.unslewed ≤ u64Max ∧
+    0 ≤ x.uncertainty ∧ x.uncertainty ≤ u64Max ∧ 0 ≤ x.monotonic ∧ x.monotonic ≤ u64Max
 
 /-- `Taken`'s `sample` and `at`. -/
 structure Taken where
@@ -65,34 +70,40 @@ def step (jump slack excuse : Int) : Option Int :=
 /-- `self.at.uncertainty.saturating_add(now.uncertainty)`. -/
 def slack (taken now : Moment) : Int := min u64Max (taken.uncertainty + now.uncertainty)
 
-def elapsed (taken now : Moment) : Int := Aged.elapsed taken.toMoment now.toMoment
+/-- `stamped.unslewed.saturating_sub(taken.unslewed)`. -/
+def elapsed (taken now : Moment) : Int := max 0 (now.unslewed - taken.unslewed)
 
 /-- `now.monotonic.saturating_sub(self.at.monotonic)`: what the slewed clock
 counted. -/
 def slewedElapsed (taken now : Moment) : Int := max 0 (now.monotonic - taken.monotonic)
 
+/-- `wall::widening`: what two moments' clocks widen a range by, or `none`
+for a fault. -/
+def widening (taken now : Moment) : Option Int :=
+  if taken.suspendedBefore now then none
+  else
+    let c := slewedElapsed taken now
+    step (now.wall - taken.wall - c) (slack taken now) (excused c)
+
 /-- `Taken::range`, in `i128`, which none of its sums leave. -/
 def range (t : Taken) (now : Moment) (g : Drifting) : Option (Int × Int) :=
-  if t.moment.suspendedBefore now then none
-  else
+  (widening t.moment now).map fun widen =>
     let e := elapsed t.moment now
-    let c := slewedElapsed t.moment now
-    (step (now.wall - t.moment.wall - c) (slack t.moment now) (excused c)).map fun widen =>
-      let center := t.moment.wall + t.sample.offset + e
-      let bound := t.sample.bound + grown g e + widen
-      (center - bound, center + bound)
+    let center := t.moment.wall + t.sample.offset + e
+    let bound := t.sample.bound + grown g e + widen
+    (center - bound, center + bound)
 
 /-- No sample is read across a change in the time suspended. -/
 theorem range_awake {t : Taken} {now : Moment} {g : Drifting} {p : Int × Int}
     (read : range t now g = some p) : ¬t.moment.suspendedBefore now := by
   intro h
-  unfold range at read
+  unfold range widening at read
   rw [ite_eq_left h] at read
   cases read
 
 /-- A moment with no slew: both clocks read the same. -/
 def at' (wall unslewed uncertainty : Int) : Moment :=
-  ⟨⟨wall, unslewed⟩, uncertainty, unslewed, 0, 0⟩
+  ⟨wall, unslewed, uncertainty, unslewed, 0, 0⟩
 
 example : range ⟨⟨100, 7⟩, at' 1000 500 2⟩ (at' 11000 10500 3) unmeasured = some (11082, 11118) := by
   decide
@@ -105,11 +116,11 @@ example : range ⟨⟨100, 7⟩, at' 1000 500 2⟩ (at' 11001000 500 0) unmeasur
 
 /-- A second passes, of which the system and monotonic clocks, slewed, count
 0.9: no jump, and the middle moves by the whole second. -/
-example : range ⟨⟨0, 7⟩, at' 0 0 0⟩ ⟨⟨900000000, 1000000000⟩, 0, 900000000, 0, 0⟩ unmeasured =
+example : range ⟨⟨0, 7⟩, at' 0 0 0⟩ ⟨900000000, 1000000000, 0, 900000000, 0, 0⟩ unmeasured =
     some (999499742, 1000500258) := by decide
 
 /-- A suspend of 1 ns faults. -/
-example : range ⟨⟨100, 7⟩, at' 1000 500 2⟩ ⟨⟨11001, 10500⟩, 0, 10501, 1, 1⟩ unmeasured = none := by
+example : range ⟨⟨100, 7⟩, at' 1000 500 2⟩ ⟨11001, 10500, 0, 10501, 1, 1⟩ unmeasured = none := by
   decide
 
 /-- What A6 says of the span from `taken` to `now`, as hypotheses. `τ₀` and
@@ -151,6 +162,20 @@ theorem widen_eq {j s x w : Int} (hs : 0 ≤ s) (h : step j (min u64Max s) x = s
     unfold u64Max
     omega
 
+/-- A widening is told only of a span with no change in the time suspended,
+and is then `step`'s. -/
+theorem widening_some {taken now : Moment} {w : Int}
+    (hu : 0 ≤ taken.uncertainty + now.uncertainty) (h : widening taken now = some w) :
+    ¬taken.suspendedBefore now ∧
+      w = min u64Max (max (now.wall - taken.wall - slewedElapsed taken now)
+          (-(now.wall - taken.wall - slewedElapsed taken now)) +
+        (taken.uncertainty + now.uncertainty)) := by
+  unfold widening at h
+  split at h
+  · cases h
+  · rename_i still
+    exact ⟨still, widen_eq hu h⟩
+
 /-- The step part: under A6, with the unslewed clock's count within `G` of
 the actual time it counted, actual time runs behind the unslewed clock by
 no more than `G`, and ahead of it by no more than `G`, the system clock's
@@ -187,9 +212,7 @@ theorem range_contains {t : Taken} {now : Moment} {g : Drifting} {τ₀ τ₁ lo
   replace seen := seen still
   replace covers := covers still
   unfold range at read
-  rw [ite_eq_right still] at read
-  dsimp only at read
-  generalize hw : step _ _ _ = widen at read
+  generalize hw : widening _ _ = widen at read
   cases widen with
   | none => cases read
   | some w =>
@@ -197,9 +220,9 @@ theorem range_contains {t : Taken} {now : Moment} {g : Drifting} {τ₀ τ₁ lo
     obtain ⟨rfl, rfl⟩ := read
     have hu : 0 ≤ t.moment.uncertainty + now.uncertainty := by
       unfold Moment.Valid at valid; omega
-    have hw := widen_eq hu hw
+    have hw := (widening_some hu hw).2
     have e0 : 0 ≤ elapsed t.moment now := by
-      simp only [elapsed, Aged.elapsed]; omega
+      simp only [elapsed]; omega
     have ahead := ahead_within h seen covers
     generalize grown g (elapsed t.moment now) = G at *
     generalize elapsed t.moment now = e at *
@@ -218,9 +241,9 @@ theorem range_contains_a5 {t : Taken} {now : Moment} {b τ₀ τ₁ lo hi : Int}
     (held : InRange t.sample (τ₀ - t.moment.wall))
     (read : range t now ⟨maxDriftPpb, b⟩ = some (lo, hi)) : lo ≤ τ₁ ∧ τ₁ ≤ hi := by
   have he : elapsed t.moment now = now.unslewed - t.moment.unslewed := by
-    simp only [elapsed, Aged.elapsed]; omega
+    simp only [elapsed]; omega
   have bounds : u64Max ≥ now.unslewed - t.moment.unslewed := by
-    unfold Moment.Valid Aged.Moment.Valid at valid; omega
+    unfold Moment.Valid at valid; omega
   have := drift_le_grown hb (Int.sub_nonneg_of_le later)
   refine range_contains h (fun still => ?_) (fun still => ?_) nanos valid held read
   · have seen := seen still
@@ -251,7 +274,7 @@ theorem undercount_hides_step_back :
       A5 (elapsed t.moment now) h.counted ∧ -h.stepped ≤ drift (elapsed t.moment now) ∧
       InRange t.sample (τ₀ - t.moment.wall) ∧ range t now unmeasured = some (lo, hi) ∧
       τ₁ - hi = 4999125 :=
-  ⟨⟨⟨0, 0⟩, at' 0 0 0⟩, ⟨⟨1000000000000, 999500000000⟩, 0, 1000000000000, 0, 0⟩, 0,
+  ⟨⟨⟨0, 0⟩, at' 0 0 0⟩, ⟨1000000000000, 999500000000, 0, 1000000000000, 0, 0⟩, 0,
     1000005000000,
     998999999125, 1000000000875,
     ⟨1000000000000, 5000000, 0, 1000005000000, -5000000,
@@ -316,8 +339,8 @@ private def slept : Suspends where
   mono _ _ _ := by split <;> split <;> omega
   long _ _ _ := by split <;> split <;> omega
 
-private def before : Moment := ⟨⟨100, 100⟩, 4, 100, 0, 0⟩
-private def after : Moment := ⟨⟨2000, 2000⟩, 4, 2000, 500, 500⟩
+private def before : Moment := ⟨100, 100, 4, 100, 0, 0⟩
+private def after : Moment := ⟨2000, 2000, 4, 2000, 500, 500⟩
 
 /-- A suspend that meets every hypothesis above: the sample from before it is
 refused, and one from after it is read. -/
