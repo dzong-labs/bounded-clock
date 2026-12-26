@@ -29,7 +29,7 @@ G1. **Well-formed.** If `now` returns `Ok r`, then `r.earliest ≤ r.latest`. Re
 
 G2. **Bracket.** If call `c` returns `Ok r`, then `r.earliest ≤ τ t ≤ r.latest` for some instant `t` with `inv c ≤ t ≤ ret c`. The caller doesn't learn which instant. Rests on A1–A9 and A11. Because of the floor of G7, they must have held at every reading since the clock was built, not only at `c`: an `earliest` that was wrong, but short of every later `latest`, is given again with nothing to show it (E47). Uses: all.
 
-G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`; across a UTC leap, also from A7, as E25 says. Rests on A1–A9 and A11. Uses: 2, 3, 5.
+G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`. An inserted UTC leap second breaks that monotonicity; there G3 follows from G2 and A7, since the clock gives no reading across the repeated second (E25). Rests on A1–A9 and A11. Uses: 2, 3, 5.
 
 G4. **Wait soundness.** If `wait u` resolves `Ok` at `res w`, then `τ (res w) > u`. The inequality is strict. Rests on A1–A9 and A11. Uses: 1, 2, 5.
 
