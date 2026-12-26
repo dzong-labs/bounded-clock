@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::leap::Leap;
 use crate::{
-    ClockError, Moment,
+    ClockError, ClockFault, Moment,
     wall::{self, SECOND, Sample},
 };
 
@@ -29,17 +29,19 @@ pub(super) struct Answer {
 }
 
 impl Answer {
-    pub(super) fn aged(self, stamped: Moment) -> Sample {
+    pub(super) fn aged(self, stamped: Moment) -> Result<Sample, ClockFault> {
+        let widen = wall::widening(self.at, stamped)?;
         let elapsed = stamped.unslewed.saturating_sub(self.at.unslewed);
         let moved = i128::from(stamped.wall) - i128::from(self.at.wall);
         let offset = i128::from(self.sample.offset) + i128::from(elapsed) - moved;
-        Sample {
+        Ok(Sample {
             offset: wall::clamp_i64(offset),
             bound: self
                 .sample
                 .bound
-                .saturating_add(wall::drift(Duration::from_nanos(elapsed))),
-        }
+                .saturating_add(wall::drift(Duration::from_nanos(elapsed)))
+                .saturating_add(widen),
+        })
     }
 }
 
@@ -239,22 +241,11 @@ fn from_ntp(stamp: u64, near: u64) -> i128 {
 #[cfg(kani)]
 mod verification {
     use super::*;
+    use crate::wall::verification::{JUMP_LIMIT, U64_MAX, fits, later, near, widening};
 
-    // Every input is one of a few edges plus an i8: free 64-bit inputs take
-    // the solver past five minutes, as does a symbolic elapsed time, through
-    // the division in `drift`.
-    fn near<const N: usize>(edges: [i128; N]) -> i128 {
-        let at: usize = kani::any();
-        kani::assume(at < N);
-        edges[at] + i128::from(kani::any::<i8>())
-    }
-
-    fn fits<T: TryFrom<i128>>(value: i128) -> T {
-        let value = T::try_from(value).ok();
-        kani::assume(value.is_some());
-        value.unwrap()
-    }
-
+    // Every input is one of a few edges plus an i8, as in wall.rs, and each
+    // elapsed time is concrete: a symbolic one takes the solver past five
+    // minutes, through the division in `drift`.
     fn within_a5(unslewed: u64, actual: u64) -> bool {
         let (unslewed, actual) = (u128::from(unslewed), u128::from(actual));
         999_500 * actual <= 1_000_000 * unslewed && 1_000_000 * unslewed <= 1_000_500 * actual
@@ -265,30 +256,43 @@ mod verification {
         middle - bound <= offset && offset <= middle + bound
     }
 
-    fn aged_holds_actual_time_under_a5(elapsed: u64) {
-        let (i64_min, i64_max, u64_max) = (i64::MIN.into(), i64::MAX.into(), u64::MAX.into());
+    fn model(answer: &Answer, stamped: Moment) -> Option<Sample> {
+        let at = answer.at;
+        let widen = widening(at, stamped)?;
+        let elapsed = (i128::from(stamped.unslewed) - i128::from(at.unslewed)).max(0);
+        let moved = i128::from(stamped.wall) - i128::from(at.wall);
+        let offset = i128::from(answer.sample.offset) + elapsed - moved;
+        let drifted = i128::from(wall::drift(Duration::from_nanos(elapsed as u64)));
+        let bound = i128::from(answer.sample.bound) + drifted + widen;
+        Some(Sample {
+            offset: offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+            bound: bound.min(U64_MAX) as u64,
+        })
+    }
+
+    fn aged_holds_actual_time_under_a5(elapsed: u64, slewed: u64) {
+        let (i64_min, i64_max) = (i128::from(i64::MIN), i128::from(i64::MAX));
         let answer = Answer {
             sample: Sample {
                 offset: fits(near([i64_min, 0, i64_max])),
-                bound: fits(near([0, u64_max])),
+                bound: fits(near([0, U64_MAX])),
             },
             leap: None,
             at: Moment {
-                wall: fits(near([0, u64_max])),
+                wall: fits(near([0, U64_MAX])),
                 monotonic: 0,
                 unslewed: 0,
-                uncertainty: 0,
-                suspended_at_most: 0,
-                suspended_at_least: 0,
+                uncertainty: fits(near([0])),
+                suspended_at_most: fits(near([0])),
+                suspended_at_least: fits(near([0])),
             },
         };
-        let stamped = Moment {
-            wall: fits(near([0, u64_max])),
-            monotonic: 0,
-            unslewed: elapsed,
-            uncertainty: 0,
-            suspended_at_most: 0,
-            suspended_at_least: 0,
+        let counted = i128::from(slewed);
+        let stamped = later(answer.at, elapsed, slewed);
+        let aged = answer.aged(stamped).ok();
+        assert_eq!(aged, model(&answer, stamped));
+        let Some(aged) = aged else {
+            return;
         };
         let span = 1_000_000 * i128::from(elapsed);
         let actual = fits(near([span / 1_000_500, span / 999_500]));
@@ -299,30 +303,36 @@ mod verification {
         );
         let before = near([offset - bound, offset + bound]);
         kani::assume(holds(answer.sample, before));
-        let after =
-            before + i128::from(actual) - (i128::from(stamped.wall) - i128::from(answer.at.wall));
+        // A6: the system clock shows a pause, less the drift allowance.
+        let pause: u64 = fits(near([0, JUMP_LIMIT]));
+        let moved = i128::from(stamped.wall) - i128::from(answer.at.wall);
+        let drifted = i128::from(wall::drift(Duration::from_nanos(elapsed)));
+        kani::assume(
+            pause == 0
+                || moved - counted
+                    >= i128::from(actual) + i128::from(pause) - i128::from(elapsed) - drifted,
+        );
+        let after = before + i128::from(actual) + i128::from(pause) - moved;
         kani::assume(i64_min <= after && after <= i64_max);
-        let aged = answer.aged(stamped);
         assert!(holds(aged, after));
-        let grown = aged.bound - answer.sample.bound;
-        assert!(grown <= wall::drift(Duration::from_nanos(elapsed)));
     }
 
     macro_rules! aged_harnesses {
-        ($($name:ident: $elapsed:expr),*) => {$(
+        ($($name:ident: $elapsed:expr, $slewed:expr),*) => {$(
             #[kani::proof]
             fn $name() {
-                aged_holds_actual_time_under_a5($elapsed);
+                aged_holds_actual_time_under_a5($elapsed, $slewed);
             }
         )*};
     }
 
     aged_harnesses!(
-        aged_at_once: 0,
-        aged_over_a_nanosecond: 1,
-        aged_where_500_ppm_of_unslewed_time_misses: 3_998_000,
-        aged_over_a_poll: 64_000_000_000,
-        aged_over_the_whole_unslewed_range: u64::MAX
+        aged_at_once: 0, 0,
+        aged_over_a_nanosecond: 1, 1,
+        aged_where_500_ppm_of_unslewed_time_misses: 3_998_000, 3_998_000,
+        aged_over_a_poll: 64_000_000_000, 64_000_000_000,
+        aged_over_a_poll_slewed_slow: 64_000_000_000, 58_666_667_000,
+        aged_over_the_whole_unslewed_range: u64::MAX, u64::MAX
     );
 
     #[kani::proof]
@@ -346,6 +356,10 @@ mod tests {
         prop_oneof![Just(-1.0), Just(1.0), -1.0f64..=1.0]
     }
 
+    fn paused() -> impl Strategy<Value = u64> {
+        prop_oneof![3 => Just(0u64), 1 => 0u64..8_000_000]
+    }
+
     fn measured(packet: &[u8], sent: u64, received: u64) -> Option<Result<Answer, ClockError>> {
         answer(packet, moment(sent, 0, 0), received)
     }
@@ -358,20 +372,73 @@ mod tests {
             within in edge_or_between(),
             actual in 0u64..1_000_000_000_000,
             rate in edge_or_between(),
-            moved in -1_000_000_000_000i64..1_000_000_000_000,
+            slew in -1_000i64..1_000,
+            pause in prop_oneof![Just(0u64), 0u64..12_000_000],
+            step in prop_oneof![Just(0i64), -12_000_000i64..12_000_000],
         ) {
             let at = moment(NOW, 1_000_000_000, 0);
             let low = (actual * 999_500).div_ceil(1_000_000);
             let high = actual * 1_000_500 / 1_000_000;
             let unslewed = low + ((high - low) as f64 * (rate + 1.0) / 2.0) as u64;
+            let counted = unslewed.saturating_add_signed(unslewed.cast_signed() / 1_000_000 * slew);
+            // A6: a step back over a pause stays within the drift allowance.
+            let drifted = wall::drift(Duration::from_nanos(unslewed)).cast_signed();
+            let step = if pause == 0 {
+                step
+            } else {
+                step.max(actual.cast_signed() - unslewed.cast_signed() - drifted)
+            };
+            let moved = counted.cast_signed() + pause.cast_signed() + step;
             let answer = Answer { sample: Sample { offset, bound }, leap: None, at };
             let before = i128::from(offset) + (bound as f64 * within) as i128;
-            let after = before + i128::from(actual) - i128::from(moved);
-            let stamped = moment(NOW.wrapping_add_signed(moved), at.unslewed + unslewed, 0);
-            let aged = answer.aged(stamped);
-            let (offset, bound) = (i128::from(aged.offset), i128::from(aged.bound));
-            prop_assert!(offset - bound <= after && after <= offset + bound, "{after} not in {offset}±{bound}");
-            prop_assert!(aged.bound - answer.sample.bound <= wall::drift(Duration::from_nanos(unslewed)));
+            let after = before + i128::from(actual) + i128::from(pause) - i128::from(moved);
+            let stamped = Moment {
+                wall: NOW.wrapping_add_signed(moved),
+                unslewed: at.unslewed + unslewed,
+                ..moment(0, at.monotonic + counted, 0)
+            };
+            if let Ok(aged) = answer.aged(stamped) {
+                let (offset, bound) = (i128::from(aged.offset), i128::from(aged.bound));
+                prop_assert!(offset - bound <= after && after <= offset + bound, "{after} not in {offset}±{bound}");
+                let widened = (pause.cast_signed() + step).unsigned_abs();
+                prop_assert!(aged.bound - answer.sample.bound <= wall::drift(Duration::from_nanos(unslewed)) + widened);
+            }
+        }
+
+        #[test]
+        fn an_exchange_with_pauses_anywhere_holds_actual_time_or_fails(
+            offset in -1_000_000_000_000i64..1_000_000_000_000,
+            spans in [0u64..20_000_000, 0u64..20_000_000, 0u64..20_000_000, 0u64..20_000_000],
+            pauses in [paused(), paused(), paused(), paused()],
+            step in prop_oneof![Just(0i64), -12_000_000i64..12_000_000],
+        ) {
+            let [out, held, back, stored] = spans;
+            let [before_receive, before_transmit, before_receipt, before_stored] = pauses;
+            let pause = before_receive + before_transmit + before_receipt + before_stored;
+            // A6: no step back over a pause, with no drift here.
+            let step = if pause == 0 { step } else { step.max(0) };
+            let sent = moment(NOW, 1_000_000_000, 0);
+            let t2 = NOW.wrapping_add_signed(offset) + before_receive + out;
+            let t3 = t2 + before_transmit + held;
+            let t4 = NOW + out + held + back;
+            let span = out + held + back + stored;
+            let stamped = Moment {
+                wall: (NOW + span + pause).wrapping_add_signed(step),
+                ..moment(0, sent.monotonic + span, 0)
+            };
+            let mut packet = reply(NOW, t2, t3);
+            packet[3] = i8::MIN.to_be_bytes()[0];
+            packet[Header::ROOT_DELAY..Header::REFERENCE_ID].fill(0);
+            let answer = answer(&packet, sent, t4).ok_or_else(|| TestCaseError::fail("not a reply"))?;
+            let answer = answer.map_err(|failed| TestCaseError::fail(failed.to_string()))?;
+            match answer.aged(stamped) {
+                Ok(aged) => {
+                    let actual = i128::from(offset) - i128::from(step);
+                    let (middle, bound) = (i128::from(aged.offset), i128::from(aged.bound));
+                    prop_assert!(middle - bound <= actual && actual <= middle + bound, "{actual} not in {middle}±{bound}");
+                }
+                Err(fault) => prop_assert!((pause.cast_signed() + step).unsigned_abs() > 10_000_000, "{fault}"),
+            }
         }
 
         #[test]
@@ -589,16 +656,15 @@ mod tests {
         };
         assert_eq!(
             answer.aged(moment(52_000_000_000, 3_000_000_000, 3)),
-            Sample {
+            Ok(Sample {
                 offset: -3,
-                bound: 7 + 1_000_502,
-            }
+                bound: 7 + 1_000_502 + 2 + 3,
+            })
         );
-        assert_eq!(
-            answer.aged(moment(50_000_000_000, 1_000_000_000, 0)).bound,
-            7
-        );
-        assert_eq!(answer.aged(moment(49_000_000_000, 0, 0)).bound, 7);
+        let bound = |stamped| answer.aged(stamped).map(|aged| aged.bound);
+        assert_eq!(bound(moment(50_000_000_000, 1_000_000_000, 0)), Ok(7 + 2));
+        // An earlier unslewed time is no time elapsed.
+        assert_eq!(bound(moment(50_000_000_000, 0, 0)), Ok(7 + 2));
     }
 
     #[test]
@@ -612,7 +678,7 @@ mod tests {
             at: moment(50_000_000_000, 1_000_000_000, 0),
         };
         let slow = answer.aged(moment(50_003_998_000, 1_003_998_000, 0));
-        assert_eq!(slow.bound, 7 + 2_001);
+        assert_eq!(slow.map(|aged| aged.bound), Ok(7 + 2_001));
     }
 
     #[test]
@@ -632,10 +698,10 @@ mod tests {
         };
         assert_eq!(
             answer.aged(stamped),
-            Sample {
+            Ok(Sample {
                 offset: 100_000_000,
                 bound: 7 + 500_251,
-            }
+            })
         );
     }
 
@@ -649,28 +715,44 @@ mod tests {
             leap: None,
             at: moment(50_000_000_000, 1_000_000_000, 0),
         };
-        let aged = answer.aged(moment(51_050_000_000, 2_000_000_000, 0));
-        assert_eq!(aged.offset, 10 - 50_000_000);
-        let aged = answer.aged(moment(50_950_000_000, 2_000_000_000, 0));
-        assert_eq!(aged.offset, 10 + 50_000_000);
-        let far = Answer {
-            sample: Sample {
-                offset: i64::MAX,
-                bound: 0,
-            },
+        let stepped = |by: i64| {
+            let wall = 51_000_000_000u64.wrapping_add_signed(by);
+            answer.aged(moment(wall, 2_000_000_000, 0))
+        };
+        for by in [5_000_000, -5_000_000] {
+            assert_eq!(
+                stepped(by),
+                Ok(Sample {
+                    offset: 10 - by,
+                    bound: 7 + 500_251 + 5_000_000,
+                })
+            );
+        }
+        for by in [50_000_000, -50_000_000] {
+            assert_eq!(stepped(by), Err(ClockFault::Jumped { by }));
+        }
+        let far = |offset, bound| Answer {
+            sample: Sample { offset, bound },
             ..answer
         };
-        assert_eq!(far.aged(moment(0, 2_000_000_000, 0)).offset, i64::MAX);
-        let far = Answer {
-            sample: Sample {
-                offset: i64::MIN,
-                bound: 0,
-            },
-            ..answer
+        let ahead = Moment {
+            unslewed: 2_000_000_000,
+            ..answer.at
         };
         assert_eq!(
-            far.aged(moment(u64::MAX, 1_000_000_000, 0)).offset,
-            i64::MIN
+            far(i64::MAX, 0).aged(ahead).map(|aged| aged.offset),
+            Ok(i64::MAX)
+        );
+        assert_eq!(
+            far(i64::MIN, u64::MAX).aged(moment(50_005_000_000, 1_000_000_000, 0)),
+            Ok(Sample {
+                offset: i64::MIN,
+                bound: u64::MAX,
+            })
+        );
+        assert_eq!(
+            far(i64::MIN, 0).aged(moment(u64::MAX, 1_000_000_000, 0)),
+            Err(ClockFault::Jumped { by: i64::MAX })
         );
     }
 

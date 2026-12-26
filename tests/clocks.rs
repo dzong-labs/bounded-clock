@@ -878,9 +878,120 @@ fn answering_after(
     Ok(address)
 }
 
+fn acting_in_the_second_sync<const N: usize>(
+    answers: [Answer; N],
+    act: impl Fn() + Send + Sync + 'static,
+) -> TestResult<Vec<SocketAddr>> {
+    let asked = Arc::new(Barrier::new(3));
+    let act = Arc::new(act);
+    (0..3)
+        .map(|server| {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            let address = socket.local_addr()?;
+            let (asked, act) = (asked.clone(), act.clone());
+            background(move || {
+                for (sync, answer) in answers.into_iter().enumerate() {
+                    let mut request = [0; 48];
+                    let (_, client) = socket.recv_from(&mut request)?;
+                    asked.wait();
+                    if sync == 1 && server == 0 {
+                        act();
+                    }
+                    asked.wait();
+                    socket.send_to(&reply(&request, answer), client)?;
+                }
+                Ok(())
+            });
+            Ok(address)
+        })
+        .collect()
+}
+
+fn stepping(time: &Arc<ManualTime>, by: i64, answers: [Answer; 3]) -> TestResult<Vec<SocketAddr>> {
+    let time = time.clone();
+    acting_in_the_second_sync(answers, move || time.step(by))
+}
+
+fn assert_holds(reading: Reading, actual: u64) {
+    assert!(
+        reading.earliest.0 <= actual && actual <= reading.latest.0,
+        "{actual}: {reading:?}"
+    );
+}
+
+// One sample, its middle within the nanosecond an NTP fraction rounds away.
+fn assert_read(clock: &NtpClock<Arc<ManualTime>>, actual: u64) -> TestResult {
+    let now = clock.now()?;
+    assert_holds(now, actual);
+    assert_eq!(now.width(), around(actual).width(), "{now:?}");
+    Ok(())
+}
+
+// A pause, which the system clock counts and the other clocks don't, moves
+// actual time with the system clock. The servers stamp the request's time, or
+// that and the pause, so it falls after their stamps or before.
+fn paused(pause: i64, before_the_stamps: bool) -> [Answer; 3] {
+    let stamped = if before_the_stamps {
+        Answer::Off(pause)
+    } else {
+        Answer::Ahead(0)
+    };
+    [Answer::Ahead(0), stamped, Answer::Ahead(0)]
+}
+
+#[test]
+fn a_pause_during_a_sync_widens_the_sample() -> TestResult {
+    // A pause after the stamps widens both samples; one before them is in the
+    // stamps, which leaves the older sample's end where it was.
+    for (before_the_stamps, widenings) in [(false, 2), (true, 1)] {
+        for pause in [5_000_000, 10_000_000] {
+            let time = time();
+            let servers = stepping(&time, pause, paused(pause, before_the_stamps))?;
+            let clock = NtpClock::prime_with(patient(servers), time.clone())?;
+            clock.resync()?;
+            let now = clock.now()?;
+            assert_holds(now, START + pause.cast_unsigned());
+            let width = around(START).width() + widenings * pause.unsigned_abs();
+            // An offset stamp rounds, by up to a nanosecond.
+            assert!(now.width().abs_diff(width) <= 1, "{pause}: {now:?}");
+        }
+    }
+    Ok(())
+}
+
+fn a_sync_past_the_jump_limit_fails(by: i64, answers: [Answer; 3], actual: u64) -> TestResult {
+    let time = time();
+    let servers = stepping(&time, by, answers)?;
+    let clock = NtpClock::prime_with(patient(servers), time.clone())?;
+    let synced = clock.resync();
+    assert!(
+        matches!(synced, Err(ClockError::Fault(ClockFault::Jumped { by: jumped })) if jumped == by),
+        "{by}: {synced:?}"
+    );
+    let status = clock.status();
+    assert_eq!((status.failed_syncs, status.faults.jumped), (1, 1), "{by}");
+    assert_eq!(clock.now(), Err(ClockFault::Jumped { by }));
+    clock.resync()?;
+    assert_read(&clock, actual)
+}
+
+#[test]
+fn a_pause_during_a_sync_past_the_jump_limit_fails_it() -> TestResult {
+    const PAUSE: i64 = 50_000_000;
+    for before_the_stamps in [false, true] {
+        let answers = paused(PAUSE, before_the_stamps);
+        a_sync_past_the_jump_limit_fails(PAUSE, answers, START + PAUSE.cast_unsigned())?;
+    }
+    Ok(())
+}
+
+fn widened(reading: Reading, by: u64) -> Reading {
+    at(reading.earliest.0 - by, reading.latest.0 + by)
+}
+
 #[test]
 fn a_step_during_a_sync_moves_actual_time_with_the_unslewed_clock() -> TestResult {
-    for by in [50_000_000, -50_000_000] {
+    for by in [5_000_000i64, -5_000_000] {
         let time = time();
         let asked = Arc::new(Barrier::new(3));
         let stepped = time.clone();
@@ -891,12 +1002,21 @@ fn a_step_during_a_sync_moves_actual_time_with_the_unslewed_clock() -> TestResul
         ];
         let clock = NtpClock::prime_with(patient(servers), time.clone())?;
         assert_eq!(time.wall(), START.wrapping_add_signed(by));
-        let now = clock.now()?;
-        assert!(
-            now.earliest.0 <= START && START <= now.latest.0,
-            "{by}: {now:?}"
+        assert_eq!(
+            clock.now()?,
+            widened(around(START), by.unsigned_abs()),
+            "{by}"
         );
-        assert!(now.width() <= 2 * DISPERSION + 2, "{by}: {now:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_step_during_a_sync_past_the_jump_limit_fails_it() -> TestResult {
+    for by in [50_000_000i64, -50_000_000] {
+        // Once stepped, the system clock is `by` from the servers' time.
+        let answers = [Answer::Ahead(0), Answer::Ahead(0), Answer::Off(-by)];
+        a_sync_past_the_jump_limit_fails(by, answers, START)?;
     }
     Ok(())
 }
@@ -1120,33 +1240,12 @@ fn backed() -> TestResult<(Arc<Backing>, NtpClock<Arc<Backing>>)> {
 fn backed_in_flight(back: Back) -> TestResult<(Arc<Backing>, NtpClock<Arc<Backing>>)> {
     const DELAY: u64 = 10_000_000;
     let source = Backing::new();
-    let asked = Arc::new(Barrier::new(3));
-    let servers = (0..3)
-        .map(|server| {
-            let socket = UdpSocket::bind("127.0.0.1:0")?;
-            let address = socket.local_addr()?;
-            let (asked, source) = (asked.clone(), source.clone());
-            background(move || {
-                for resyncing in [false, true] {
-                    let mut request = [0; 48];
-                    let (_, client) = socket.recv_from(&mut request)?;
-                    let mut half = 0;
-                    if resyncing {
-                        asked.wait();
-                        if server == 0 {
-                            source.time.advance(Duration::from_nanos(DELAY));
-                            source.set(back);
-                        }
-                        asked.wait();
-                        half = DELAY.cast_signed() / 2;
-                    }
-                    socket.send_to(&reply(&request, Answer::Off(half)), client)?;
-                }
-                Ok(())
-            });
-            Ok(address)
-        })
-        .collect::<TestResult<Vec<_>>>()?;
+    let going_back = source.clone();
+    let answers = [Answer::Off(0), Answer::Off(DELAY.cast_signed() / 2)];
+    let servers = acting_in_the_second_sync(answers, move || {
+        going_back.time.advance(Duration::from_nanos(DELAY));
+        going_back.set(back);
+    })?;
     let clock = NtpClock::prime_with(patient(servers), source.clone())?;
     Ok((source, clock))
 }
@@ -1182,9 +1281,9 @@ impl Gone {
 
 const MOMENT_READS: usize = 6;
 
-// A sync reads the schedule's time and a moment, then each query two moments,
-// then one more moment.
-const SYNC_READS: usize = 1 + MOMENT_READS + 3 * 2 * MOMENT_READS + MOMENT_READS;
+// A sync reads the schedule's time, then each query two moments, then one
+// more moment.
+const SYNC_READS: usize = 1 + 3 * 2 * MOMENT_READS + MOMENT_READS;
 
 const BACKS: [u64; 3] = [5_000, 20_000_000, 2 * SECOND];
 
@@ -1298,7 +1397,7 @@ fn a_source_gone_back_since_the_sample_faults_or_stays_within_that() -> TestResu
 
 #[derive(Clone, Copy, Debug)]
 enum During {
-    AfterAskedAt,
+    BeforeRequests,
     InFlight,
     BeforeAt,
 }
@@ -1306,7 +1405,7 @@ enum During {
 #[test]
 fn a_source_going_back_during_a_sync_faults_or_stays_within_that() -> TestResult {
     every_way_back(|gone, by| {
-        for during in [During::AfterAskedAt, During::InFlight, During::BeforeAt] {
+        for during in [During::BeforeRequests, During::InFlight, During::BeforeAt] {
             let back = gone.back(by);
             let (source, clock) = match during {
                 During::InFlight => backed_in_flight(back)?,
@@ -1316,11 +1415,14 @@ fn a_source_going_back_during_a_sync_faults_or_stays_within_that() -> TestResult
             source.time.advance(Duration::from_secs(64));
             assert_eq!(served.read(&clock), Ok(()));
             match during {
-                During::AfterAskedAt => source.set_after(1 + MOMENT_READS, back),
+                During::BeforeRequests => source.set_after(1, back),
                 During::BeforeAt => source.set_after(SYNC_READS - MOMENT_READS, back),
                 During::InFlight => {}
             }
             let expected = match gone {
+                // Every moment of the sample is taken after it, as between
+                // syncs.
+                _ if gone.moves_suspended() && matches!(during, During::BeforeRequests) => Ok(()),
                 _ if gone.moves_suspended() => Err(ClockFault::Unsynchronized),
                 Gone::Unslewed if by > SECOND => Err(ClockFault::Drifted),
                 _ => Ok(()),

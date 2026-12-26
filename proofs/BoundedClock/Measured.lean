@@ -259,7 +259,7 @@ theorem range_contains_measured {q : Int} {τ : Taken → Int} {samples : List T
     (inRange : InRange t.sample (τ₀ - t.moment.wall))
     (read : range t now (of samples) = some (lo, hi)) : lo ≤ τ₁ ∧ τ₁ ≤ hi := by
   have he : 0 ≤ elapsed t.moment now ∧ elapsed t.moment now ≤ u64Max := by
-    simp only [elapsed, Aged.elapsed, Moment.Valid, Aged.Moment.Valid] at *; omega
+    simp only [elapsed, Moment.Valid] at *; omega
   exact range_contains h seen (fun still => measured_covers hq hd he held steady (c still)) nanos
     valid inRange read
 
