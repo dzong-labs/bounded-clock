@@ -1,13 +1,12 @@
 #[cfg(feature = "test-util")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{
-    Arc,
-    atomic::{AtomicI64, Ordering::Relaxed},
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicI64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
 };
-#[cfg(any(test, feature = "test-util", not(target_os = "linux")))]
-use std::time::Duration;
-#[cfg(not(target_os = "linux"))]
-use std::{sync::OnceLock, time::Instant};
 
 use crate::wall;
 
@@ -229,8 +228,7 @@ fn since_start() -> u64 {
     kept(|highest| clamped(highest, elapsed()))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn elapsed() -> Duration {
+pub(crate) fn elapsed() -> Duration {
     #[cfg(test)]
     if let Some(scripted) = host::read(host::Source::Instant) {
         return scripted;
@@ -254,7 +252,6 @@ pub(crate) mod host {
         System,
         #[cfg(target_os = "linux")]
         Clock(libc::clockid_t),
-        #[cfg(not(target_os = "linux"))]
         Instant,
     }
 

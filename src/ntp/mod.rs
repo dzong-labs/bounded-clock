@@ -312,18 +312,13 @@ mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{SocketAddr, UdpSocket},
-        sync::Arc,
-        thread,
-        time::Duration,
-    };
+    use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
     use super::packet::Answer;
     use super::*;
     use crate::{
-        ManualTime,
-        ntp::fixtures::{NOW, TestResult, moment},
+        Arrival, ManualTime, Network,
+        ntp::fixtures::{self, NOW, TestResult, moment},
         wall::SECOND,
     };
 
@@ -571,38 +566,25 @@ mod tests {
         Ok(())
     }
 
-    fn server(before_reply: impl Fn() + Send + 'static) -> TestResult<SocketAddr> {
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
-        let address = socket.local_addr()?;
-        thread::spawn(move || {
-            let mut request = [0; 48];
-            while let Ok((_, client)) = socket.recv_from(&mut request) {
-                let mut reply = [0; 48];
-                reply[0] = 0x24;
-                reply[1] = 2;
-                reply[3] = (-20i8).to_be_bytes()[0];
-                let sent = &request[40..48];
-                reply[24..32].copy_from_slice(sent);
-                reply[32..40].copy_from_slice(sent);
-                reply[40..48].copy_from_slice(sent);
-                before_reply();
-                if socket.send_to(&reply, client).is_err() {
-                    return;
-                }
-            }
-        });
-        Ok(address)
+    struct Suspending(Arc<ManualTime>);
+
+    impl Network for Suspending {
+        fn datagram(&self, _: SocketAddr, request: &[u8]) -> io::Result<Vec<Arrival>> {
+            self.0.suspend(Duration::from_millis(1));
+            let sent = request.get(40..48).ok_or(io::ErrorKind::InvalidData)?;
+            let mut packet = fixtures::reply(NOW, NOW, NOW);
+            packet[24..32].copy_from_slice(sent);
+            packet[32..40].copy_from_slice(sent);
+            packet[40..48].copy_from_slice(sent);
+            Ok(vec![(Duration::ZERO, Ok(packet.to_vec()))])
+        }
     }
 
     #[test]
     fn an_exchange_over_a_suspend_is_no_sample() -> TestResult {
         let time = Arc::new(ManualTime::new(NOW));
-        let suspending = || {
-            let time = time.clone();
-            server(move || time.suspend(Duration::from_millis(1)))
-        };
-        let servers = Servers::new([suspending()?, suspending()?, suspending()?])
-            .answering_within(Duration::from_secs(4));
+        let servers = Servers::new(["192.0.2.1:123", "192.0.2.2:123", "192.0.2.3:123"])
+            .on_network(Suspending(time.clone()));
         let faulted = |synced: Result<(), ClockError>| {
             matches!(synced, Err(ClockError::Fault(ClockFault::Unsynchronized)))
         };

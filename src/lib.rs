@@ -2,6 +2,7 @@ mod clock;
 mod dev;
 #[cfg(feature = "test-util")]
 mod manual;
+mod net;
 mod ntp;
 mod nts;
 mod refresher;
@@ -16,6 +17,8 @@ pub use clock::{Clock, ClockFault, Nanos, Reading};
 pub use dev::DevClock;
 #[cfg(feature = "test-util")]
 pub use manual::ManualClock;
+#[cfg(feature = "test-util")]
+pub use net::fake::{Arrival, Network, Peer};
 #[cfg(fuzzing)]
 pub use ntp::fuzz_answer;
 pub use ntp::{Leap, NtpClock, SyncReport};
