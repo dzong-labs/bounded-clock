@@ -9,12 +9,13 @@ use std::{
         mpsc,
     },
     task::{Context, Poll, Waker},
+    thread::{self, ThreadId},
     time::Duration,
 };
 
 use bounded_clock::{
-    Arrival, ClockError, DevClock, FaultCounts, Leap, ManualClock, ManualTime, NtpClock, Refresh,
-    Servers, TimeSource,
+    Arrival, ClockError, DevClock, FaultCounts, Leap, ManualClock, ManualTime, Moment, NtpClock,
+    Refresh, Servers, TimeSource,
 };
 use bounded_clock::{Clock, ClockFault, Nanos, Reading};
 use parking_lot::Mutex;
@@ -964,7 +965,7 @@ const MONTH_END: u64 = 1_798_761_600 * SECOND;
 
 #[test]
 fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestResult {
-    for (indicator, until_certainly_past) in [(1, 2), (2, 1)] {
+    for indicator in [1, 2] {
         let time = Arc::new(ManualTime::new(MONTH_END - 3 * SECOND));
         let servers = counting_trio(vec![
             Answer::Leap(indicator),
@@ -977,13 +978,118 @@ fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestRes
         time.advance(Duration::from_secs(1));
         assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
         assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
-        clock.resync()?;
+        assert_refused(clock.resync());
+        assert_eq!(clock.status().failed_syncs, 1);
         assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
-        time.advance(Duration::from_secs(until_certainly_past));
+        time.advance(Duration::from_secs(3));
         clock.resync()?;
         assert!(clock.now().is_ok());
     }
     Ok(())
+}
+
+fn assert_refused<T: std::fmt::Debug>(synced: Result<T, ClockError>) {
+    assert!(
+        matches!(synced, Err(ClockError::Fault(ClockFault::Unsynchronized))),
+        "{synced:?}"
+    );
+}
+
+// A system clock that no time service steps, and the clocks that age samples,
+// which pass `by` as a sync stores its sample: the only moment the syncing
+// thread takes. So the servers' replies are all in before it passes, as when
+// one more server is silent until its timeout. Not shared as an `Arc`, which
+// doesn't pass `moment` on.
+#[derive(Clone)]
+struct Stretched {
+    time: Arc<ManualTime>,
+    by: Arc<Mutex<Option<Duration>>>,
+    syncing: ThreadId,
+}
+
+impl Stretched {
+    fn at(wall: u64) -> Self {
+        Self {
+            time: Arc::new(ManualTime::new(wall)),
+            by: Arc::default(),
+            syncing: thread::current().id(),
+        }
+    }
+}
+
+impl TimeSource for Stretched {
+    fn wall(&self) -> u64 {
+        self.time.wall()
+    }
+
+    fn monotonic(&self) -> u64 {
+        self.time.monotonic()
+    }
+
+    fn unslewed(&self) -> u64 {
+        self.time.unslewed()
+    }
+
+    fn awake(&self) -> u64 {
+        self.time.awake()
+    }
+
+    fn moment(&self) -> Moment {
+        if thread::current().id() == self.syncing
+            && let Some(by) = self.by.lock().take()
+        {
+            self.time.advance(by);
+        }
+        self.time.moment()
+    }
+}
+
+// Three servers that give `answers` in turn, and a silent one.
+fn and_a_silent_one(answers: Vec<Answer>) -> Servers {
+    let [a, b, c] = counting_trio(answers);
+    scripted([a, b, c, silent()])
+}
+
+#[test]
+fn a_sync_stretched_across_a_leap_takes_no_sample() -> TestResult {
+    const MS: u64 = SECOND / 1_000;
+    // The leap indicator, how long before the month's end the servers stamp
+    // their replies, how long the sync then takes to store its sample, the
+    // second the leap moves actual time against the system clock, and actual
+    // time once stored.
+    for (indicator, before_end, stretch, seconds, actual) in [
+        (1, 100 * MS, SECOND, -1, MONTH_END - 100 * MS),
+        (2, 1_100 * MS, 200 * MS, 1, MONTH_END + 100 * MS),
+    ] {
+        let time = Stretched::at(MONTH_END - 5 * SECOND);
+        let servers = and_a_silent_one(vec![
+            Answer::Leap(indicator),
+            Answer::Ahead(0),
+            Answer::Ahead(seconds),
+        ]);
+        let clock = NtpClock::prime_with(servers, time.clone())?;
+        time.time
+            .advance(Duration::from_nanos(5 * SECOND - before_end));
+        *time.by.lock() = Some(Duration::from_nanos(stretch));
+        assert_refused(clock.resync());
+        assert_eq!(time.wall(), MONTH_END - before_end + stretch);
+        assert_eq!(clock.now(), Err(ClockFault::Unsynchronized), "{actual}");
+        time.time.advance(Duration::from_secs(4));
+        clock.resync()?;
+        let actual = time
+            .wall()
+            .wrapping_add_signed(i64::from(seconds) * SECOND.cast_signed());
+        assert_holds(clock.now()?, actual);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clock_isnt_built_by_a_sync_stretched_across_a_leap() {
+    let time = Stretched::at(MONTH_END - SECOND / 10);
+    *time.by.lock() = Some(Duration::from_secs(1));
+    let servers = and_a_silent_one(vec![Answer::Leap(1)]);
+    assert_refused(NtpClock::prime_with(servers, time).map(|_| ()));
 }
 
 // chrony corrects an offset by slewing `CLOCK_BOOTTIME` along with the system

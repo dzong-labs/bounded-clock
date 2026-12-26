@@ -25,7 +25,7 @@ A clock reads the system clock, a monotonic clock, an unslewed clock and an awak
   - `ntp::exchange`: asking a server's addresses in turn, plain or over NTS.
   - `ntp::select`: the interval a majority of servers cover, and the falsetickers.
   - `ntp::schedule`: polling and Kiss-o'-Death holds.
-  - `ntp::leap`: the month's end and the last-day rule for leap seconds.
+  - `ntp::leap`: the month's end and the last-day rule for leap seconds, and the span of a sync a leap is judged by.
 - `nts`: NTS key exchange over TLS 1.3, cookies, and the authenticated extension fields of a query and its reply.
 - `servers`: the server list, its trust roots, and name lookups.
 - `net`: a query's sockets and the clock its deadlines run on, and under `test-util` the network a test scripts in their place.

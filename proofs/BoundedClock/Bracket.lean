@@ -105,8 +105,9 @@ sample in the window is a sync's that meets A2, A3, A5 and A8, each read at
 the call's moment `m` rests on A5, A6 and A11 since, the rate is steady
 across the window (A11), and actual time at `m` is a `Nanos` (A9) at an
 instant during the call, a reading `Sampled::now` returns is well formed
-and brackets actual time. `τ` counts the clock's timescale (A1); across a
-UTC leap, A5 and A11 fail, and G13 faults instead. -/
+and brackets actual time. `τ` counts the timescale the window's samples are
+on, which A5 and A11 are asked of: at a UTC leap, actual time leaves it, and
+`Across.bracketed_across` shows no reading is served from it then. -/
 theorem bracketed {older : List Taken} {newest : Taken} {m : Taken.Moment} {past : Nat → Bool}
     {q num den τ₁ : Int} {τ : Taken → Int} {τi : Nat → Nat} {c : Guarantees.Call}
     (hq : 0 < q) (hd : 0 < den) (held : ∀ s ∈ window older newest, Held q s (τ s))
