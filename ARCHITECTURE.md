@@ -28,6 +28,7 @@ A clock reads the system clock, a monotonic clock, an unslewed clock and an awak
   - `ntp::leap`: the month's end and the last-day rule for leap seconds.
 - `nts`: NTS key exchange over TLS 1.3, cookies, and the authenticated extension fields of a query and its reply.
 - `servers`: the server list, its trust roots, and name lookups.
+- `net`: a query's sockets and the clock its deadlines run on, and under `test-util` the network a test scripts in their place.
 - `refresher` and `status`: the background resync, and the status a service exports as metrics.
 - `dev` and `manual`: the test clocks.
 

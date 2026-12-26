@@ -1,15 +1,11 @@
-use std::{
-    io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use rustls::ClientConfig;
 
 use super::packet::{Answer, Header, PACKET, UNSENT, answer, authenticated};
 use crate::{
     ClockError, Moment, NtsError, TimeSource,
+    net::Link,
     nts::{self, Association},
     servers::Server,
 };
@@ -50,35 +46,8 @@ pub(super) trait Exchange {
     fn accept(&mut self, reply: &[u8]) -> Option<Result<Self::Accepted, ClockError>>;
 }
 
-trait Datagrams {
-    fn send(&self, packet: &[u8]) -> io::Result<usize>;
-
-    fn recv_within(&self, reply: &mut [u8], wait: Duration) -> io::Result<usize>;
-}
-
-impl Datagrams for UdpSocket {
-    fn send(&self, packet: &[u8]) -> io::Result<usize> {
-        UdpSocket::send(self, packet)
-    }
-
-    fn recv_within(&self, reply: &mut [u8], wait: Duration) -> io::Result<usize> {
-        self.set_read_timeout(Some(wait))?;
-        self.recv(reply)
-    }
-}
-
-fn connected(server: SocketAddr) -> io::Result<UdpSocket> {
-    let local: SocketAddr = match server {
-        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let socket = UdpSocket::bind(local)?;
-    socket.connect(server)?;
-    Ok(socket)
-}
-
-fn left(deadline: Instant, now: Instant) -> io::Result<Duration> {
-    let left = deadline.saturating_duration_since(now);
+fn left(deadline: Duration, now: Duration) -> io::Result<Duration> {
+    let left = deadline.saturating_sub(now);
     if left.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -88,19 +57,18 @@ fn left(deadline: Instant, now: Instant) -> io::Result<Duration> {
     Ok(left)
 }
 
-fn ask<S: Datagrams, E: Exchange>(
+fn ask<E: Exchange>(
     addresses: &[SocketAddr],
-    deadline: Instant,
-    now: impl Fn() -> Instant,
-    mut connect: impl FnMut(SocketAddr) -> io::Result<S>,
+    deadline: Duration,
+    link: &dyn Link,
     exchange: &mut E,
 ) -> Result<E::Accepted, ClockError> {
     let mut failed = ClockError::NoServers;
     let mut reply = vec![0; MAX_REPLY];
     'addresses: for (at, &address) in addresses.iter().enumerate() {
-        let started = now();
+        let started = link.now();
         let until = started + share(left(deadline, started)?, addresses.len() - at);
-        let socket = match connect(address) {
+        let socket = match link.udp(address) {
             Ok(socket) => socket,
             Err(error) => {
                 failed = error.into();
@@ -112,7 +80,7 @@ fn ask<S: Datagrams, E: Exchange>(
             continue;
         }
         loop {
-            let wait = match left(until, now()) {
+            let wait = match left(until, link.now()) {
                 Ok(wait) => wait,
                 Err(error) => {
                     failed = error.into();
@@ -161,13 +129,14 @@ impl<T: TimeSource> Exchange for Plain<'_, T> {
 }
 
 pub(super) fn query(server: &Server, time: &impl TimeSource) -> Reply {
-    let deadline = Instant::now() + server.timeout;
+    let link = server.link();
+    let deadline = link.now().saturating_add(server.timeout);
     server
         .lookups
-        .resolve_by(&server.name, deadline)
+        .resolve_by(&server.name, &*link, deadline)
         .and_then(|addresses| {
             let mut plain = Plain { time, sent: UNSENT };
-            ask(&addresses, deadline, Instant::now, connected, &mut plain)
+            ask(&addresses, deadline, &*link, &mut plain)
         })
         .unwrap_or_else(|failed| Reply::unauthenticated(Err(failed)))
 }
@@ -178,15 +147,16 @@ pub(super) fn query_nts(
     association: Option<Association>,
     time: &impl TimeSource,
 ) -> (Reply, Option<Association>) {
+    let link = server.link();
     let association = match association.filter(|association| !association.cookies.is_empty()) {
         Some(association) => association,
-        None => match nts::exchange(&server.name, &server.lookups, tls) {
+        None => match nts::exchange(&server.name, &server.lookups, &*link, tls) {
             Ok(association) => association,
             Err(failed) => return (Reply::unauthenticated(Err(failed)), None),
         },
     };
     let mut association = association;
-    let reply = ask_nts(&mut association, server, time)
+    let reply = ask_nts(&mut association, server, &*link, time)
         .unwrap_or_else(|failed| Reply::unauthenticated(Err(failed)));
     (reply, Some(association))
 }
@@ -232,23 +202,20 @@ impl<T: TimeSource> Exchange for Authenticated<'_, T> {
 fn ask_nts(
     association: &mut Association,
     server: &Server,
+    link: &dyn Link,
     time: &impl TimeSource,
 ) -> Result<Reply, ClockError> {
-    let deadline = Instant::now() + server.timeout;
-    let addresses = server.lookups.resolve_by(&association.server, deadline)?;
+    let deadline = link.now().saturating_add(server.timeout);
+    let addresses = server
+        .lookups
+        .resolve_by(&association.server, link, deadline)?;
     let mut authenticated = Authenticated {
         association,
         time,
         sent: UNSENT,
         unique: [0; 32],
     };
-    ask(
-        &addresses,
-        deadline,
-        Instant::now,
-        connected,
-        &mut authenticated,
-    )
+    ask(&addresses, deadline, link, &mut authenticated)
 }
 
 fn nak(reply: &[u8], sent: u64, unique: &[u8; 32]) -> bool {
@@ -273,6 +240,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::net::{Datagrams, Timeouts};
     use crate::ntp::fixtures::{NOW, TestResult, moment, reply};
 
     #[test]
@@ -290,7 +258,6 @@ mod tests {
     const UNSENDABLE: u16 = 5;
 
     struct Simulation {
-        start: Instant,
         passed: Cell<Duration>,
         waits: RefCell<Vec<(u16, Duration)>>,
     }
@@ -298,14 +265,9 @@ mod tests {
     impl Simulation {
         fn new() -> Self {
             Self {
-                start: Instant::now(),
                 passed: Cell::new(Duration::ZERO),
                 waits: RefCell::default(),
             }
-        }
-
-        fn now(&self) -> Instant {
-            self.start + self.passed.get()
         }
 
         fn pass(&self, by: Duration) {
@@ -334,19 +296,34 @@ mod tests {
                 .iter()
                 .map(|&port| SocketAddr::from(([192, 0, 2, 1], port)))
                 .collect();
-            let connect = |address: SocketAddr| {
-                if address.port() == UNREACHABLE {
-                    return Err(io::ErrorKind::NetworkUnreachable.into());
-                }
-                Ok(Simulated {
-                    simulation: self,
-                    port: address.port(),
-                    replies: Cell::new(0),
-                })
-            };
-            let deadline = self.start + Duration::from_secs(1);
+            let deadline = Duration::from_secs(1);
             let mut scripted = Scripted { packet, accept };
-            ask(&addresses, deadline, || self.now(), connect, &mut scripted)
+            ask(&addresses, deadline, self, &mut scripted)
+        }
+    }
+
+    impl Link for Simulation {
+        fn now(&self) -> Duration {
+            self.passed.get()
+        }
+
+        fn udp(&self, server: SocketAddr) -> io::Result<Box<dyn Datagrams + '_>> {
+            if server.port() == UNREACHABLE {
+                return Err(io::ErrorKind::NetworkUnreachable.into());
+            }
+            Ok(Box::new(Simulated {
+                simulation: self,
+                port: server.port(),
+                replies: Cell::new(0),
+            }))
+        }
+
+        fn tcp(&self, _: SocketAddr, _: Duration) -> io::Result<Box<dyn Timeouts>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn patience(&self, _: &str, left: Duration) -> Option<Duration> {
+            Some(left)
         }
     }
 

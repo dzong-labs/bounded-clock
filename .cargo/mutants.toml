@@ -15,12 +15,13 @@ exclude_re = [
     ' verification::',
     # Compiled only off Linux, and CI runs mutants on Linux.
     "replace since_start -> u64",
-    'time\.rs:.*replace elapsed -> Duration',
-    # A lookup exactly as old as the stale limit, to the nanosecond, is
-    # either side of it; no test can time one that closely.
-    'servers\.rs:.*replace < with <= in Lookups::start',
     # Record types whose bits don't overlap: | and ^ give the same value.
     'nts\.rs:.*replace \| with \^ in ke_request',
     # Writing the maximum it already holds changes nothing.
     'time\.rs:.*replace > with >= in raise_from',
+    # A scripted receive that never times out, or a scripted lookup never given
+    # up, hangs the tests instead of failing them.
+    'replace Wire::arrive ',
+    'for Wire>::recv_within',
+    'for Virtual>::patience .* with None',
 ]

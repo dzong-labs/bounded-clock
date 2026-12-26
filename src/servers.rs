@@ -4,14 +4,20 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use parking_lot::{Condvar, Mutex};
 
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
-use crate::{ClockError, NtsError, POLL, nts};
+#[cfg(feature = "test-util")]
+use crate::net::fake::{Network, Virtual};
+use crate::{
+    ClockError, NtsError, POLL,
+    net::{Host, Link},
+    nts,
+};
 
 pub trait Resolve: Send + Sync {
     fn resolve(&self, server: &str) -> io::Result<Vec<SocketAddr>>;
@@ -39,6 +45,18 @@ impl Resolve for Dns {
     }
 }
 
+// The default under `on_network`, which the system's resolver would leave with
+// real lookups and no deadline on the query's timeline.
+#[cfg(feature = "test-util")]
+fn literal(server: &str) -> io::Result<Vec<SocketAddr>> {
+    server.parse().map(|address| vec![address]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{server} isn't an address, and no resolver was given"),
+        )
+    })
+}
+
 type Found = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
 
 const STALE: Duration = POLL;
@@ -46,7 +64,7 @@ const STALE: Duration = POLL;
 const MOST: usize = 3;
 
 struct Lookup {
-    started: Instant,
+    started: Duration,
     found: Mutex<Option<Found>>,
     finished: Condvar,
 }
@@ -63,7 +81,6 @@ type Names = Arc<Mutex<HashMap<String, Running>>>;
 pub(crate) struct Lookups {
     pub(crate) resolver: Arc<dyn Resolve>,
     running: Names,
-    now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl Lookups {
@@ -71,29 +88,33 @@ impl Lookups {
         Self {
             resolver: Arc::new(resolver),
             running: Arc::default(),
-            now: Arc::new(Instant::now),
         }
     }
 
     pub(crate) fn resolve_by(
         &self,
         server: &str,
-        deadline: Instant,
+        link: &dyn Link,
+        deadline: Duration,
     ) -> Result<Vec<SocketAddr>, ClockError> {
-        let lookup = self.start(server)?;
-        Self::wait(&lookup, server, deadline)
+        let lookup = self.start(server, link.now())?;
+        let left = deadline.saturating_sub(link.now());
+        Self::wait(&lookup, server, link.patience(server, left))
     }
 
     fn wait(
         lookup: &Lookup,
         server: &str,
-        deadline: Instant,
+        patience: Option<Duration>,
     ) -> Result<Vec<SocketAddr>, ClockError> {
         let mut found = lookup.found.lock();
-        let left = deadline.saturating_duration_since(Instant::now());
-        lookup
-            .finished
-            .wait_while_for(&mut found, |found| found.is_none(), left);
+        let unfinished = |found: &mut Option<Found>| found.is_none();
+        match patience {
+            Some(left) => {
+                lookup.finished.wait_while_for(&mut found, unfinished, left);
+            }
+            None => lookup.finished.wait_while(&mut found, unfinished),
+        }
         match &*found {
             Some(Ok(addresses)) => Ok(addresses.clone()),
             Some(Err((kind, message))) => Err(io::Error::new(*kind, message.clone()).into()),
@@ -105,13 +126,12 @@ impl Lookups {
         }
     }
 
-    fn start(&self, server: &str) -> io::Result<Arc<Lookup>> {
-        let now = (self.now)();
+    fn start(&self, server: &str, now: Duration) -> io::Result<Arc<Lookup>> {
         let lookup = {
             let mut running = self.running.lock();
             if let Some(entry) = running.get(server)
                 && let Some(lookup) = &entry.current
-                && (now.saturating_duration_since(lookup.started) < STALE || entry.threads >= MOST)
+                && (now.saturating_sub(lookup.started) < STALE || entry.threads >= MOST)
             {
                 return Ok(lookup.clone());
             }
@@ -187,6 +207,20 @@ pub(crate) struct Server {
     pub(crate) tls: Option<Arc<ClientConfig>>,
     pub(crate) lookups: Lookups,
     pub(crate) timeout: Duration,
+    #[cfg(feature = "test-util")]
+    network: Option<Arc<dyn Network>>,
+    #[cfg(feature = "test-util")]
+    given_resolver: bool,
+}
+
+impl Server {
+    pub(crate) fn link(&self) -> Box<dyn Link> {
+        #[cfg(feature = "test-util")]
+        if let Some(network) = &self.network {
+            return Box::new(Virtual::new(network.clone()));
+        }
+        Box::new(Host)
+    }
 }
 
 #[derive(Clone)]
@@ -204,6 +238,10 @@ impl Servers {
                 tls: None,
                 lookups: lookups.clone(),
                 timeout: TIMEOUT,
+                #[cfg(feature = "test-util")]
+                network: None,
+                #[cfg(feature = "test-util")]
+                given_resolver: false,
             })
             .collect();
         Self { list }
@@ -250,6 +288,10 @@ impl Servers {
         let lookups = Lookups::new(resolver);
         for server in &mut self.list {
             server.lookups = lookups.clone();
+            #[cfg(feature = "test-util")]
+            {
+                server.given_resolver = true;
+            }
         }
         self
     }
@@ -259,6 +301,23 @@ impl Servers {
     pub fn answering_within(mut self, timeout: Duration) -> Self {
         for server in &mut self.list {
             server.timeout = timeout;
+        }
+        self
+    }
+
+    /// Asks the servers listed so far over `network` rather than sockets. Their
+    /// names must be addresses unless [`resolving_with`](Self::resolving_with),
+    /// before or after, gives a resolver.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn on_network(mut self, network: impl Network) -> Self {
+        let network: Arc<dyn Network> = Arc::new(network);
+        let lookups = Lookups::new(literal);
+        for server in &mut self.list {
+            server.network = Some(network.clone());
+            if !server.given_resolver {
+                server.lookups = lookups.clone();
+            }
         }
         self
     }
@@ -282,14 +341,15 @@ impl fmt::Debug for Servers {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         sync::{
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },
-        time::Duration,
     };
 
     use super::*;
+    use crate::{Arrival, net::fake::Virtual};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -327,24 +387,44 @@ mod tests {
     }
 
     fn settled(lookups: &Lookups) -> bool {
-        let gone = Instant::now() + Duration::from_secs(10);
-        while !lookups.running.lock().is_empty() && Instant::now() < gone {
+        // Each lookup's thread holds the names until it ends.
+        while Arc::strong_count(&lookups.running) > 1 {
             thread::yield_now();
         }
         lookups.running.lock().is_empty()
     }
 
+    struct Hanging(bool);
+
+    impl Network for Hanging {
+        fn datagram(&self, _: SocketAddr, _: &[u8]) -> io::Result<Vec<Arrival>> {
+            Ok(Vec::new())
+        }
+
+        fn hangs(&self, _: &str) -> bool {
+            self.0
+        }
+    }
+
+    fn resolved(
+        lookups: &Lookups,
+        server: &str,
+        hangs: bool,
+    ) -> Result<Vec<SocketAddr>, ClockError> {
+        let link = Virtual::new(Arc::new(Hanging(hangs)));
+        lookups.resolve_by(server, &link, TIMEOUT)
+    }
+
     #[test]
     fn a_slow_resolver_is_given_up_at_the_deadline() -> TestResult {
         let (slow, _, release) = hanging("10.0.0.4:123".parse()?);
-        assert!(timed_out(slow.resolve_by("slow.test:123", Instant::now())));
+        assert!(timed_out(resolved(&slow, "slow.test:123", true)));
         drop(release);
         assert!(settled(&slow));
         let fine = Lookups::new(Dns);
-        let later = Instant::now() + Duration::from_secs(5);
-        assert_eq!(fine.resolve_by("127.0.0.1:9", later)?.len(), 1);
+        assert_eq!(resolved(&fine, "127.0.0.1:9", false)?.len(), 1);
         assert!(matches!(
-            fine.resolve_by("no port", later),
+            resolved(&fine, "no port", false),
             Err(ClockError::Io(_))
         ));
         Ok(())
@@ -354,16 +434,21 @@ mod tests {
     fn a_name_has_one_lookup_at_a_time() -> TestResult {
         let address: SocketAddr = "10.0.0.1:123".parse()?;
         let (hung, calls, release) = hanging(address);
-        let first = hung.start("hung.test:123")?;
+        let first = hung.start("hung.test:123", Duration::ZERO)?;
         for _ in 0..3 {
-            assert!(Arc::ptr_eq(&first, &hung.start("hung.test:123")?));
+            assert!(Arc::ptr_eq(
+                &first,
+                &hung.start("hung.test:123", Duration::ZERO)?
+            ));
         }
         assert_eq!(threads(&hung, "hung.test:123"), 1);
-        assert!(!Arc::ptr_eq(&first, &hung.start("other.test:123")?));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &hung.start("other.test:123", Duration::ZERO)?
+        ));
         assert_eq!(threads(&hung, "other.test:123"), 1);
         drop(release);
-        let later = Instant::now() + Duration::from_secs(10);
-        assert_eq!(Lookups::wait(&first, "hung.test:123", later)?, [address]);
+        assert_eq!(Lookups::wait(&first, "hung.test:123", None)?, [address]);
         assert!(settled(&hung));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         Ok(())
@@ -372,30 +457,27 @@ mod tests {
     #[test]
     fn a_stuck_lookup_makes_way_for_another_up_to_three() -> TestResult {
         let address: SocketAddr = "10.0.0.3:123".parse()?;
-        let (mut hung, calls, release) = hanging(address);
-        let time = Arc::new(Mutex::new(Instant::now()));
-        let read = time.clone();
-        hung.now = Arc::new(move || *read.lock());
-        let pass = |by: Duration| *time.lock() += by;
+        let (hung, calls, release) = hanging(address);
+        let now = Cell::new(Duration::ZERO);
+        let pass = |by: Duration| now.set(now.get() + by);
         let name = "hung.test:123";
-        let first = hung.start(name)?;
+        let first = hung.start(name, now.get())?;
         pass(STALE - Duration::from_nanos(1));
-        assert!(Arc::ptr_eq(&first, &hung.start(name)?));
+        assert!(Arc::ptr_eq(&first, &hung.start(name, now.get())?));
         assert_eq!(threads(&hung, name), 1);
         pass(Duration::from_nanos(1));
-        let second = hung.start(name)?;
+        let second = hung.start(name, now.get())?;
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(threads(&hung, name), 2);
         pass(STALE);
-        let third = hung.start(name)?;
+        let third = hung.start(name, now.get())?;
         assert!(!Arc::ptr_eq(&second, &third));
         assert_eq!(threads(&hung, name), 3);
         pass(STALE);
-        assert!(Arc::ptr_eq(&third, &hung.start(name)?));
+        assert!(Arc::ptr_eq(&third, &hung.start(name, now.get())?));
         assert_eq!(threads(&hung, name), 3);
         drop(release);
-        let later = Instant::now() + Duration::from_secs(10);
-        assert_eq!(Lookups::wait(&third, name, later)?, [address]);
+        assert_eq!(Lookups::wait(&third, name, None)?, [address]);
         assert!(settled(&hung));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         Ok(())
@@ -415,13 +497,12 @@ mod tests {
             }
             Ok(vec![SocketAddr::from(([10, 0, 0, 2], 123))])
         });
-        let later = || Instant::now() + Duration::from_secs(5);
-        let panicked = lookups.resolve_by("a.test:123", later());
+        let panicked = resolved(&lookups, "a.test:123", false);
         assert!(
             matches!(panicked, Err(ClockError::Io(failed)) if failed.to_string() == "the resolver stopped without an answer")
         );
         assert!(settled(&lookups));
-        assert_eq!(lookups.resolve_by("a.test:123", later())?.len(), 1);
+        assert_eq!(resolved(&lookups, "a.test:123", false)?.len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         Ok(())
     }
@@ -439,6 +520,28 @@ mod tests {
                 [resolved]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn on_a_network_only_addresses_resolve_without_a_resolver() -> TestResult {
+        let elsewhere: SocketAddr = "10.0.0.1:123".parse()?;
+        let resolved = |servers: Servers| {
+            servers
+                .list
+                .iter()
+                .map(|server| server.lookups.resolver.resolve(&server.name).ok())
+                .collect::<Vec<_>>()
+        };
+        let names = || Servers::new(["a.test:123", "10.0.0.2:123"]);
+        let literal = vec![None, Some(vec!["10.0.0.2:123".parse()?])];
+        assert_eq!(resolved(names().on_network(Hanging(false))), literal);
+        let given = move |_: &str| Ok(vec![elsewhere]);
+        let both = vec![Some(vec![elsewhere]); 2];
+        let before = names().resolving_with(given).on_network(Hanging(false));
+        assert_eq!(resolved(before), both);
+        let after = names().on_network(Hanging(false)).resolving_with(given);
+        assert_eq!(resolved(after), both);
         Ok(())
     }
 

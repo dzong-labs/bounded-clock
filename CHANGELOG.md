@@ -6,7 +6,8 @@ Each release lists what changed for people who build on bounded-clock. Security 
 
 ### Added
 
-- `Servers::answering_within`, behind `test-util`, sets each query's deadline, 1 s by default. The integration tests wait 4 s, so a loaded machine no longer fails them.
+- `Servers::answering_within`, behind `test-util`, sets each query's deadline, 1 s by default.
+- `Servers::on_network`, with `Network`, `Arrival` and `Peer`, behind `test-util`: a test scripts each server's replies, delays and losses, so a sync opens no socket and waits no real time.
 
 ### Changed
 

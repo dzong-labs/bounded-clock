@@ -1,8 +1,8 @@
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use aes_siv::{
@@ -13,6 +13,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_typ
 
 use crate::{
     ClockError, NtsError,
+    net::{Link, Timeouts},
     ntp::{PACKET, share},
     servers::Lookups,
 };
@@ -220,26 +221,15 @@ pub(crate) fn exported(
     Ok(Aes128SivAead::new(&key))
 }
 
-trait Timeouts: Read + Write {
-    fn set_timeouts(&self, timeout: Duration) -> io::Result<()>;
-}
-
-impl Timeouts for TcpStream {
-    fn set_timeouts(&self, timeout: Duration) -> io::Result<()> {
-        self.set_read_timeout(Some(timeout))?;
-        self.set_write_timeout(Some(timeout))
-    }
-}
-
 struct Deadline<S, N> {
     socket: S,
-    until: Instant,
+    until: Duration,
     now: N,
 }
 
-impl<S: Timeouts, N: Fn() -> Instant> Deadline<S, N> {
+impl<S: Timeouts, N: Fn() -> Duration> Deadline<S, N> {
     fn remaining(&self) -> io::Result<()> {
-        let left = self.until.saturating_duration_since((self.now)());
+        let left = self.until.saturating_sub((self.now)());
         if left.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -250,14 +240,14 @@ impl<S: Timeouts, N: Fn() -> Instant> Deadline<S, N> {
     }
 }
 
-impl<S: Timeouts, N: Fn() -> Instant> Read for Deadline<S, N> {
+impl<S: Timeouts, N: Fn() -> Duration> Read for Deadline<S, N> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.remaining()?;
         self.socket.read(buffer)
     }
 }
 
-impl<S: Timeouts, N: Fn() -> Instant> Write for Deadline<S, N> {
+impl<S: Timeouts, N: Fn() -> Duration> Write for Deadline<S, N> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.remaining()?;
         self.socket.write(buffer)
@@ -269,28 +259,18 @@ impl<S: Timeouts, N: Fn() -> Instant> Write for Deadline<S, N> {
     }
 }
 
-fn connect(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, ClockError> {
-    first(
-        addresses,
-        deadline,
-        Instant::now,
-        TcpStream::connect_timeout,
-    )
-}
-
-fn first<T>(
+fn connect(
     addresses: &[SocketAddr],
-    deadline: Instant,
-    now: impl Fn() -> Instant,
-    mut attempt: impl FnMut(&SocketAddr, Duration) -> io::Result<T>,
-) -> Result<T, ClockError> {
+    deadline: Duration,
+    link: &dyn Link,
+) -> Result<Box<dyn Timeouts>, ClockError> {
     let mut failed = ClockError::NoServers;
     for (at, address) in addresses.iter().enumerate() {
-        let left = deadline.saturating_duration_since(now());
+        let left = deadline.saturating_sub(link.now());
         if left.is_zero() {
             break;
         }
-        match attempt(address, share(left, addresses.len() - at)) {
+        match link.tcp(*address, share(left, addresses.len() - at)) {
             Ok(connected) => return Ok(connected),
             Err(error) => failed = error.into(),
         }
@@ -301,18 +281,19 @@ fn first<T>(
 pub(crate) fn exchange(
     host: &str,
     lookups: &Lookups,
+    link: &dyn Link,
     tls: &Arc<ClientConfig>,
 ) -> Result<Association, ClockError> {
     let name =
         ServerName::try_from(host.to_owned()).map_err(|_| NtsError::HostName(host.to_owned()))?;
-    let deadline = Instant::now() + KE_DEADLINE;
-    let addresses = lookups.resolve_by(&format!("{host}:{KE_PORT}"), deadline)?;
-    let socket = connect(&addresses, deadline)?;
+    let deadline = link.now().saturating_add(KE_DEADLINE);
+    let addresses = lookups.resolve_by(&format!("{host}:{KE_PORT}"), link, deadline)?;
+    let socket = connect(&addresses, deadline, link)?;
     let connection = ClientConnection::new(tls.clone(), name).map_err(NtsError::Tls)?;
     let timed = Deadline {
         socket,
         until: deadline,
-        now: Instant::now,
+        now: || link.now(),
     };
     let mut stream = StreamOwned::new(connection, timed);
     let negotiated = negotiate(&mut stream).map_err(tls_failure)?;
@@ -533,6 +514,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+    use crate::net::{Datagrams, Host};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -743,7 +725,7 @@ mod tests {
         });
         let tls = tls(public_roots())?;
         assert!(matches!(
-            exchange("bad host!", &lookups, &tls),
+            exchange("bad host!", &lookups, &Host, &tls),
             Err(ClockError::Nts(NtsError::HostName(host))) if host == "bad host!"
         ));
         Ok(())
@@ -921,36 +903,50 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct Refusing(RefCell<Vec<Duration>>);
+
+    impl Link for Refusing {
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn udp(&self, _: SocketAddr) -> io::Result<Box<dyn Datagrams + '_>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn tcp(&self, _: SocketAddr, timeout: Duration) -> io::Result<Box<dyn Timeouts>> {
+            self.0.borrow_mut().push(timeout);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+
+        fn patience(&self, _: &str, left: Duration) -> Option<Duration> {
+            Some(left)
+        }
+    }
+
     #[test]
     fn the_last_address_gets_all_the_time_left() -> TestResult {
         let addresses: Vec<SocketAddr> = vec!["192.0.2.1:4460".parse()?, "192.0.2.2:4460".parse()?];
-        let mut given = Vec::new();
-        let now = Instant::now();
-        let failed = first(
-            &addresses,
-            now + Duration::from_secs(10),
-            || now,
-            |_, share| {
-                given.push(share);
-                Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
-            },
+        let link = Refusing::default();
+        assert!(connect(&addresses, Duration::from_secs(10), &link).is_err());
+        assert_eq!(
+            *link.0.borrow(),
+            [Duration::from_secs(5), Duration::from_secs(10)]
         );
-        assert!(failed.is_err());
-        assert_eq!(given, [Duration::from_secs(5), Duration::from_secs(10)]);
-        let late = first(&addresses, now, || now, |_, _| Ok(()));
+        let late = connect(&addresses, Duration::ZERO, &link);
         assert!(matches!(late, Err(ClockError::NoServers)));
         Ok(())
     }
 
     struct Trickle {
-        start: Instant,
         passed: Cell<Duration>,
         timeouts: RefCell<Vec<Duration>>,
     }
 
     impl Trickle {
-        fn now(&self) -> Instant {
-            self.start + self.passed.get()
+        fn now(&self) -> Duration {
+            self.passed.get()
         }
 
         fn tick(&self) {
@@ -991,13 +987,12 @@ mod tests {
     #[test]
     fn a_key_exchange_that_trickles_gives_up_at_its_deadline() -> TestResult {
         let trickle = Trickle {
-            start: Instant::now(),
             passed: Cell::new(Duration::ZERO),
             timeouts: RefCell::default(),
         };
         let mut timed = Deadline {
             socket: &trickle,
-            until: trickle.start + KE_DEADLINE,
+            until: KE_DEADLINE,
             now: || trickle.now(),
         };
         let mut byte = [0];
