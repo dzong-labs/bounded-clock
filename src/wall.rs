@@ -159,6 +159,19 @@ fn nanos(elapsed: Duration) -> i128 {
     i128::from(saturate(elapsed.as_nanos()))
 }
 
+pub(crate) fn widening(from: Moment, to: Moment) -> Result<u64, ClockFault> {
+    // Both clocks count a suspend only as well as the kernel puts it, which no
+    // drift allowance covers.
+    if from.suspended_before(to) {
+        return Err(ClockFault::Unsynchronized);
+    }
+    // Slewed as the system clock is, so a slew isn't taken for a jump.
+    let counted = Duration::from_nanos(to.monotonic.saturating_sub(from.monotonic));
+    let moved = i128::from(to.wall) - i128::from(from.wall);
+    let slack = from.uncertainty.saturating_add(to.uncertainty);
+    step(moved - nanos(counted), slack, excused(counted))
+}
+
 pub(crate) fn until_past(earliest: Nanos, until: Nanos) -> Duration {
     Duration::from_nanos(until.0.saturating_sub(earliest.0).saturating_add(1))
 }
@@ -303,17 +316,8 @@ impl Taken {
     }
 
     fn range(&self, now: Moment, drifting: Drift) -> Result<(i128, i128), ClockFault> {
-        // Both clocks count a suspend only as well as the kernel puts it, which
-        // no drift allowance covers.
-        if self.at.suspended_before(now) {
-            return Err(ClockFault::Unsynchronized);
-        }
+        let widen = widening(self.at, now)?;
         let elapsed = Duration::from_nanos(now.unslewed.saturating_sub(self.at.unslewed));
-        // Slewed as the system clock is, so a slew isn't taken for a jump.
-        let counted = Duration::from_nanos(now.monotonic.saturating_sub(self.at.monotonic));
-        let moved = i128::from(now.wall) - i128::from(self.at.wall);
-        let slack = self.at.uncertainty.saturating_add(now.uncertainty);
-        let widen = step(moved - nanos(counted), slack, excused(counted))?;
         let center = i128::from(self.at.wall) + i128::from(self.sample.offset) + nanos(elapsed);
         let drifted = drifting.grown(elapsed);
         let bound = i128::from(self.sample.bound) + i128::from(drifted) + i128::from(widen);
@@ -568,7 +572,8 @@ pub(crate) mod verification {
         value.unwrap()
     }
 
-    const U64_MAX: i128 = u64::MAX as i128;
+    pub(crate) const U64_MAX: i128 = u64::MAX as i128;
+    pub(crate) const JUMP_LIMIT: i128 = MAX_STEP as i128;
 
     fn drift_at(elapsed: i128, ppb: u64) -> i128 {
         ((elapsed * i128::from(ppb) + 999_999_999) / 1_000_000_000).min(U64_MAX)
@@ -581,35 +586,37 @@ pub(crate) mod verification {
         (measured + beyond).min(U64_MAX)
     }
 
-    fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
-        if taken.at.suspended_at_most < now.suspended_at_least
-            || now.suspended_at_most < taken.at.suspended_at_least
+    pub(crate) fn widening(from: Moment, to: Moment) -> Option<i128> {
+        if from.suspended_at_most < to.suspended_at_least
+            || to.suspended_at_most < from.suspended_at_least
         {
             return None;
         }
-        let elapsed = (i128::from(now.unslewed) - i128::from(taken.at.unslewed)).max(0);
-        let counted = (i128::from(now.monotonic) - i128::from(taken.at.monotonic)).max(0);
-        let jump = i128::from(now.wall) - i128::from(taken.at.wall) - counted;
-        let slack = (i128::from(taken.at.uncertainty) + i128::from(now.uncertainty)).min(U64_MAX);
+        let counted = (i128::from(to.monotonic) - i128::from(from.monotonic)).max(0);
+        let jump = i128::from(to.wall) - i128::from(from.wall) - counted;
+        let slack = (i128::from(from.uncertainty) + i128::from(to.uncertainty)).min(U64_MAX);
         let excused = (2 * (counted * 500 / 1_000_000).min(U64_MAX)).min(U64_MAX);
-        if i128::from(MAX_STEP) + slack + excused < jump.abs() {
+        if JUMP_LIMIT + slack + excused < jump.abs() {
             return None;
         }
-        let widen = (jump.abs().min(U64_MAX) + slack).min(U64_MAX);
+        Some((jump.abs().min(U64_MAX) + slack).min(U64_MAX))
+    }
+
+    fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
+        let widen = widening(taken.at, now)?;
+        let elapsed = (i128::from(now.unslewed) - i128::from(taken.at.unslewed)).max(0);
         let center = i128::from(taken.at.wall) + i128::from(taken.sample.offset) + elapsed;
         let bound = i128::from(taken.sample.bound) + grown(drift, elapsed) + widen;
         Some((center - bound, center + bound))
     }
 
-    fn matches_the_model(to: u64, slewed: u64, drift: Drift) {
-        let taken = far(0);
+    // A moment after `from`, its system clock near an edge of the jump limit.
+    pub(crate) fn later(from: Moment, unslewed: u64, slewed: u64) -> Moment {
         let uncertainty: u64 = fits(near([0, U64_MAX]));
-        let counted = i128::from(slewed);
-        let slack = (i128::from(taken.at.uncertainty) + i128::from(uncertainty)).min(U64_MAX);
-        let limit =
-            i128::from(MAX_STEP) + slack + i128::from(excused(Duration::from_nanos(slewed)));
-        let unmoved = i128::from(taken.at.wall) + counted;
-        let now = Moment {
+        let slack = (i128::from(from.uncertainty) + i128::from(uncertainty)).min(U64_MAX);
+        let limit = JUMP_LIMIT + slack + i128::from(excused(Duration::from_nanos(slewed)));
+        let unmoved = i128::from(from.wall) + i128::from(slewed);
+        Moment {
             wall: fits(near([
                 0,
                 unmoved - limit,
@@ -618,11 +625,16 @@ pub(crate) mod verification {
                 U64_MAX,
             ])),
             monotonic: slewed,
-            unslewed: to,
+            unslewed,
             uncertainty,
             suspended_at_most: fits(near([0])),
             suspended_at_least: fits(near([0])),
-        };
+        }
+    }
+
+    fn matches_the_model(to: u64, slewed: u64, drift: Drift) {
+        let taken = far(0);
+        let now = later(taken.at, to, slewed);
         assert_eq!(taken.range(now, drift).ok(), range(&taken, now, drift));
     }
 

@@ -66,8 +66,8 @@ def now (older : List Taken) (newest : Taken) (m : Moment) (past : Nat → Bool)
     else (meet ((window older newest).filterMap (range · m g))).bind fun p =>
       (spanning p.1 p.2).bind fun r => if past r.latest then none else some r
 
-example : now [⟨⟨100, 50⟩, ⟨⟨1000, 500⟩, 0, 500, 0, 0⟩⟩] ⟨⟨100, 7⟩, ⟨⟨1000, 500⟩, 2, 500, 0, 0⟩⟩
-    ⟨⟨11000, 10500⟩, 3, 10500, 0, 0⟩ (fun _ => false) = some ⟨11082, 11118⟩ := by decide
+example : now [⟨⟨100, 50⟩, ⟨1000, 500, 0, 500, 0, 0⟩⟩] ⟨⟨100, 7⟩, ⟨1000, 500, 2, 500, 0, 0⟩⟩
+    ⟨11000, 10500, 3, 10500, 0, 0⟩ (fun _ => false) = some ⟨11082, 11118⟩ := by decide
 
 theorem now_spans {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
     {r : Span} (h : now older newest m past = some r) :

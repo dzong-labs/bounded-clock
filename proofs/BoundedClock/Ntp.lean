@@ -18,6 +18,10 @@ What the proof assumes, and nothing else:
 * the request arrives no earlier than it's sent, the reply is sent no
   earlier than the request arrives, and arrives no earlier than it's sent.
 
+A pause during the exchange breaks the first: the client counts `t4` on its
+unslewed clock, which doesn't count the pause. `sample_reaches` asks the
+assumptions of the `t4` that would have counted it.
+
 Actual time needn't be a whole nanosecond, so `Honest` counts it in `1/q`
 ns, for any `q`.
 -/
@@ -133,16 +137,21 @@ theorem honest_allows {x : Exchange} {q W C Θ E : Int} (h : Honest x q W C Θ)
   simp only [Int.mul_add, Int.mul_sub, Int.mul_one]
   omega
 
+/-- `measure`'s range reaches both ends the timestamps give, even where the
+round trip comes out negative and is clamped to 0. -/
+theorem bound_reaches (x : Exchange) (D : Int) :
+    offset x - bound x D ≤ x.t3 - x.t4 - D ∧ x.t2 - x.t1 + D ≤ offset x + bound x D := by
+  unfold bound offset roundTrip half
+  split <;> omega
+
 /-- `measure`'s range contains every actual offset, whole nanosecond or not,
 the timestamps allow. -/
 theorem bound_contains_scaled {x : Exchange} {q D Θ : Int} (hq : 0 < q)
     (h : q * (x.t3 - x.t4 - D) ≤ Θ ∧ Θ ≤ q * (x.t2 - x.t1 + D)) :
     q * (offset x - bound x D) ≤ Θ ∧ Θ ≤ q * (offset x + bound x D) := by
-  have ordered := Int.le_of_mul_le_mul_left (Int.le_trans h.1 h.2) hq
-  have lo := (bound_contains (θ := x.t3 - x.t4 - D) ⟨Int.le_refl _, ordered⟩).1
-  have hi := (bound_contains (θ := x.t2 - x.t1 + D) ⟨ordered, Int.le_refl _⟩).2
-  exact ⟨Int.le_trans (Int.mul_le_mul_of_nonneg_left lo (Int.le_of_lt hq)) h.1,
-    Int.le_trans h.2 (Int.mul_le_mul_of_nonneg_left hi (Int.le_of_lt hq))⟩
+  have reaches := bound_reaches x D
+  exact ⟨Int.le_trans (Int.mul_le_mul_of_nonneg_left reaches.1 (Int.le_of_lt hq)) h.1,
+    Int.le_trans h.2 (Int.mul_le_mul_of_nonneg_left reaches.2 (Int.le_of_lt hq))⟩
 
 /-- `measure`'s range contains the actual offset of an exchange whose server
 is off by no more than the root distance and precision it claims. -/
@@ -211,22 +220,29 @@ def sample (x : Exchange) (delay dispersion n : Nat) : Option Sample.Sample :=
     some ⟨offset x, Sample.toU64 (bound x (rootDistance delay dispersion + precision n + 1))⟩
   else none
 
-/-- `measure_contains` of the sample `measure` returns, for actual time in
-whole nanoseconds. -/
-theorem sample_contains {x : Exchange} {θ : Int} {delay dispersion n : Nat} {r2 r3 : Int}
+/-- The sample `measure` returns, for actual time in whole nanoseconds, when
+`t4` came out `missed` short of the client's wall time at receipt, as a pause
+during the exchange leaves it: the sample holds the offset from before the pause at its upper end, and falls short of holding
+it at its lower end by no more than `missed`. -/
+theorem sample_reaches {x : Exchange} {θ missed : Int} {delay dispersion n : Nat} {r2 r3 : Int}
     {s : Sample.Sample} (sent : 0 ≤ x.t1 ∧ x.t1 ≤ Sample.u64Max)
     (received : 0 ≤ x.t4 ∧ x.t4 ≤ Sample.u64Max) (t2 : x.t2 = fromNtp r2 x.t1)
     (t3 : x.t3 = fromNtp r3 x.t1) (words : delay < 4294967296 ∧ dispersion < 4294967296)
-    (h : Honest x 1 (claimW n) (claimC delay dispersion n) θ)
-    (measured : sample x delay dispersion n = some s) : s.Valid ∧ Sample.InRange s θ := by
+    (h : Honest { x with t4 := x.t4 + missed } 1 (claimW n) (claimC delay dispersion n) θ)
+    (measured : sample x delay dispersion n = some s) :
+    s.Valid ∧ s.offset - s.bound ≤ θ + missed ∧ θ ≤ s.offset + s.bound := by
   obtain ⟨lo, hi⟩ := bound_fits (n := n) sent received t2 t3 words
-  have m := measure_contains (q := 1) (by decide) h
+  have allows := honest_allows (E := rootDistance delay dispersion + precision n) h (by decide)
+    (by have := Nat.two_pow_pos n; unfold claimW; omega)
+    (by have := claim_covered delay dispersion n; exact_mod_cast this)
+  have reaches := bound_reaches x (rootDistance delay dispersion + precision n + 1)
+  simp only [Int.one_mul] at allows
   unfold sample at measured
   split at measured
   · rename_i fits
     cases measured
-    simp only [Sample.toU64, lo, hi, and_self, ite_true, Int.one_mul] at m ⊢
-    exact ⟨⟨fits.1, fits.2, lo, hi⟩, m⟩
+    simp only [Sample.toU64, lo, hi, and_self, ite_true]
+    exact ⟨⟨fits.1, fits.2, lo, hi⟩, by omega, by omega⟩
   · cases measured
 
 end BoundedClock.Ntp
