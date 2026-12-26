@@ -38,10 +38,3 @@ path = "fuzz_targets/nts_verify.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "chrony"
-path = "fuzz_targets/chrony.rs"
-test = false
-doc = false
-bench = false

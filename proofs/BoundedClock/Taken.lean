@@ -258,4 +258,74 @@ theorem undercount_hides_step_back :
       by decide, by decide, by decide, by decide, by decide⟩,
     by simp only [A5, ρ]; decide, by decide, by unfold InRange; decide, by decide, by decide⟩
 
+/-- `u64::div_ceil(2)`. -/
+def half (u : Int) : Int := (u + 1) / 2
+
+/-- The time suspended, `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`, as the kernel
+holds it at each monotonic instant. -/
+structure Suspends where
+  total : Int → Int
+  /-- The longest a moment's reads of the two clocks are held apart. -/
+  gap : Int
+  mono : ∀ a b, a ≤ b → total a ≤ total b
+  /-- Each suspend adds more than that twice over. One that adds less can't be
+  told: none that adds nothing is. -/
+  long : ∀ a b, a ≤ b → total b = total a ∨ total a + 2 * gap < total b
+
+/-- The earliest and latest instants of a moment's reads. -/
+def lo (n : Moment) : Int := n.monotonic - half n.uncertainty
+def hi (n : Moment) : Int := n.monotonic + half n.uncertainty
+
+/-- What the proofs ask of a moment's two values: each errs by no more than
+`gap` on the side that could hide a change. `bracket` in `time.rs` gives that,
+reading `CLOCK_MONOTONIC` outside `CLOCK_BOOTTIME` on each side. -/
+structure Timed (S : Suspends) (n : Moment) : Prop where
+  most_le : n.atMost ≤ S.total (lo n) + S.gap
+  least_ge : S.total (hi n) - S.gap ≤ n.atLeast
+
+/-- A healthy host never faults: with no suspend from the start of the
+sample's moment to the end of the new one, no change is told, however long
+either's reads were held apart. -/
+theorem never_without_a_suspend {S : Suspends} {r n : Moment}
+    (rlo : S.total (lo r) ≤ r.atMost) (rhi : r.atLeast ≤ S.total (hi r))
+    (nlo : S.total (lo n) ≤ n.atMost) (nhi : n.atLeast ≤ S.total (hi n))
+    (ends : hi r ≤ hi n)
+    (starts : lo r ≤ lo n) (same : S.total (hi n) = S.total (lo r)) : ¬r.suspendedBefore n := by
+  have := S.mono _ _ starts
+  have := S.mono _ _ ends
+  unfold Moment.suspendedBefore
+  omega
+
+/-- A sample `Taken::range` reads has no more suspended at
+the end of the call's moment than at the start of its own. -/
+theorem range_never_across_a_suspend {S : Suspends} {t : Taken} {m : Moment}
+    {g : Drift.Drifting} {p : Int × Int} (taken : Timed S t.moment)
+    (now : Timed S m) (order : lo t.moment ≤ hi m)
+    (read : range t m g = some p) :
+    S.total (hi m) = S.total (lo t.moment) := by
+  have still := range_awake read
+  have := taken.most_le
+  have := now.least_ge
+  have : m.atLeast ≤ t.moment.atMost := by unfold Moment.suspendedBefore at still; omega
+  have := S.mono _ _ order
+  rcases S.long _ _ order with h | h <;> omega
+
+private def slept : Suspends where
+  total t := if t < 1000 then 0 else 500
+  gap := 10
+  mono _ _ _ := by split <;> split <;> omega
+  long _ _ _ := by split <;> split <;> omega
+
+private def before : Moment := ⟨⟨100, 100⟩, 4, 100, 0, 0⟩
+private def after : Moment := ⟨⟨2000, 2000⟩, 4, 2000, 500, 500⟩
+
+/-- A suspend that meets every hypothesis above: the sample from before it is
+refused, and one from after it is read. -/
+theorem a_suspend_meets_every_hypothesis :
+    Timed slept before ∧ Timed slept after ∧ lo before ≤ hi after ∧
+      slept.total (lo before) < slept.total (hi after) ∧
+      range ⟨⟨0, 10⟩, before⟩ after unmeasured = none ∧
+      (range ⟨⟨0, 10⟩, after⟩ after unmeasured).isSome :=
+  ⟨⟨by decide, by decide⟩, ⟨by decide, by decide⟩, by decide, by decide, by decide, by decide⟩
+
 end BoundedClock.Taken

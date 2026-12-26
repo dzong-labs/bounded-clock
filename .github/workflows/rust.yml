@@ -78,7 +78,7 @@ jobs:
   test:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    # Linux; the platforms workflow covers the clocks on real time services.
+    # Linux; the platforms workflow syncs over NTS from public servers.
     runs-on: ubuntu-latest
     strategy:
       matrix:

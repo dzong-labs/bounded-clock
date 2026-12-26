@@ -32,7 +32,7 @@ The design applies Saltzer and Schroeder's principles, and the requirements foll
 - **Separation of privilege** (1, 2): moving a reading needs a majority of servers, so one compromised server, operator or path isn't enough.
 - **Least privilege** (3): an unauthenticated Kiss-o'-Death can only slow a server's polling, within limits, and an `NTSN` kiss counts only when it echoes the request's identifier. CI workflow tokens are read-only by default.
 - **Least common mechanism** (3): each server has its own association, cookies and schedule, and each address its own request and identifier.
-- **Economy of mechanism** (1): one port, `Clock`, and one window and `wait` shared by every sampling clock.
+- **Economy of mechanism** (1): one port, `Clock`, and one production clock behind it.
 - **Open design** (2, 4): security rests on TLS and the keys it agrees, never on secrecy of the code.
 - **Limited attack surface** (5): the crate serves nothing. It opens sockets only for its own queries and key exchanges, and skips any datagram that isn't a reply to them.
 - **Allowlists for input** (5): NTS records and extension fields of known types only, an unknown critical record refused; only NTPv4 with AES-SIV agreed; replies of the right length and mode only.
@@ -46,11 +46,11 @@ The design applies Saltzer and Schroeder's principles, and the requirements foll
 | Unauthenticated denial of service, spoofed Kiss-o'-Death | Holds capped at 1024 s, raised polls halved back, held servers asked when fewer than three are askable | Kiss-o'-Death tests: `tests/clocks.rs` |
 | Uncontrolled resource consumption (CWE-400, CWE-770) | Key exchange responses capped at 64 KiB, at most eight cookies, a 1 s query deadline and 5 s key exchange deadline, at most three lookup threads a name in a server list | Unit tests in `src/nts.rs` and `src/servers.rs`; the fuzz targets assert the cookie cap |
 | Crashes on malformed input (CWE-20, CWE-248) | Panics and unchecked indexing denied by lint, tests included; a panicking query or lookup fails its server alone | Four fuzz targets with AddressSanitizer, debug assertions and overflow checks: `fuzz/`; a property test of the NTP reply parser |
-| Memory corruption (CWE-787, CWE-416) | Safe Rust, with `unsafe` denied except the two libc calls that read the kernel's clock, each documented | The crate's lints in `Cargo.toml`, enforced by clippy in CI |
+| Memory corruption (CWE-787, CWE-416) | Safe Rust, with `unsafe` denied except the libc call that reads the kernel's clocks, documented | The crate's lints in `Cargo.toml`, enforced by clippy in CI |
 | Integer overflow in time arithmetic (CWE-190) | Saturating and checked arithmetic on `u64` nanoseconds and `i128` intermediates | Saturation tests and properties: `src/wall.rs`, `src/ntp/select.rs`, `src/ntp/packet.rs`; mutation testing |
 | Weak randomness (CWE-330) | Unique identifiers and nonces from the operating system's CSPRNG, through `getrandom` | `src/nts.rs` |
 | Vulnerable or untrusted dependencies (CWE-1104) | cargo audit of both lockfiles, cargo-deny, Dependabot, actions pinned by SHA | CI's `audit` and `deny` jobs |
 
 ## Evidence that this stays true
 
-Every change reaches `main` through a pull request whose required checks run formatting, clippy with restriction lints, the tests in two profiles, 95% line coverage, mutation testing of the changed lines, cargo audit, cargo-deny, a fuzz run of every target, and CodeQL. A weekly workflow fuzzes each target for ten minutes, runs the property tests with 100,000 cases each, and checks that the release package is reproducible. The `Clock platforms` workflow runs `LinuxClock` under chrony and NTS against public servers weekly. OpenSSF Scorecard checks the repository's practices weekly.
+Every change reaches `main` through a pull request whose required checks run formatting, clippy with restriction lints, the tests in two profiles, 95% line coverage, mutation testing of the changed lines, cargo audit, cargo-deny, a fuzz run of every target, and CodeQL. A weekly workflow fuzzes each target for ten minutes, runs the property tests with 100,000 cases each, and checks that the release package is reproducible. The `Clock platforms` workflow runs NTS against public servers weekly. OpenSSF Scorecard checks the repository's practices weekly.

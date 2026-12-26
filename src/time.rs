@@ -30,11 +30,6 @@ pub struct Moment {
 }
 
 impl Moment {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn latest(self) -> u64 {
-        self.monotonic.saturating_add(self.uncertainty.div_ceil(2))
-    }
-
     // Holds only if a suspend, or a restored process, has changed the time
     // suspended between the two, however long the reads were held apart.
     pub(crate) fn suspended_before(self, later: Self) -> bool {
@@ -55,8 +50,6 @@ pub trait TimeSource: Send + Sync {
 
     /// Counts time suspended and never steps. Slewed as the system clock is,
     /// where the platform can, so only steps and pauses show between the two.
-    /// On Linux it must be: `LinuxClock` compares the two over its whole life,
-    /// and carries as a step whatever one gains on the other.
     fn monotonic(&self) -> u64;
 
     /// Counts time suspended, at a rate no time service adjusts, within
@@ -74,7 +67,7 @@ pub trait TimeSource: Send + Sync {
 
     /// The system clock's read must be within half of `uncertainty`, rounded
     /// up, of `monotonic`, as the middle of two reads of the monotonic clock
-    /// around it that far apart is: `LinuxClock` carries a step by that.
+    /// around it that far apart is.
     fn moment(&self) -> Moment {
         let mut best = bracket(self);
         for _ in 1..TRIES {

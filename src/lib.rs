@@ -1,11 +1,5 @@
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod chrony;
 mod clock;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod crosscheck;
 mod dev;
-#[cfg(target_os = "linux")]
-mod linux;
 #[cfg(feature = "test-util")]
 mod manual;
 mod ntp;
@@ -13,21 +7,13 @@ mod nts;
 mod refresher;
 mod servers;
 mod status;
-mod system;
 mod time;
 mod wall;
 
 use std::io;
 
-pub use chrony::ChronyError;
-#[cfg(fuzzing)]
-pub use chrony::fuzz_reply;
 pub use clock::{Clock, ClockFault, Nanos, Reading};
-#[cfg(target_os = "linux")]
-pub use crosscheck::CrossCheckClock;
 pub use dev::DevClock;
-#[cfg(target_os = "linux")]
-pub use linux::LinuxClock;
 #[cfg(feature = "test-util")]
 pub use manual::ManualClock;
 #[cfg(fuzzing)]
@@ -35,10 +21,9 @@ pub use ntp::fuzz_answer;
 pub use ntp::{Leap, NtpClock, SyncReport};
 #[cfg(fuzzing)]
 pub use nts::{fuzz_fields, fuzz_ke_response, fuzz_verify};
-pub use refresher::{HELD_POLL, POLL, Refresh, refresher};
+pub use refresher::{POLL, Refresh, refresher};
 pub use servers::{Resolve, Servers};
-pub use status::{ClockStatus, FaultCounts, Unchecked};
-pub use system::{Mode, SystemClock};
+pub use status::{ClockStatus, FaultCounts};
 #[cfg(feature = "test-util")]
 pub use time::ManualTime;
 pub use time::{Moment, OsTime, TimeSource};
@@ -64,10 +49,6 @@ pub enum ClockError {
     Panicked { what: &'static str, message: String },
     #[error("NTS: {0}")]
     Nts(#[from] NtsError),
-    #[error("chrony can't be reached: {0}")]
-    Chrony(#[from] ChronyError),
-    #[error("chrony mode reads chrony on Linux only")]
-    NotLinux,
 }
 
 #[derive(Clone, PartialEq, Debug, thiserror::Error)]

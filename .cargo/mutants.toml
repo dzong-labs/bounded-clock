@@ -9,10 +9,8 @@ cap_lints = true
 
 # Mutants no test should catch.
 exclude_re = [
-    # The adjtimex call itself: what it returns depends on the host's sync.
-    'linux\.rs:.*replace read ->',
     # Compiled only by cargo-fuzz, which builds with --cfg fuzzing.
-    "fuzz_(answer|ke_response|fields|verify|reply)",
+    "fuzz_(answer|ke_response|fields|verify)",
     # Compiled only by cargo kani, which builds with --cfg kani.
     ' verification::',
     # Compiled only off Linux, and CI runs mutants on Linux.

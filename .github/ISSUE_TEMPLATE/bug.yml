@@ -18,7 +18,7 @@ body:
     id: platform
     attributes:
       label: Platform
-      description: The operating system and architecture, and on Linux whether chrony or another time service keeps the kernel's clock.
+      description: The operating system and architecture, and whether a time service keeps the system clock.
     validations:
       required: true
   - type: textarea

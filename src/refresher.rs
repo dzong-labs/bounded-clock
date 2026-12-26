@@ -5,55 +5,17 @@ use tokio::{
     time::{self, Instant},
 };
 
-use crate::{ClockError, NtpClock, SystemClock, TimeSource};
+use crate::{ClockError, NtpClock, TimeSource};
 
 pub const POLL: Duration = Duration::from_secs(64);
 
-pub const HELD_POLL: Duration = Duration::from_secs(1);
-
 pub trait Refresh: Send + Sync + 'static {
     fn refresh(&self) -> Result<(), ClockError>;
-
-    fn refresh_interval(&self) -> Duration {
-        POLL
-    }
 }
 
 impl<T: TimeSource + 'static> Refresh for NtpClock<T> {
     fn refresh(&self) -> Result<(), ClockError> {
         self.resync()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl<T: TimeSource + 'static> Refresh for crate::LinuxClock<T> {
-    fn refresh(&self) -> Result<(), ClockError> {
-        crate::LinuxClock::refresh(self)
-    }
-
-    fn refresh_interval(&self) -> Duration {
-        crate::LinuxClock::refresh_interval(self)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl<T: TimeSource + 'static> Refresh for crate::CrossCheckClock<T> {
-    fn refresh(&self) -> Result<(), ClockError> {
-        crate::CrossCheckClock::refresh(self)
-    }
-
-    fn refresh_interval(&self) -> Duration {
-        crate::CrossCheckClock::refresh_interval(self)
-    }
-}
-
-impl Refresh for SystemClock {
-    fn refresh(&self) -> Result<(), ClockError> {
-        SystemClock::refresh(self)
-    }
-
-    fn refresh_interval(&self) -> Duration {
-        SystemClock::refresh_interval(self)
     }
 }
 
@@ -66,17 +28,11 @@ pub fn refresher<C: Refresh>(
         loop {
             time::sleep_until(next).await;
             let refreshing = clock.clone();
-            let refreshed = task::spawn_blocking(move || {
-                let refreshed = refreshing.refresh();
-                (refreshed, refreshing.refresh_interval())
-            })
-            .await;
-            let (refreshed, interval) =
-                refreshed.unwrap_or_else(|failed| (Err(panicked(failed)), POLL));
-            // From the refresh's end, so no tick comes before a clock is due.
+            let refreshed = task::spawn_blocking(move || refreshing.refresh()).await;
+            // From the refresh's end, so servers are never asked less than a poll apart.
             let ended = Instant::now();
-            next = ended.checked_add(interval.max(HELD_POLL)).unwrap_or(ended);
-            report(refreshed);
+            next = ended.checked_add(POLL).unwrap_or(ended);
+            report(refreshed.unwrap_or_else(|failed| Err(panicked(failed))));
         }
     })
 }
@@ -201,32 +157,6 @@ mod tests {
         Ok(())
     }
 
-    struct Holding(Mutex<u32>);
-
-    impl Refresh for Holding {
-        fn refresh(&self) -> Result<(), ClockError> {
-            *self.0.lock() += 1;
-            Ok(())
-        }
-
-        fn refresh_interval(&self) -> Duration {
-            if *self.0.lock() < 3 { HELD_POLL } else { POLL }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_clock_is_refreshed_as_often_as_it_asks() {
-        let clock = Arc::new(Holding(Mutex::new(0)));
-        let task = refresher(clock.clone(), |_| {});
-        time::sleep(POLL + 2 * HELD_POLL + Duration::from_millis(500)).await;
-        assert_eq!(*clock.0.lock(), 3);
-        time::sleep(POLL - Duration::from_secs(1)).await;
-        assert_eq!(*clock.0.lock(), 3);
-        time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(*clock.0.lock(), 4);
-        task.abort();
-    }
-
     struct Slow {
         refreshes: Mutex<u32>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -263,8 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn the_poll_is_64_seconds_and_a_second_while_a_step_is_held() {
+    fn the_poll_is_64_seconds() {
         assert_eq!(POLL, Duration::from_secs(64));
-        assert_eq!(HELD_POLL, Duration::from_secs(1));
     }
 }

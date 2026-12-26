@@ -22,7 +22,7 @@ pub(crate) const MAX_DRIFT_PPB: u64 =
 const FASTEST_PPB: i64 = (MAX_DRIFT_PPM * 1_000_000_000 / (1_000_000 - MAX_DRIFT_PPM)) as i64;
 const SLOWEST_PPB: i64 = -((MAX_DRIFT_PPM * 1_000_000_000 / (1_000_000 + MAX_DRIFT_PPM)) as i64);
 
-pub(crate) const MAX_BOUND: u64 = 1_000_000_000;
+const MAX_BOUND: u64 = 1_000_000_000;
 
 const MAX_STEP: u64 = 10_000_000;
 
@@ -88,7 +88,7 @@ impl Drift {
             .is_some_and(|(low, high)| low > FASTEST_PPB || high < SLOWEST_PPB)
     }
 
-    pub(crate) fn grown(&self, elapsed: Duration) -> u64 {
+    fn grown(&self, elapsed: Duration) -> u64 {
         let baseline = Duration::from_nanos(self.baseline);
         let measured = drift_at(elapsed.min(baseline), self.allowance);
         let beyond = drift_at(elapsed.saturating_sub(baseline), MAX_DRIFT_PPB);
@@ -145,17 +145,7 @@ fn measure<'a>(samples: impl Iterator<Item = &'a Taken> + Clone) -> Option<(i128
     meet(pairs)
 }
 
-pub(crate) fn reading(at: u64, bound: u64) -> Result<Reading, ClockFault> {
-    if bound > MAX_BOUND {
-        return Err(ClockFault::Unsynchronized);
-    }
-    Ok(Reading {
-        earliest: Nanos(at.saturating_sub(bound)),
-        latest: Nanos(at.saturating_add(bound)),
-    })
-}
-
-pub(crate) fn step(step: i128, slack: u64, excused: u64) -> Result<u64, ClockFault> {
+fn step(step: i128, slack: u64, excused: u64) -> Result<u64, ClockFault> {
     let size = step.unsigned_abs();
     if size > u128::from(MAX_STEP) + u128::from(slack) + u128::from(excused) {
         return Err(ClockFault::Jumped {
@@ -165,7 +155,7 @@ pub(crate) fn step(step: i128, slack: u64, excused: u64) -> Result<u64, ClockFau
     Ok(saturate(size).saturating_add(slack))
 }
 
-pub(crate) fn nanos(elapsed: Duration) -> i128 {
+fn nanos(elapsed: Duration) -> i128 {
     i128::from(saturate(elapsed.as_nanos()))
 }
 
@@ -184,13 +174,13 @@ pub(crate) async fn wait(clock: &(impl Clock + Sync), until: Nanos) -> Result<()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) struct Floor {
+struct Floor {
     earliest: Nanos,
     regressed: bool,
 }
 
 impl Floor {
-    pub(crate) fn peek(self, raw: Reading) -> Result<Reading, ClockFault> {
+    fn peek(self, raw: Reading) -> Result<Reading, ClockFault> {
         // Once faulted, `latest` reaching the floor isn't enough: the floor
         // may still be past actual time.
         let reached = if self.regressed {
@@ -209,54 +199,13 @@ impl Floor {
         })
     }
 
-    pub(crate) fn hold(&mut self, raw: Reading) -> Result<Reading, ClockFault> {
+    fn hold(&mut self, raw: Reading) -> Result<Reading, ClockFault> {
         let held = self.peek(raw);
         self.regressed = held.is_err();
         if let Ok(reading) = held {
             self.earliest = reading.earliest;
         }
         held
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) struct Carry {
-    steps: u64,
-    since: u64,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-impl Carry {
-    pub(crate) fn steps(self) -> u64 {
-        self.steps
-    }
-
-    pub(crate) fn since(self) -> u64 {
-        self.since
-    }
-
-    pub(crate) fn next(self, size: u64, now: u64) -> Self {
-        if size == 0 {
-            return self;
-        }
-        Self {
-            steps: self.steps.saturating_add(size),
-            // Never back, so no later step releases sooner than a suspend,
-            // carried from its moment's latest end, would.
-            since: self.since.max(now),
-        }
-    }
-
-    // The step left in the system clock is at most the distance to the
-    // reading's far edge plus `margin`, the error that wasn't the step's. On
-    // its own, since chrony can slew that error out and shrink its bound
-    // before it has measured the step.
-    pub(crate) fn covering(self, reading: Reading, wall: u64, margin: u64, now: u64) -> Self {
-        let after = reading.latest.0.saturating_sub(wall);
-        let before = wall.saturating_sub(reading.earliest.0);
-        let reach = after.max(before).saturating_add(margin);
-        self.next(reach.saturating_sub(self.steps), now)
     }
 }
 
@@ -400,15 +349,6 @@ pub(crate) struct Sampled<T> {
 struct State {
     window: Window,
     floor: Floor,
-    resets: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) struct Unfloored {
-    pub(crate) at: Moment,
-    pub(crate) reading: Result<Reading, ClockFault>,
-    pub(crate) resets: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -530,19 +470,7 @@ impl<T: TimeSource> Sampled<T> {
             state: Mutex::new(State {
                 window: Window::of(VecDeque::new(), first, leaps),
                 floor: Floor::default(),
-                resets: 0,
             }),
-        }
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn unfloored(&self) -> Unfloored {
-        let state = self.state.lock();
-        let at = self.time.moment();
-        Unfloored {
-            at,
-            reading: state.window.read(at),
-            resets: state.resets,
         }
     }
 
@@ -600,7 +528,6 @@ impl<T: TimeSource> Sampled<T> {
         // ahead of it.
         if repeated {
             state.floor = Floor::default();
-            state.resets += 1;
         }
         if agreement == Agreement::Neither || broken {
             Err(ClockFault::Drifted)
@@ -927,27 +854,6 @@ pub(crate) mod verification {
         );
     }
 
-    fn next(carry: Carry, size: u64, now: u64) -> Carry {
-        if size == 0 {
-            return carry;
-        }
-        Carry {
-            steps: fits((i128::from(carry.steps) + i128::from(size)).min(U64_MAX)),
-            since: carry.since.max(now),
-        }
-    }
-
-    #[kani::proof]
-    fn carry_matches_the_model() {
-        let carry = Carry {
-            steps: fits(near([0, U64_MAX])),
-            since: fits(near([0, U64_MAX])),
-        };
-        let now = fits(near([0, U64_MAX]));
-        let size = fits(near([0, U64_MAX]));
-        assert_eq!(carry.next(size, now), next(carry, size, now));
-    }
-
     #[kani::proof]
     fn until_past_matches_the_model() {
         let earliest: u64 = fits(near([0, U64_MAX]));
@@ -955,20 +861,6 @@ pub(crate) mod verification {
         let model = ((i128::from(until) - i128::from(earliest)).max(0) + 1).min(U64_MAX);
         let sleep = until_past(Nanos(earliest), Nanos(until));
         assert_eq!(sleep, Duration::from_nanos(fits(model)));
-    }
-
-    #[kani::proof]
-    fn reading_matches_the_model() {
-        let at: u64 = fits(near([0, U64_MAX]));
-        let bound: u64 = fits(near([0, i128::from(MAX_BOUND), U64_MAX]));
-        let (at, bound) = (i128::from(at), i128::from(bound));
-        let model = (bound <= i128::from(MAX_BOUND))
-            .then(|| ((at - bound).max(0), (at + bound).min(U64_MAX)));
-        let reading = reading(fits(at), fits(bound))
-            .ok()
-            .map(|reading| (i128::from(reading.earliest.0), i128::from(reading.latest.0)));
-        assert_eq!(reading, model);
-        assert!(reading.is_none_or(|(earliest, latest)| earliest <= latest));
     }
 }
 
@@ -1158,16 +1050,6 @@ mod tests {
         })?;
         assert!(locked);
         Ok(())
-    }
-
-    #[test]
-    fn a_step_is_held_whole_from_the_latest_step() {
-        let carry = Carry::default().next(8 * MS, 10);
-        assert_eq!((carry.steps(), carry.since()), (8 * MS, 10));
-        assert_eq!(carry.next(0, 1_000 * MS), carry);
-        let more = carry.next(2 * MS, 48 * MS);
-        assert_eq!((more.steps(), more.since()), (10 * MS, 48 * MS));
-        assert_eq!(more.next(u64::MAX, 50 * MS).steps(), u64::MAX);
     }
 
     #[test]
@@ -1439,25 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_saturates_at_both_ends() {
-        let between = |earliest, latest| {
-            Ok(Reading {
-                earliest: Nanos(earliest),
-                latest: Nanos(latest),
-            })
-        };
-        assert_eq!(reading(10, 3), between(7, 13));
-        assert_eq!(reading(2, 5), between(0, 7));
-        assert_eq!(reading(u64::MAX - 1, 5), between(u64::MAX - 6, u64::MAX));
-    }
-
-    #[test]
     fn a_bound_past_a_second_is_unsynchronized() {
-        assert!(reading(5 * MAX_BOUND, MAX_BOUND).is_ok());
-        assert_eq!(
-            reading(5 * MAX_BOUND, MAX_BOUND + 1),
-            Err(ClockFault::Unsynchronized)
-        );
         let max = i128::from(MAX_BOUND);
         assert!(spanning(0, 2 * max).is_ok());
         assert_eq!(spanning(0, 2 * max + 2), Err(ClockFault::Unsynchronized));
@@ -2375,29 +2239,6 @@ mod simulation {
             let reading = clock.now()?;
             let actual = actual + gaps.0 + gaps.1;
             prop_assert!(reading.earliest.0 <= actual && actual <= reading.latest.0, "{actual} not in {reading:?}");
-        }
-
-        #[test]
-        fn a_carry_holds_every_step_from_the_latest(
-            reads in vec(
-                (
-                    prop_oneof![4 => Just(0u64), 2 => 1u64..20_000_000, 1 => Just(u64::MAX)],
-                    prop_oneof![Just(0u64), 0u64..200_000_000, Just(u64::MAX / 4)],
-                ),
-                1..40,
-            ),
-        ) {
-            let mut carry = Carry::default();
-            let (mut now, mut held, mut since) = (0u64, 0u64, 0u64);
-            for (size, after) in reads {
-                now = now.saturating_add(after);
-                carry = carry.next(size, now);
-                if size > 0 {
-                    held = held.saturating_add(size);
-                    since = now;
-                }
-                prop_assert_eq!((carry.steps(), carry.since()), (held, since));
-            }
         }
     }
 

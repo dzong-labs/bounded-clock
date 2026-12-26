@@ -2,13 +2,15 @@
 title: A cross-check serves the narrower of two clocks
 type: decision
 summary: "CrossCheckClock is its own clock over LinuxClock and NtpClock. Each reading reads both, carries a disagreement as a step of the Linux clock until chrony has measured after it, serves the narrower reading, faults only when both do, and keeps one floor over their raw readings."
-status: evolving
+status: superseded
 created: 2026-12-23
 ---
 
 # A cross-check serves the narrower of two clocks
 
-NTP cross-check mode in [chrony or NTP says when a step is measured](chrony-or-ntp-says-when-a-step-is-measured.md) is built as this. [The spec](../specs/clock.md#the-cross-checked-clock) says what the clock does.
+Superseded by [NTP is the only clock](ntp-is-the-only-clock.md).
+
+NTP cross-check mode in [chrony or NTP says when a step is measured](chrony-or-ntp-says-when-a-step-is-measured.md) is built as this. [The spec](https://github.com/dzong-labs/bounded-clock/blob/e8ff6de1af4c7dddd7559671d4a999f05aa51a96/docs/specs/clock.md#the-cross-checked-clock) says what the clock does.
 
 ## The decision
 
@@ -34,4 +36,4 @@ NTP cross-check mode in [chrony or NTP says when a step is measured](chrony-or-n
 
 A disagreement proves one of the two wrong without saying which. Widening the kernel reading keeps it sound if either was right, and serving NTP's takes NTP's word, on the premise that the kernel side is the one that can be silently wrong: a step chrony hasn't measured leaves no sign in `maxerror`. A wrong NTP reading, from a majority of lying servers or a broken drift bound, is therefore served even where the kernel was right.
 
-The cost is that readings rest on both clocks' assumptions, not on either alone, and that a step which still overlaps NTP is unseen ([E50](../assume-guarantee.md)).
+The cost is that readings rest on both clocks' assumptions, not on either alone, and that a step which still overlaps NTP is unseen ([E50](https://github.com/dzong-labs/bounded-clock/blob/e8ff6de1af4c7dddd7559671d4a999f05aa51a96/docs/assume-guarantee.md)).

@@ -14,12 +14,10 @@ A reading promises that actual time lies between `earliest` and `latest`. The cl
 | --- | --- | --- |
 | Network path | None | Delay, loss and reordering of every packet. Over plain NTP, the content of replies and Kiss-o'-Death packets too. |
 | Name resolver | None | Which addresses a server name resolves to, and how long a lookup takes. |
-| Time server | For the time, only as part of a majority; for a leap second, alone | Its own answer: the time, its root delay and dispersion, and Kiss-o'-Death codes. Its leap indicator, which faults reads around a month's end but can't move a reading. On a `CrossCheckClock`, one accepted server's false leap suspends the check from the month's end until a sync clears it. |
+| Time server | For the time, only as part of a majority; for a leap second, alone | Its own answer: the time, its root delay and dispersion, and Kiss-o'-Death codes. Its leap indicator, which faults reads around a month's end but can't move a reading. |
 | NTS key exchange server | Only for its own association | The cookies, the NTP server and port it names, and the response's records, within the size limits. |
 | Calling service | Full | Which servers to ask, whether they use NTS, the trust roots, the resolver and the time source. |
-| Host | Full | The system, monotonic and unslewed clocks, the kernel's error bound, and chrony or another time service. |
-
-A `CrossCheckClock` takes input from both the host and the time servers, and where its two readings are apart it serves NTP's. A majority of lying servers, or over plain NTP an attacker on the path, therefore moves its readings even on a host whose kernel is right, and widens the kernel side's reading until chrony has measured, or past 1 s. The check protects the other way only while NTP answers: a kernel reading apart from NTP's isn't served. An attacker on the NTP path can drop replies until NTP faults, after which the kernel's reading is served with `unchecked` set, or delay them so that NTP's reading widens and a larger kernel error overlaps it, with `unchecked` `None` ([E50](../assume-guarantee.md)). Where chrony can't be read or the kernel isn't synchronized at construction, the clock is an `NtpClock` for the life of the process, which only the `SystemClock` variant shows.
+| Host | Full | The system, monotonic, unslewed and awake clocks, and any time service that steps or slews the first two. |
 
 ## The network path
 
@@ -44,7 +42,7 @@ A key exchange server is authenticated by TLS 1.3 against Mozilla's roots, or a 
 
 ## The calling service and the host
 
-The service chooses the servers, the roots and whether NTS is used. `Servers::new` asks plain NTP servers, which an attacker on the path can answer; a production list is all NTS. The host's clocks, its kernel and its time service are trusted: `LinuxClock` takes the kernel's bound as given, and adds only the steps it can see against the monotonic clock, which it holds until chrony's reports show chrony has measured after them, and what the uncertainty of the moments it compares could hide. Those reports come over UDP from `127.0.0.1:323` or `[::1]:323`, on a socket connected to that address, and a reply must echo a random sequence number. A local process that can bind port 323 while chronyd isn't running, as where unprivileged ports start at 0 in a container, can answer in chrony's place and release a carry early. Anyone who controls the host controls the clock.
+The service chooses the servers, the roots and whether NTS is used. `Servers::new` asks plain NTP servers, which an attacker on the path can answer; a production list is all NTS. The host's clocks and its kernel are trusted: `NtpClock` ages its samples on the unslewed clock, and compares the system clock with the monotonic clock only to see time that clock missed or a step, which widens the reading or faults. It never takes actual time from the system clock, except to choose the era of an NTP timestamp. Anyone who controls the host controls the clock.
 
 ## Errors
 
