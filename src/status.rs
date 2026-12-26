@@ -15,14 +15,6 @@ pub struct FaultCounts {
     pub regressed: u64,
 }
 
-/// The side of a cross-checked clock that faulted, leaving the other's reading
-/// served with nothing to check it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Unchecked {
-    Kernel(ClockFault),
-    Ntp(ClockFault),
-}
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ClockStatus {
     pub width: Option<u64>,
@@ -32,11 +24,6 @@ pub struct ClockStatus {
     pub failed_syncs: u64,
     pub last_sync: Option<SyncReport>,
     pub drift: Option<Drift>,
-    /// The steps of the system clock a `LinuxClock` still carries, in
-    /// nanoseconds. A suspend counts as more than 1 s, however long it was.
-    pub carried: Option<u64>,
-    pub chrony_unreachable: Option<Duration>,
-    pub unchecked: Option<Unchecked>,
 }
 
 impl ClockStatus {
@@ -49,9 +36,6 @@ impl ClockStatus {
             failed_syncs: 0,
             last_sync: None,
             drift: None,
-            carried: None,
-            chrony_unreachable: None,
-            unchecked: None,
         }
     }
 }

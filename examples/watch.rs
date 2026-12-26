@@ -1,7 +1,7 @@
 use std::{env, error::Error, sync::Arc, time::Duration};
 
 use bounded_clock::{Clock, Reading};
-use bounded_clock::{ClockStatus, Mode, Servers, SystemClock, Unchecked, refresher};
+use bounded_clock::{ClockStatus, NtpClock, Servers, refresher};
 
 const SERVERS: [&str; 4] = [
     "time.cloudflare.com",
@@ -18,15 +18,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         Servers::nts(hosts)?
     };
-    let mode = Mode::CrossCheck(servers);
-    let clock = Arc::new(tokio::task::spawn_blocking(move || SystemClock::prime(mode)).await??);
-    match clock.as_ref() {
-        #[cfg(target_os = "linux")]
-        SystemClock::Linux(_) => println!("clock: the Linux kernel's, synced by chrony"),
-        #[cfg(target_os = "linux")]
-        SystemClock::CrossCheck(_) => println!("clock: the Linux kernel's, checked against NTS"),
-        SystemClock::Ntp(_) => println!("clock: NTP, authenticated with NTS"),
-    }
+    let clock = Arc::new(tokio::task::spawn_blocking(move || NtpClock::prime(servers)).await??);
     let _refreshing = refresher(clock.clone(), |result| {
         if let Err(failed) = result {
             println!("refresh failed: {failed}");
@@ -58,20 +50,6 @@ fn status(status: &ClockStatus) -> String {
         faults.regressed
     ));
     parts.push(format!("failed syncs {}", status.failed_syncs));
-    if let Some(carried) = status.carried.filter(|&carried| carried > 0) {
-        parts.push(format!("carrying a step of {:.3} ms", carried as f64 / 1e6));
-    }
-    if let Some(since) = status.chrony_unreachable {
-        parts.push(format!(
-            "chrony unreachable for {:.0} s",
-            since.as_secs_f64()
-        ));
-    }
-    match status.unchecked {
-        Some(Unchecked::Kernel(fault)) => parts.push(format!("NTP unchecked, kernel: {fault}")),
-        Some(Unchecked::Ntp(fault)) => parts.push(format!("kernel unchecked, NTP: {fault}")),
-        None => {}
-    }
     if let Some(drift) = status.drift {
         let ppm = |ppb: i64| ppb as f64 / 1_000.0;
         let allowance = ppm(drift.allowance as i64);

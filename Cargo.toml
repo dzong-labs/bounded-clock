@@ -11,8 +11,8 @@ exclude = ["/.github", "/.githooks", "/.vscode", "/docs", "/fuzz", "/scripts"]
 # cargo-fuzz builds with --cfg fuzzing, which exposes the fuzz entry points;
 # cargo kani builds with --cfg kani, which exposes the proof harnesses.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(kani)"] }
-# Not forbid: adjtimex and clock_gettime have no safe
-# equivalent, so the two functions that call them opt in with #[expect].
+# Not forbid: clock_gettime has no safe equivalent, so the function that
+# calls it opts in with #[expect].
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 

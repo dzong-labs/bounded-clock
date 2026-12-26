@@ -14,35 +14,33 @@ clock.wait(reading.latest).await?;
 
 ## Clocks
 
-- `SystemClock` is the production clock: the Linux kernel's own bound where chrony keeps one, checked against NTP if the configuration asks, and NTP where it doesn't and the configuration names servers.
-- `CrossCheckClock` reads `LinuxClock` and `NtpClock` together. When their readings don't overlap it widens the kernel's over NTP's and serves NTP's, which catches a step chrony hasn't measured, even one made before the process started, if it is large enough to separate them ([E50](docs/assume-guarantee.md) is what it doesn't catch). If chrony can't be read or the kernel isn't synchronized when it is built, `SystemClock` runs on NTP alone for the life of the process: `ClockStatus.unchecked` stays `None`, and only the variant, `SystemClock::Ntp`, shows it.
-- `LinuxClock` reads the kernel's `maxerror` through `adjtimex`, and catches steps the kernel's bound doesn't cover. It holds each until chrony, asked over its command port on localhost, has measured after it. Only `refresh` asks, so releasing a step needs `refresher` running, which refreshes every second while a step is held, or a caller refreshing as `refresh_interval` says.
-- `NtpClock` asks NTP servers directly, over NTS where they offer it, keeps the interval from the lowest to the highest point a majority of them cover, and grows the bound by the drift it measures between syncs, on a clock no time service slews.
+- `NtpClock` is the production clock. It asks NTP servers directly, over NTS where they offer it, keeps the interval from the lowest to the highest point a majority of them cover, and grows the bound by the drift it measures between syncs, on a clock no time service slews. It needs no time service on the host.
 - `DevClock` is a counter for a single process, and `ManualClock`, behind the `test-util` feature, is set by hand.
 
-Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Other platforms are for development, where `SystemClock` is an `NtpClock`.
+Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Other platforms are for development.
 
 ## Quick start
 
-The crate isn't on crates.io. Depend on a release's tag through Git:
+The crate isn't on crates.io and has no release yet. Depend on the Git repository, at the commit you build against:
 
 ```toml
 [dependencies]
-bounded-clock = { git = "https://github.com/dzong-labs/bounded-clock", tag = "v0.1.0" }
+bounded-clock = { git = "https://github.com/dzong-labs/bounded-clock", rev = "<commit>" }
 ```
 
-The operator chooses whether the clock may reach NTP servers. `SystemClock::prime` takes a `Mode`:
+`NtpClock::prime` takes the servers and syncs from them before it returns:
 
 ```rust
-// chrony's bound, checked at each reading against these servers
-let clock = SystemClock::prime(Mode::CrossCheck(servers))?;
-// chrony, or NTP from these servers when chrony can't be read
-let clock = SystemClock::prime(Mode::Chrony { fallback: Some(servers) })?;
-// chrony only, no network: an error when chrony can't be read
-let clock = SystemClock::prime(Mode::Chrony { fallback: None })?;
+let servers = Servers::nts([
+    "time.cloudflare.com",
+    "nts.netnod.se",
+    "ptbtime1.ptb.de",
+    "nts.time.nl",
+])?;
+let clock = NtpClock::prime(servers)?;
 ```
 
-Or clone the repository and run the example, which takes the production clock, `SystemClock`, in cross-check mode against four public NTS servers, and prints a reading and the clock's status every five seconds:
+Or clone the repository and run the example, which takes an `NtpClock` over four public NTS servers, and prints a reading and the clock's status every five seconds:
 
 ```sh
 git clone https://github.com/dzong-labs/bounded-clock && cd bounded-clock
@@ -70,25 +68,25 @@ Enable the hooks once per clone. Before each commit they check formatting, lints
 git config core.hooksPath .githooks
 ```
 
-`deny.toml` allows crates only from crates.io and under permissive licenses, and bans wildcard versions and OpenSSL. The crate's lints deny `unsafe` outside the two libc calls the Linux clock needs, and deny `unwrap`, `expect`, `panic!` and indexing, tests included.
+`deny.toml` allows crates only from crates.io and under permissive licenses, and bans wildcard versions and OpenSSL. The crate's lints deny `unsafe` outside the libc call that reads Linux's clocks, and deny `unwrap`, `expect`, `panic!` and indexing, tests included.
 
 `scripts/linux.sh` runs any cargo command for the Linux target in a podman container, so the Linux-only code compiles, tests and mutates on Windows. Mutation testing runs in CI on each pull request, on the lines it changes, and `scripts/linux.sh mutants` runs it locally on the lines the branch changes.
 
-Five fuzz targets under `fuzz/` cover the parsers that read hostile input: the NTP reply, the NTS key exchange response, NTP extension fields, NTS reply verification, and chrony's command replies. Each pull request fuzzes every target for 30 seconds, and the weekly workflow fuzzes each for ten minutes, runs the property tests with 100,000 cases, and checks that the release package is reproducible: `scripts/reproducible.sh` packages the crate twice, from two clones, and compares them bit for bit. It also measures branch coverage, which needs a nightly toolchain, and shows it in the run's summary. Locally, on Linux, with a nightly toolchain and `cargo-fuzz`:
+Four fuzz targets under `fuzz/` cover the parsers that read hostile input: the NTP reply, the NTS key exchange response, NTP extension fields, and NTS reply verification. Each pull request fuzzes every target for 30 seconds, and the weekly workflow fuzzes each for ten minutes, runs the property tests with 100,000 cases, and checks that the release package is reproducible: `scripts/reproducible.sh` packages the crate twice, from two clones, and compares them bit for bit. It also measures branch coverage, which needs a nightly toolchain, and shows it in the run's summary. Locally, on Linux, with a nightly toolchain and `cargo-fuzz`:
 
 ```sh
 NIGHTLY=nightly-2026-10-01 scripts/fuzz.sh 60
 ```
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change and what a pull request needs. [GOVERNANCE.md](GOVERNANCE.md) says how decisions are made, who holds which role, and how the project continues without its maintainer. [ACCESSIBILITY.md](ACCESSIBILITY.md) says what bounded-clock commits to for people using assistive technology, and how to report a barrier. Release notes are on [GitHub Releases](https://github.com/dzong-labs/bounded-clock/releases), and in [CHANGELOG.md](CHANGELOG.md) for 0.1.0.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change and what a pull request needs. [GOVERNANCE.md](GOVERNANCE.md) says how decisions are made, who holds which role, and how the project continues without its maintainer. [ACCESSIBILITY.md](ACCESSIBILITY.md) says what bounded-clock commits to for people using assistive technology, and how to report a barrier. [CHANGELOG.md](CHANGELOG.md) lists what changed.
 
 ## Upgrading
 
-Before 1.0, a minor release can break the API; only the latest release gets fixes. Each release's notes on [GitHub Releases](https://github.com/dzong-labs/bounded-clock/releases) list what changed and how to move code across. To upgrade:
+Before 1.0, any change can break the API, and only the latest code gets fixes. To upgrade:
 
-1. Read the release notes for every release you skip.
-2. Change the tag in your `Cargo.toml` and run `cargo update -p bounded-clock`.
-3. Build and run your tests. A change to the API fails the build; a change to what a reading or a fault means is in the release notes, and in [the clock's spec](docs/specs/clock.md).
+1. Read what [CHANGELOG.md](CHANGELOG.md) gained since your commit.
+2. Change `rev` to the new commit.
+3. Build and run your tests. A change to the API fails the build; a change to what a reading or a fault means is in the changelog, and in [the clock's spec](docs/specs/clock.md).
 
 ## Security
 

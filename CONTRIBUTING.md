@@ -21,7 +21,7 @@ Then send a pull request against `main`. Each pull request is squashed into one 
 CI's `passed` check must succeed. It runs these, and the hooks run most of them locally:
 
 - Formatting: `cargo fmt --all --check`.
-- Lints: `cargo clippy --all-targets --all-features` with warnings denied. The crate denies `unsafe` outside the two libc calls the Linux clock needs, and denies `unwrap`, `expect`, `panic!`, indexing and their kin, tests included: failures are values, and tests return `Result` and propagate with `?`.
+- Lints: `cargo clippy --all-targets --all-features` with warnings denied. The crate denies `unsafe` outside the libc call that reads Linux's clocks, and denies `unwrap`, `expect`, `panic!`, indexing and their kin, tests included: failures are values, and tests return `Result` and propagate with `?`.
 - Docs: `cargo doc --no-deps` with warnings denied.
 - Tests: `cargo test`, in the dev and release profiles.
 - Coverage: line coverage stays at or above 95%, measured with `cargo llvm-cov`.
@@ -38,7 +38,7 @@ Enable the hooks once per clone:
 git config core.hooksPath .githooks
 ```
 
-The prepare-commit-msg hook signs off each commit, and the commit-msg hook requires a `Fixes #N` line naming the issue the change implements, or `Fixes N/A` when there is none. The `Issue` check holds each pull request's description to the same rule. The pre-push hook needs `cargo-llvm-cov`, `cargo-audit` and `cargo-deny`. The Linux clock compiles only on Linux, and CI runs mutation testing there: `scripts/linux.sh` runs clippy, the tests or `cargo mutants` locally in podman. `scripts/linux.sh mutants` tests only the lines changed since the branch left `origin/main`, as CI does. Install cargo-mutants into the container's tools volume once with `scripts/linux.sh install --locked --root /tools cargo-mutants@27.1.0`. The build output goes with the container; only the toolchain, the cargo registry and the tools stay in named volumes.
+The prepare-commit-msg hook signs off each commit, and the commit-msg hook requires a `Fixes #N` line naming the issue the change implements, or `Fixes N/A` when there is none. The `Issue` check holds each pull request's description to the same rule. The pre-push hook needs `cargo-llvm-cov`, `cargo-audit` and `cargo-deny`. `OsTime`'s Linux code compiles only on Linux, and CI runs mutation testing there: `scripts/linux.sh` runs clippy, the tests or `cargo mutants` locally in podman. `scripts/linux.sh mutants` tests only the lines changed since the branch left `origin/main`, as CI does. Install cargo-mutants into the container's tools volume once with `scripts/linux.sh install --locked --root /tools cargo-mutants@27.1.0`. The build output goes with the container; only the toolchain, the cargo registry and the tools stay in named volumes.
 
 ## Proofs
 
@@ -56,7 +56,7 @@ Tests come with the change, written first where you can. New behaviour gets test
 
 ## Code
 
-- No `unsafe` beyond the libc calls that read the kernel's clock. A new one needs a reason in the pull request, and a `SAFETY` comment that says why it holds.
+- No `unsafe` beyond the libc call that reads the kernel's clocks. A new one needs a reason in the pull request, and a `SAFETY` comment that says why it holds.
 - A reading's time comes from the injected `TimeSource`, never `SystemTime` directly, so tests can step, pause and drift the clocks with `ManualTime`.
 - A clock faults rather than give a reading that may miss actual time.
 - Cryptography goes through the existing libraries: `rustls` for TLS, `aes-siv` for NTS's authentication, and `getrandom` for random bytes. Don't implement a primitive.

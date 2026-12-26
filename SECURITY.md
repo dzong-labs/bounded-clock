@@ -54,4 +54,4 @@ bounded-clock is before 1.0. Only the latest release gets security fixes.
 
 In scope: the `bounded-clock` crate in this repository, its NTP and NTS client, its clocks, and the `watch` example where it would mislead someone who copies it.
 
-Out of scope: flaws in a time server, in chrony or the kernel's clock, or in a dependency that bounded-clock uses as documented. Report those to their own projects. Tell us too if bounded-clock needs a change because of one.
+Out of scope: flaws in a time server, in the kernel's clocks, or in a dependency that bounded-clock uses as documented. Report those to their own projects. Tell us too if bounded-clock needs a change because of one.

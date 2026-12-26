@@ -25,9 +25,9 @@ use crate::{
     refresher,
     servers::Server,
     status::Faults,
-    wall::{self, Sample, Sampled, Taken, Unfloored},
+    wall::{self, Sample, Sampled, Taken},
 };
-pub(crate) use exchange::{connected, share};
+pub(crate) use exchange::share;
 pub use leap::Leap;
 pub(crate) use packet::PACKET;
 #[cfg(fuzzing)]
@@ -101,23 +101,8 @@ impl<T: TimeSource> NtpClock<T> {
         self.last.lock().clone()
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn unfloored(&self) -> Unfloored {
-        self.sampled.unfloored()
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn faults(&self) -> &Faults {
-        &self.faults
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn time(&self) -> &T {
-        self.sampled.time()
-    }
-
     #[cfg(test)]
-    pub(crate) fn holding(servers: Servers, sample: Sample, time: T) -> Self {
+    fn holding(servers: Servers, sample: Sample, time: T) -> Self {
         let peers = servers.list.iter().map(|_| Peer::default()).collect();
         Self {
             servers,
@@ -127,11 +112,6 @@ impl<T: TimeSource> NtpClock<T> {
             faults: Faults::default(),
             failed_syncs: AtomicU64::new(0),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sampled(&self) -> &Sampled<T> {
-        &self.sampled
     }
 }
 
@@ -328,16 +308,23 @@ mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        net::{SocketAddr, UdpSocket},
+        sync::Arc,
+        thread,
+        time::Duration,
+    };
 
     use super::packet::Answer;
     use super::*;
     use crate::{
         ManualTime,
         ntp::fixtures::{NOW, TestResult, moment},
+        wall::SECOND,
     };
 
     const BOUND: u64 = 10_000_000;
+    const MS: u64 = 1_000_000;
 
     fn reply(offset: i64, sent: Moment) -> Reply {
         Reply {
@@ -369,16 +356,15 @@ mod tests {
 
     #[test]
     fn servers_vote_on_their_answers_moved_to_one_moment() -> TestResult {
-        let ms = 1_000_000;
         let wall = 50_000_000_000;
         let replies = vec![
             reply(0, moment(wall, 0, 0)),
             reply(0, moment(wall, 0, 0)),
-            reply(-50 * ms as i64, moment(wall + 50 * ms, 0, 0)),
+            reply(-50 * MS as i64, moment(wall + 50 * MS, 0, 0)),
         ];
-        let (sample, report) = agreed(replies, moment(wall + 50 * ms, 0, 0));
+        let (sample, report) = agreed(replies, moment(wall + 50 * MS, 0, 0));
         assert!(report.falsetickers.is_empty(), "{report:?}");
-        assert_eq!(sample?.offset, -50 * ms as i64);
+        assert_eq!(sample?.offset, -50 * MS as i64);
         Ok(())
     }
 
@@ -402,13 +388,211 @@ mod tests {
         Ok(())
     }
 
+    const SUSPENDS: [(u64, u64); 3] = [
+        (5 * SECOND, 0),
+        (600 * SECOND, 30 * MS),
+        (8 * 3600 * SECOND, 1_440 * MS),
+    ];
+
+    const ASLEEP_AT: u64 = 10 * SECOND + 900 * MS;
+
+    // Linux v6.12 kernel/time/timekeeping.c on x86, where
+    // read_persistent_clock64 is the CMOS RTC in whole seconds
+    // (arch/x86/kernel/rtc.c:56-80,108-111). Returns the sleep added to
+    // CLOCK_REALTIME and CLOCK_BOOTTIME alike (1817-1835).
+    fn suspend_and_resume(
+        xtime: u64,
+        persistent_at_suspend: u64,
+        persistent_at_resume: u64,
+    ) -> u64 {
+        let second = SECOND.cast_signed();
+        let mut suspend_time = persistent_at_suspend.cast_signed();
+        // timekeeping_suspend, 2003-2023, on the first suspend: old_delta
+        // is 0.
+        let delta = xtime.cast_signed() - suspend_time;
+        if delta.div_euclid(second).abs() < 2 {
+            suspend_time += delta;
+        }
+        // timekeeping_resume, 1940-1947.
+        u64::try_from(persistent_at_resume.cast_signed() - suspend_time).unwrap_or(0)
+    }
+
+    fn suspended(slept: u64, rtc_behind: u64) -> (u64, u64) {
+        let xtime = NOW + ASLEEP_AT;
+        let actual = xtime + slept;
+        let whole = |at: u64| at - at % SECOND;
+        let injected = suspend_and_resume(xtime, whole(xtime), whole(actual - rtc_behind));
+        (injected, actual)
+    }
+
+    fn holds(reading: Reading, actual: u64) -> bool {
+        reading.earliest.0 <= actual && actual <= reading.latest.0
+    }
+
+    const UNSYNCHRONIZED: Result<Reading, ClockFault> = Err(ClockFault::Unsynchronized);
+
+    #[test]
+    fn an_ntp_clock_faults_after_a_suspend_until_the_next_sync() -> TestResult {
+        for (slept, rtc_behind) in SUSPENDS {
+            let time = Arc::new(ManualTime::new(NOW));
+            let sample = Sample {
+                offset: 0,
+                bound: 2 * MS,
+            };
+            let clock = NtpClock::holding(Servers::none(), sample, time.clone());
+            // Enough of a window that the old samples would measure the
+            // kernel's error as drift.
+            time.advance(Duration::from_nanos(ASLEEP_AT));
+            clock.sampled.add(sample)?;
+            let (injected, actual) = suspended(slept, rtc_behind);
+            time.suspend(Duration::from_nanos(injected));
+            assert_eq!(clock.now(), UNSYNCHRONIZED);
+            assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
+            let offset = actual.cast_signed() - time.wall().cast_signed();
+            clock.sampled.add(Sample {
+                offset,
+                bound: 2 * MS,
+            })?;
+            let reading = clock.now()?;
+            assert!(holds(reading, actual), "{actual} {reading:?}");
+        }
+        Ok(())
+    }
+
+    struct Interrupted {
+        time: Arc<ManualTime>,
+        between: Duration,
+        asleep_before: Mutex<Option<u32>>,
+    }
+
+    impl Interrupted {
+        fn new(between: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                time: Arc::new(ManualTime::new(NOW)),
+                between,
+                asleep_before: Mutex::new(None),
+            })
+        }
+
+        fn interrupt(&self) -> &ManualTime {
+            self.time.advance(self.between);
+            let mut left = self.asleep_before.lock();
+            if *left == Some(0) {
+                self.time.suspend(Duration::from_micros(1));
+            }
+            *left = left.and_then(|reads| reads.checked_sub(1));
+            &self.time
+        }
+    }
+
+    impl TimeSource for Interrupted {
+        fn wall(&self) -> u64 {
+            self.interrupt().wall()
+        }
+
+        fn monotonic(&self) -> u64 {
+            self.interrupt().monotonic()
+        }
+
+        fn unslewed(&self) -> u64 {
+            self.interrupt().unslewed()
+        }
+
+        fn awake(&self) -> u64 {
+            self.interrupt().awake()
+        }
+    }
+
+    #[test]
+    fn no_reading_after_a_suspend_is_served_wherever_in_a_reading_it_falls() -> TestResult {
+        // The six reads of a moment.
+        for read in 0..6 {
+            let time = Interrupted::new(Duration::ZERO);
+            let sample = Sample {
+                offset: 0,
+                bound: 10 * MS,
+            };
+            let clock = NtpClock::holding(Servers::none(), sample, time.clone());
+            let actual = time.time.wall();
+            *time.asleep_before.lock() = Some(read);
+            // A reading served holds actual time before the suspend, as the
+            // call began before it.
+            if let Ok(reading) = clock.now() {
+                assert!(holds(reading, actual), "{read} {reading:?}");
+            }
+            assert_eq!(clock.now(), UNSYNCHRONIZED, "{read}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reading_preempted_between_every_clock_read_doesnt_fault() -> TestResult {
+        let time = Interrupted::new(Duration::from_millis(10));
+        let sample = Sample {
+            offset: 0,
+            bound: 100 * MS,
+        };
+        let clock = NtpClock::holding(Servers::none(), sample, time.clone());
+        for _ in 0..3 {
+            clock.now()?;
+        }
+        Ok(())
+    }
+
+    fn server(before_reply: impl Fn() + Send + 'static) -> TestResult<SocketAddr> {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let address = socket.local_addr()?;
+        thread::spawn(move || {
+            let mut request = [0; 48];
+            while let Ok((_, client)) = socket.recv_from(&mut request) {
+                let mut reply = [0; 48];
+                reply[0] = 0x24;
+                reply[1] = 2;
+                reply[3] = (-20i8).to_be_bytes()[0];
+                let sent = &request[40..48];
+                reply[24..32].copy_from_slice(sent);
+                reply[32..40].copy_from_slice(sent);
+                reply[40..48].copy_from_slice(sent);
+                before_reply();
+                if socket.send_to(&reply, client).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(address)
+    }
+
+    #[test]
+    fn an_exchange_over_a_suspend_is_no_sample() -> TestResult {
+        let time = Arc::new(ManualTime::new(NOW));
+        let suspending = || {
+            let time = time.clone();
+            server(move || time.suspend(Duration::from_millis(1)))
+        };
+        let servers = Servers::new([suspending()?, suspending()?, suspending()?])
+            .answering_within(Duration::from_secs(4));
+        let faulted = |synced: Result<(), ClockError>| {
+            matches!(synced, Err(ClockError::Fault(ClockFault::Unsynchronized)))
+        };
+        let primed = NtpClock::prime_with(servers.clone(), time.clone()).map(drop);
+        assert!(faulted(primed));
+        let sample = Sample {
+            offset: 0,
+            bound: 10 * MS,
+        };
+        let clock = NtpClock::holding(servers, sample, time);
+        assert!(faulted(clock.resync()));
+        assert_eq!(clock.status().failed_syncs, 1);
+        assert_eq!(clock.now(), UNSYNCHRONIZED);
+        Ok(())
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn cores_that_read_instant_apart_never_take_it_back_or_tell_a_suspend() -> TestResult {
         use crate::time::host::scripted;
 
         const APART: u64 = 9_100;
-        const SECOND: u64 = 1_000_000_000;
         // The sample's moment, then each reading's.
         let cores: [fn(usize) -> bool; 4] = [
             |_| false,
@@ -451,7 +635,7 @@ mod tests {
                             assert!(reading.earliest >= earliest, "{reading:?}");
                             earliest = reading.earliest;
                         }
-                        let first = clock.sampled().unfloored().at;
+                        let first = clock.sampled.time().moment();
                         assert!(first.monotonic >= 3 * SECOND - APART, "{first:?}");
                         TestResult::Ok(())
                     })

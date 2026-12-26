@@ -8,13 +8,13 @@ use std::{
         mpsc,
     },
     task::{Context, Poll, Waker},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use bounded_clock::{Clock, ClockFault, Nanos, Reading};
 use bounded_clock::{
-    ClockError, DevClock, FaultCounts, Leap, ManualClock, ManualTime, Mode, NtpClock, Refresh,
-    Servers, SystemClock, TimeSource,
+    ClockError, DevClock, FaultCounts, Leap, ManualClock, ManualTime, NtpClock, Refresh, Servers,
+    TimeSource,
 };
 use parking_lot::Mutex;
 use tokio::time::timeout;
@@ -23,11 +23,6 @@ mod common;
 use common::{
     DISPERSION, PRECISION, SECOND, START, TestResult, around, at, background, primed, time,
 };
-
-fn wall() -> TestResult<u64> {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    Ok(u64::try_from(since.as_nanos())?)
-}
 
 fn server(address: &str, ahead: Vec<u32>) -> TestResult<SocketAddr> {
     let socket = UdpSocket::bind(address)?;
@@ -148,16 +143,6 @@ const PATIENCE: Duration = Duration::from_secs(4);
 
 fn patient<S: ToString>(names: impl IntoIterator<Item = S>) -> Servers {
     Servers::new(names).answering_within(PATIENCE)
-}
-
-fn reads_the_hosts_time(clock: &impl Clock) -> TestResult {
-    let before = wall()?;
-    let now = clock.now()?;
-    let after = wall()?;
-    assert!(now.earliest.0 <= after && before <= now.latest.0, "{now:?}");
-    let width = now.width();
-    assert!(width >= 2 * DISPERSION, "{width}");
-    Ok(())
 }
 
 #[test]
@@ -305,74 +290,6 @@ async fn an_ntp_clock_waits_until_earliest_passes() -> TestResult {
     time.advance(Duration::from_nanos(stamped.width()) + Duration::from_millis(1));
     timeout(Duration::from_secs(5), wait).await??;
     assert!(clock.now()?.earliest > stamped.latest);
-    Ok(())
-}
-
-async fn reads_actual_time_and_waits_it_out(clock: &(impl Clock + Sync)) -> TestResult {
-    let before = wall()?;
-    let now = clock.now()?;
-    assert!(
-        now.earliest.0 <= wall()? && before <= now.latest.0,
-        "{now:?}"
-    );
-    timeout(Duration::from_secs(5), clock.wait(now.latest)).await??;
-    assert!(clock.now()?.earliest > now.latest);
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
-    let clock = SystemClock::prime(Mode::Chrony {
-        fallback: Some(patient(trio("127.0.0.1:0", vec![0])?)),
-    })?;
-    reads_actual_time_and_waits_it_out(&clock).await
-}
-
-#[tokio::test]
-async fn a_cross_checked_system_clock_reads_actual_time_and_waits_it_out() -> TestResult {
-    let clock = SystemClock::prime(Mode::CrossCheck(patient(trio("127.0.0.1:0", vec![0])?)))?;
-    reads_actual_time_and_waits_it_out(&clock).await
-}
-
-#[test]
-fn a_cross_check_without_ntp_fails_at_construction() -> TestResult {
-    let (_socket, address) = silent()?;
-    let mode = Mode::CrossCheck(Servers::new([address, address, address]));
-    assert!(SystemClock::prime(mode).is_err());
-    Ok(())
-}
-
-#[test]
-fn a_system_clock_over_ntp_refreshes_with_a_new_sample() -> TestResult {
-    let ntp = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
-    let clock = SystemClock::Ntp(ntp);
-    reads_the_hosts_time(&clock)?;
-    // The new sample is 50 s off the first, so the refresh reports a drift.
-    assert!(matches!(
-        clock.refresh(),
-        Err(ClockError::Fault(ClockFault::Drifted))
-    ));
-    assert_eq!(clock.now(), Err(ClockFault::Drifted));
-    Ok(())
-}
-
-#[test]
-fn a_system_clock_refresh_keeps_it_reading() -> TestResult {
-    let clock = SystemClock::prime(Mode::Chrony {
-        fallback: Some(patient(trio("127.0.0.1:0", vec![0, 0])?)),
-    })?;
-    clock.refresh()?;
-    assert_eq!(clock.refresh_interval(), bounded_clock::POLL);
-    assert_eq!(
-        bounded_clock::Refresh::refresh_interval(&clock),
-        bounded_clock::POLL
-    );
-    let before = wall()?;
-    let now = clock.now()?;
-    assert!(
-        now.earliest.0 <= wall()? && before <= now.latest.0,
-        "{now:?}"
-    );
     Ok(())
 }
 
@@ -753,12 +670,6 @@ fn a_refresh_takes_a_sample_from_the_servers() -> TestResult {
         Refresh::refresh(&ntp),
         Err(ClockError::Fault(ClockFault::Drifted))
     ));
-    let ntp = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
-    let system = SystemClock::Ntp(ntp);
-    assert!(matches!(
-        Refresh::refresh(&system),
-        Err(ClockError::Fault(ClockFault::Drifted))
-    ));
     Ok(())
 }
 
@@ -843,8 +754,6 @@ fn a_drift_found_by_a_resync_is_counted() -> TestResult {
     assert!(clock.resync().is_err());
     let status = clock.status();
     assert_eq!((status.faults.drifted, status.failed_syncs), (1, 0));
-    let system = SystemClock::Ntp(NtpClock::prime(patient(trio("127.0.0.1:0", vec![0])?))?);
-    assert_eq!(system.status().fault, None);
     Ok(())
 }
 

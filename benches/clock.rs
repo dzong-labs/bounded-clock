@@ -69,29 +69,6 @@ fn manual_now() -> Result<Reading, ClockFault> {
         .now()
 }
 
-#[cfg(target_os = "linux")]
-#[divan::bench(threads = [1, 2, 8, 32])]
-fn linux_now() -> Option<Result<Reading, ClockFault>> {
-    static CLOCK: OnceLock<Option<bounded_clock::LinuxClock>> = OnceLock::new();
-    let clock = CLOCK
-        .get_or_init(|| bounded_clock::LinuxClock::prime().ok())
-        .as_ref()?;
-    Some(clock.now())
-}
-
-#[cfg(target_os = "linux")]
-#[divan::bench(threads = [1, 2, 8, 32])]
-fn cross_check_now() -> Option<Result<Reading, ClockFault>> {
-    static CLOCK: OnceLock<Option<bounded_clock::CrossCheckClock>> = OnceLock::new();
-    let clock = CLOCK
-        .get_or_init(|| {
-            let servers = (0..3).map(|_| server()).collect::<io::Result<Vec<_>>>();
-            bounded_clock::CrossCheckClock::prime(Servers::new(servers.ok()?)).ok()
-        })
-        .as_ref()?;
-    Some(clock.now())
-}
-
 #[divan::bench]
 fn ntp_status() -> Option<ClockStatus> {
     Some(ntp()?.status())

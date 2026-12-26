@@ -86,7 +86,6 @@ A11. **Steady rate.** The clock measures its drift allowance from its window, wh
 
 A violation can make a reading miss actual time without a fault (E40). A rate that changes within the window can put the measured range off the actual rate, and one that wanders past the floor during a read outgrows the allowance. Trusted. Detectable in part, and only after the fact. When the next sample doesn't overlap the window, that resync faults `Drifted`, restarts the window and returns the allowance to the drift limit, unless the window with it measures past A5's limit, which keeps it (E43). Readings taken before it may already have missed. A miss too small to take the next sample off the window isn't seen. The jump check doesn't see a rate change: it compares the system clock with the monotonic source, not the unslewed one.
 
-
 | Guarantee | Assumptions |
 | --- | --- |
 | G1 | none |
@@ -153,7 +152,6 @@ E22. **Suspend across a wait's target.** The machine suspends before `u` and res
 
 E23. **Reading right after resume.** The clock faults `Unsynchronized` until its next sync. Tests G2, G13.
 
-
 E25. **Inserted leap second, UTC.** From when the leap may lie within a reading until the clock syncs after it, `now` faults. After that, readings bracket `τ`, and G7's floor starts again. Tests G2, G13, and G11 across the repeated second (Open questions).
 
 E26. **Deleted leap second, UTC.** Same as E25 with the opposite sign: the clock faults across the skipped second. Tests G2, G13.
@@ -186,7 +184,6 @@ E39. **Pause hidden by the system clock moving back.** The clocks miss a pause, 
 
 E40. **Wander past the floor.** Two exact samples 1,000 s apart measure 0 ppm, so the allowance is the 20 ppm floor. Over the next second the unslewed source counts 30 ppm slow, within A5. The bound grows by 20,000 ns while 30,000 ns more actual time passes than the unslewed source counted, so `latest` falls about 10,000 ns short of actual time. Nothing faults until a resync whose sample doesn't overlap the window. Tests G2 under A11.
 
-
 E42. **Slew.** A time service corrects a 100 ms offset at boot by slewing `CLOCK_BOOTTIME` with the system clock at 83,333 ppm for 1.2 s, far past `ρ`. The jump check sees no jump, and the sample ages on the unslewed source, so the reading still brackets. Aged on the slewed clock, it would miss by about 89 ms without a fault. Tests G2 under A5.
 
 E43. **Rate past the limit.** The unslewed clock runs 800 ppm fast, past `ρ`, and two samples 64 s apart with 1 ms bounds don't overlap. The range they measure lies wholly past the limit, so the window keeps both instead of restarting, and `now` and the resync fault `Drifted`; a restart would read from the fresh sample alone, grown at `ρ`, and miss actual time. Once the clock is back within `ρ`, the samples' ranges stop meeting, the window restarts and the clock reads again, unless the new reading ends short of the floor (E46). A host still past `ρ` escapes the fault the same way when its rate varies, 800 then 900 ppm, and also when a step of its system clock or a leap drops the older samples; readings can then miss actual time until the next sync, and an `earliest` past actual time lasts as in E47. Tests G13 under A5.
@@ -201,12 +198,6 @@ E47. **A wrong `earliest` carried forward.** A reading whose `earliest` is past 
 
 E48. **A leap announced in its last second.** A reading is given just before the month ends, then a sync first announces the inserted leap, and the next moves the window back. The floor is past the repeated second, and is reset. Tests G7, G8, E25.
 
-
-
-
-
-
-
 E55. **A suspend the kernel counts short.** The host sleeps 8 hours and the kernel, by a drifted RTC, puts the sleep 1.44 s short. The system clock and `CLOCK_BOOTTIME` both miss that much, so the jump check sees nothing, and an older sample would leave readings behind actual time. The time suspended has changed, so the clock faults until a sync after it. Tests G2, G13 under A6.
 
 E56. **A suspend too short to show.** The kernel times a sleep by an RTC that counts whole seconds and adds nothing for one under a second. Neither the time suspended nor the system clock moves, so nothing is told, and readings are behind actual time by the sleep, less their bound, for as long as E58 says of a pause. A known limitation of A6. Tests G2 under A6.
@@ -216,7 +207,6 @@ E58. **A pause no clock counts.** A virtual machine is paused for 200 ms, as in 
 E59. **Cores that disagree, seen on one development machine.** On that PC, 16 of 24 cores read the counter about 9.1 µs behind the other 8, on Windows and at times in a Linux virtual machine on it. The cause isn't known; its firmware is suspected. The clock makes no allowance for it, and is sound where cores agree, as A5 trusts. Off Linux it only keeps `Instant` from going back. On such a machine elapsed time can be wrong by up to about the disagreement, and on Linux by up to about twice that: a thread that changes cores between the reads of `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` can add it once more to the time suspended, which is kept at its highest. A reading then misses actual time, without a fault, only where actual time was already that close to an end of it. On Linux, a thread that changes cores between two reads of one moment can also read as a suspend: a call to `now` faults once, and a sync fails or leaves readings faulting until the next. No server has been measured ([#97](https://github.com/dzong-labs/bounded-clock/issues/97)). Tests G2 under A5.
 
 E60. **A pause during a sync.** A server stamps its reply, and 50 ms then pass that the system clock counts and the monotonic sources don't, before the sample is stored. The sync checks that span only for a suspend, so it succeeds, and readings are behind actual time by the 50 ms, less their bound, for as long as E58 says. A pause before the server's stamp does no harm. A known limitation of A6 ([#99](https://github.com/dzong-labs/bounded-clock/issues/99)). Tests G2 under A6.
-
 
 ## Non-guarantees
 

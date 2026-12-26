@@ -4,7 +4,7 @@
 #
 #   scripts/linux.sh clippy --all-targets --all-features --locked
 #   scripts/linux.sh test --locked
-#   scripts/linux.sh mutants -f src/linux.rs
+#   scripts/linux.sh mutants -f src/time.rs
 #   scripts/linux.sh kani
 #
 # Named volumes keep the toolchain, the cargo registry and the installed tools

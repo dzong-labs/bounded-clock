@@ -1,8 +1,7 @@
 name: Clock platforms
 
-# The clock on a real Linux machine with chrony synced, and NTS over the
-# internet. Weekly and by hand, not on every change, because runner
-# minutes are limited.
+# NTS over the internet. Weekly and by hand, not on every change, because
+# runner minutes are limited.
 on:
   schedule:
     - cron: "41 7 * * 2"
@@ -22,21 +21,6 @@ jobs:
       with:
         persist-credentials: false
     - uses: ./.github/actions/setup-rust
-
-    - name: Sync the kernel's clock with chrony
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y chrony
-        sudo systemctl restart chrony
-        # Up to 120 tries a second apart, until the correction is under 10 ms.
-        sudo chronyc waitsync 120 0.01 0 1
-        chronyc tracking
-
-    - name: The Linux clock reads the kernel's bound
-      run: cargo test --locked --test platform -- --ignored --nocapture
-
-    - name: chrony's command port reports the sources it combines
-      run: cargo test --locked --lib chrony -- --ignored --nocapture
 
     - name: NTS against public servers
       run: cargo test --locked --test nts public_nts_servers_sync -- --ignored --nocapture

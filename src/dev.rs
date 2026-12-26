@@ -3,7 +3,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Clock, ClockFault, Nanos, Reading, wall};
+use crate::{Clock, ClockFault, Nanos, Reading};
 
 #[derive(Debug, Default)]
 pub struct DevClock {
@@ -25,7 +25,11 @@ impl Clock for DevClock {
             .update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 last.saturating_add(1)
             });
-        wall::reading(last.saturating_add(1), 0)
+        let at = Nanos(last.saturating_add(1));
+        Ok(Reading {
+            earliest: at,
+            latest: at,
+        })
     }
 
     fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
