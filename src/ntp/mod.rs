@@ -401,4 +401,64 @@ mod tests {
         );
         Ok(())
     }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn cores_that_read_instant_apart_never_take_it_back_or_tell_a_suspend() -> TestResult {
+        use crate::time::host::scripted;
+
+        const APART: u64 = 9_100;
+        const SECOND: u64 = 1_000_000_000;
+        // The sample's moment, then each reading's.
+        let cores: [fn(usize) -> bool; 4] = [
+            |_| false,
+            |_| true,
+            |read| read.is_multiple_of(2),
+            |read| !read.is_multiple_of(2),
+        ];
+        for sampled_on in cores {
+            for read_on in cores {
+                for bound in [1_000, BOUND] {
+                    // Awake, monotonic, unslewed, system, monotonic and awake.
+                    let moment = |at: u64, ahead: fn(usize) -> bool| {
+                        (0..6).map(move |read| {
+                            let at = at + 100 * read as u64;
+                            match read {
+                                3 => NOW + at,
+                                _ if ahead(read) => at + APART,
+                                _ => at,
+                            }
+                        })
+                    };
+                    let mut reads: Vec<u64> = moment(0, sampled_on).collect();
+                    let passed = [SECOND, SECOND + 1_000, 2 * SECOND];
+                    reads.extend(passed.iter().flat_map(|&at| moment(at, read_on)));
+                    reads.extend(moment(3 * SECOND, read_on));
+                    scripted(&reads, || {
+                        let sample = Sample { offset: 0, bound };
+                        let clock = NtpClock::holding(Servers::none(), sample, OsTime);
+                        let mut earliest = Nanos(0);
+                        for at in passed {
+                            let reading = clock.now()?;
+                            let actual = NOW + at + 300;
+                            let off = reading
+                                .earliest
+                                .0
+                                .saturating_sub(actual)
+                                .max(actual.saturating_sub(reading.latest.0));
+                            assert!(off <= APART, "{off} {reading:?}");
+                            assert!(bound < APART || off == 0, "{off} {reading:?}");
+                            assert!(reading.earliest >= earliest, "{reading:?}");
+                            earliest = reading.earliest;
+                        }
+                        let first = clock.sampled().unfloored().at;
+                        assert!(first.monotonic >= 3 * SECOND - APART, "{first:?}");
+                        TestResult::Ok(())
+                    })
+                    .0?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
