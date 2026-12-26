@@ -8,8 +8,7 @@ use std::{
         mpsc,
     },
     task::{Context, Poll, Waker},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bounded_clock::{Clock, ClockFault, Nanos, Reading};
@@ -20,28 +19,14 @@ use bounded_clock::{
 use parking_lot::Mutex;
 use tokio::time::timeout;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-fn background(run: impl FnOnce() -> TestResult + Send + 'static) {
-    thread::spawn(move || {
-        if let Err(failed) = run() {
-            eprintln!("a test server stopped: {failed}");
-        }
-    });
-}
-
-const SECOND: u64 = 1_000_000_000;
+mod common;
+use common::{
+    DISPERSION, PRECISION, SECOND, START, TestResult, around, at, background, primed, time,
+};
 
 fn wall() -> TestResult<u64> {
     let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
     Ok(u64::try_from(since.as_nanos())?)
-}
-
-fn at(earliest: u64, latest: u64) -> Reading {
-    Reading {
-        earliest: Nanos(earliest),
-        latest: Nanos(latest),
-    }
 }
 
 fn server(address: &str, ahead: Vec<u32>) -> TestResult<SocketAddr> {
@@ -133,20 +118,7 @@ fn reply(request: &[u8; 48], answer: Answer) -> [u8; 48] {
 fn gathered() -> TestResult<Vec<SocketAddr>> {
     let asked = Arc::new(Barrier::new(3));
     (0..3)
-        .map(|_| {
-            let socket = UdpSocket::bind("127.0.0.1:0")?;
-            let address = socket.local_addr()?;
-            let asked = asked.clone();
-            background(move || {
-                let mut request = [0; 48];
-                let (_, client) = socket.recv_from(&mut request)?;
-                asked.wait();
-                let answer = reply(&request, Answer::Ahead(0));
-                socket.send_to(&answer, client)?;
-                Ok(())
-            });
-            Ok(address)
-        })
+        .map(|_| answering_after(asked.clone(), || {}))
         .collect()
 }
 
@@ -178,14 +150,10 @@ fn patient<S: ToString>(names: impl IntoIterator<Item = S>) -> Servers {
     Servers::new(names).answering_within(PATIENCE)
 }
 
-const DISPERSION: u64 = 9_994_507 + 954;
-
-const PRECISION: u8 = (-20i8).to_be_bytes()[0];
-
-fn reads_ahead(clock: &impl Clock, ahead: u64) -> TestResult {
-    let before = wall()? + ahead * SECOND;
+fn reads_the_hosts_time(clock: &impl Clock) -> TestResult {
+    let before = wall()?;
     let now = clock.now()?;
-    let after = wall()? + ahead * SECOND;
+    let after = wall()?;
     assert!(now.earliest.0 <= after && before <= now.latest.0, "{now:?}");
     let width = now.width();
     assert!(width >= 2 * DISPERSION, "{width}");
@@ -244,16 +212,16 @@ fn a_manual_fault_ends_a_wait_and_every_reading() {
 
 #[test]
 fn an_ntp_clock_reads_the_servers_time() -> TestResult {
-    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![3])?))?;
-    reads_ahead(&clock, 3)?;
+    let clock = primed(patient(trio("127.0.0.1:0", vec![3])?))?;
+    assert_eq!(clock.now()?, around(START + 3 * SECOND));
     Ok(())
 }
 
 #[test]
 fn an_ntp_clock_reaches_a_server_over_ipv6() -> TestResult {
     if UdpSocket::bind("[::1]:0").is_ok() {
-        let clock = NtpClock::prime(patient(trio("[::1]:0", vec![0])?))?;
-        reads_ahead(&clock, 0)?;
+        let clock = primed(patient(trio("[::1]:0", vec![0])?))?;
+        assert_eq!(clock.now()?, around(START));
     }
     Ok(())
 }
@@ -266,7 +234,7 @@ fn servers_that_disagree_fail_the_sync() -> TestResult {
         server("127.0.0.1:0", vec![200])?,
     ];
     assert!(matches!(
-        NtpClock::prime(patient(servers)),
+        primed(patient(servers)),
         Err(ClockError::Disagree)
     ));
     Ok(())
@@ -275,10 +243,10 @@ fn servers_that_disagree_fail_the_sync() -> TestResult {
 #[test]
 fn a_server_that_doesnt_answer_is_skipped() -> TestResult {
     let (_socket, quiet) = silent()?;
-    let clock = NtpClock::prime(patient(
+    let clock = primed(patient(
         [vec![quiet], trio("127.0.0.1:0", vec![2])?].concat(),
     ))?;
-    reads_ahead(&clock, 2)?;
+    assert_eq!(clock.now()?, around(START + 2 * SECOND));
     Ok(())
 }
 
@@ -286,12 +254,12 @@ fn a_server_that_doesnt_answer_is_skipped() -> TestResult {
 fn a_sync_with_no_answer_fails() -> TestResult {
     let (_socket, quiet) = silent()?;
     assert!(matches!(
-        NtpClock::prime(Servers::new([quiet])),
+        primed(Servers::new([quiet])),
         Err(ClockError::Io(_))
     ));
     let none: [&str; 0] = [];
     assert!(matches!(
-        NtpClock::prime(Servers::new(none)),
+        primed(Servers::new(none)),
         Err(ClockError::NoServers)
     ));
     Ok(())
@@ -299,37 +267,43 @@ fn a_sync_with_no_answer_fails() -> TestResult {
 
 #[test]
 fn a_resync_adds_to_the_window_and_a_failed_one_keeps_it() -> TestResult {
-    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![3, 3])?))?;
-    reads_ahead(&clock, 3)?;
+    let clock = primed(patient(trio("127.0.0.1:0", vec![3, 3])?))?;
+    assert_eq!(clock.now()?, around(START + 3 * SECOND));
     clock.resync()?;
-    reads_ahead(&clock, 3)?;
+    assert_eq!(clock.now()?, around(START + 3 * SECOND));
     assert!(matches!(clock.resync(), Err(ClockError::Io(_))));
-    reads_ahead(&clock, 3)?;
+    assert_eq!(clock.now()?, around(START + 3 * SECOND));
     Ok(())
 }
 
 #[test]
 fn a_resync_that_disagrees_is_a_drift_until_one_that_agrees() -> TestResult {
-    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50, 50])?))?;
-    reads_ahead(&clock, 0)?;
+    let (time, clock) = driven_by(vec![0, 50, 50])?;
+    assert_eq!(clock.now()?, around(START));
+    time.advance(Duration::from_secs(1));
     assert!(matches!(
         clock.resync(),
         Err(ClockError::Fault(ClockFault::Drifted))
     ));
     assert_eq!(clock.now(), Err(ClockFault::Drifted));
+    time.advance(Duration::from_secs(1));
     assert!(matches!(
         clock.resync(),
         Err(ClockError::Fault(ClockFault::Drifted))
     ));
-    reads_ahead(&clock, 50)?;
+    assert_eq!(clock.now()?, around(START + 52 * SECOND));
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_ntp_clock_waits_until_earliest_passes() -> TestResult {
-    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0])?))?;
+    let (time, clock) = driven(1)?;
     let stamped = clock.now()?;
-    timeout(Duration::from_secs(5), clock.wait(stamped.latest)).await??;
+    let wait = clock.wait(stamped.latest);
+    tokio::pin!(wait);
+    assert!(timeout(Duration::ZERO, &mut wait).await.is_err());
+    time.advance(Duration::from_nanos(stamped.width()) + Duration::from_millis(1));
+    timeout(Duration::from_secs(5), wait).await??;
     assert!(clock.now()?.earliest > stamped.latest);
     Ok(())
 }
@@ -372,7 +346,7 @@ fn a_cross_check_without_ntp_fails_at_construction() -> TestResult {
 fn a_system_clock_over_ntp_refreshes_with_a_new_sample() -> TestResult {
     let ntp = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
     let clock = SystemClock::Ntp(ntp);
-    reads_ahead(&clock, 0)?;
+    reads_the_hosts_time(&clock)?;
     // The new sample is 50 s off the first, so the refresh reports a drift.
     assert!(matches!(
         clock.refresh(),
@@ -404,18 +378,17 @@ fn a_system_clock_refresh_keeps_it_reading() -> TestResult {
 
 #[test]
 fn an_ntp_clock_reads_its_time_source() -> TestResult {
-    let start = wall()?;
-    let time = Arc::new(ManualTime::new(start));
+    let time = time();
     let clock = NtpClock::prime_with(patient(trio("127.0.0.1:0", vec![3])?), time.clone())?;
     let reading = |clock: &NtpClock<Arc<ManualTime>>| -> TestResult<u64> {
         let now = clock.now()?;
         Ok((now.earliest.0 + now.latest.0) / 2)
     };
-    assert!(reading(&clock)?.abs_diff(start + 3 * SECOND) <= 1);
+    assert!(reading(&clock)?.abs_diff(START + 3 * SECOND) <= 1);
     let now = clock.now()?;
     assert_eq!(now.width(), 2 * DISPERSION + 2);
     time.advance(Duration::from_secs(1));
-    assert!(reading(&clock)?.abs_diff(start + 4 * SECOND) <= 1);
+    assert!(reading(&clock)?.abs_diff(START + 4 * SECOND) <= 1);
     Ok(())
 }
 
@@ -434,7 +407,7 @@ fn a_small_step_either_way_widens_the_reading_by_its_size() -> TestResult {
 
 fn resynced_half_a_second_behind()
 -> TestResult<(Arc<ManualTime>, NtpClock<Arc<ManualTime>>, Reading)> {
-    let time = Arc::new(ManualTime::new(wall()?));
+    let time = time();
     let answers = vec![Answer::Ahead(0), Answer::Off(-500_000_000)];
     let clock = NtpClock::prime_with(patient(counting_trio(answers)?), time.clone())?;
     let before = clock.now()?;
@@ -459,7 +432,7 @@ fn a_status_reports_a_regressed_clock_without_counting_or_latching_it() -> TestR
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_wait_on_a_regressed_clock_ends_with_the_fault() -> TestResult {
     let (_, clock, before) = resynced_half_a_second_behind()?;
     let waited = timeout(Duration::from_secs(1), clock.wait(before.latest)).await?;
@@ -472,8 +445,12 @@ async fn a_wait_on_a_regressed_clock_ends_with_the_fault() -> TestResult {
 }
 
 fn driven(answers: usize) -> TestResult<(Arc<ManualTime>, NtpClock<Arc<ManualTime>>)> {
-    let time = Arc::new(ManualTime::new(wall()?));
-    let servers = trio("127.0.0.1:0", vec![0; answers])?;
+    driven_by(vec![0; answers])
+}
+
+fn driven_by(ahead: Vec<u32>) -> TestResult<(Arc<ManualTime>, NtpClock<Arc<ManualTime>>)> {
+    let time = time();
+    let servers = trio("127.0.0.1:0", ahead)?;
     let clock = NtpClock::prime_with(patient(servers), time.clone())?;
     Ok((time, clock))
 }
@@ -521,7 +498,7 @@ fn a_failed_resync_leaves_the_bound_growing_from_each_sample() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_long_outage_refuses_waits_instead_of_hanging_them() -> TestResult {
     let (time, clock) = driven(1)?;
     let stamped = clock.now()?;
@@ -534,7 +511,7 @@ async fn a_long_outage_refuses_waits_instead_of_hanging_them() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_wait_across_a_suspend_faults_only_if_it_reads_before_a_sync() -> TestResult {
     for synced in [false, true] {
         let (time, clock) = driven(2)?;
@@ -560,8 +537,8 @@ fn a_falseticker_is_outvoted_and_named() -> TestResult {
     let honest = counting_trio(vec![Answer::Ahead(0)])?;
     let (wrong, _) = counting(vec![Answer::Ahead(100)])?;
     let servers: Vec<_> = honest.into_iter().chain([wrong]).collect();
-    let clock = NtpClock::prime(patient(servers))?;
-    reads_ahead(&clock, 0)?;
+    let clock = primed(patient(servers))?;
+    assert_eq!(clock.now()?, around(START));
     assert_eq!(clock.last_sync().falsetickers, vec![wrong.to_string()]);
     Ok(())
 }
@@ -573,7 +550,7 @@ fn two_wrong_servers_of_four_fail_the_sync() -> TestResult {
         .map(|ahead| Ok(counting(vec![Answer::Ahead(ahead)])?.0))
         .collect::<TestResult<Vec<_>>>()?;
     assert!(matches!(
-        NtpClock::prime(patient(servers)),
+        primed(patient(servers)),
         Err(ClockError::Disagree)
     ));
     Ok(())
@@ -581,15 +558,15 @@ fn two_wrong_servers_of_four_fail_the_sync() -> TestResult {
 
 #[test]
 fn a_sync_asks_every_server_at_once() -> TestResult {
-    let clock = NtpClock::prime(patient(gathered()?))?;
+    let clock = primed(patient(gathered()?))?;
     assert!(clock.last_sync().unanswered.is_empty());
-    reads_ahead(&clock, 0)?;
+    assert_eq!(clock.now()?, around(START));
     Ok(())
 }
 
 #[test]
 fn a_rate_kiss_holds_the_server_off_for_twice_the_poll() -> TestResult {
-    let time = Arc::new(ManualTime::new(wall()?));
+    let time = time();
     let (kisser, kissed) = counting(vec![
         Answer::Kiss(b"RATE"),
         Answer::Ahead(0),
@@ -625,7 +602,7 @@ fn a_rate_kiss_holds_the_server_off_for_twice_the_poll() -> TestResult {
 
 #[test]
 fn a_deny_kiss_holds_the_server_for_1024_seconds() -> TestResult {
-    let time = Arc::new(ManualTime::new(wall()?));
+    let time = time();
     let (denier, denied) = counting(vec![Answer::Kiss(b"DENY"), Answer::Ahead(0)])?;
     let honest = counting_trio(vec![Answer::Ahead(0); 3])?;
     let servers = [vec![denier], honest.to_vec()].concat();
@@ -643,7 +620,7 @@ fn a_deny_kiss_holds_the_server_for_1024_seconds() -> TestResult {
     assert!(clock.last_sync().denied.is_empty());
     let (alone, _) = counting(vec![Answer::Kiss(b"DENY")])?;
     assert!(matches!(
-        NtpClock::prime(patient([alone])),
+        primed(patient([alone])),
         Err(ClockError::Kiss(code)) if &code == b"DENY"
     ));
     Ok(())
@@ -651,7 +628,7 @@ fn a_deny_kiss_holds_the_server_for_1024_seconds() -> TestResult {
 
 #[test]
 fn kisses_that_would_break_quorum_are_overridden() -> TestResult {
-    let time = Arc::new(ManualTime::new(wall()?));
+    let time = time();
     let servers = counting_trio(vec![
         Answer::Ahead(0),
         Answer::Kiss(b"DENY"),
@@ -668,7 +645,7 @@ fn kisses_that_would_break_quorum_are_overridden() -> TestResult {
 
 #[test]
 fn only_as_many_kisses_as_quorum_needs_are_overridden_soonest_first() -> TestResult {
-    let time = Arc::new(ManualTime::new(wall()?));
+    let time = time();
     let (first, _) = counting(vec![Answer::Kiss(b"RATE"), Answer::Ahead(0)])?;
     let (second, asked_second) = counting(vec![Answer::Ahead(0), Answer::Kiss(b"RATE")])?;
     let honest = [
@@ -690,7 +667,7 @@ fn only_as_many_kisses_as_quorum_needs_are_overridden_soonest_first() -> TestRes
 
 #[test]
 fn a_kiss_that_leaves_quorum_is_honored() -> TestResult {
-    let time = Arc::new(ManualTime::new(wall()?));
+    let time = time();
     let (kisser, kissed) = counting(vec![Answer::Kiss(b"RATE")])?;
     let honest = counting_trio(vec![Answer::Ahead(0); 2])?;
     let servers = [vec![kisser], honest.to_vec()].concat();
@@ -717,7 +694,7 @@ fn a_name_is_resolved_again_on_every_sync() -> TestResult {
             }])
         },
     );
-    let clock = NtpClock::prime(servers)?;
+    let clock = primed(servers)?;
     *address.lock() = second;
     clock.resync()?;
     assert_eq!((asked(&asked_first), asked(&asked_second)), (1, 1));
@@ -727,7 +704,7 @@ fn a_name_is_resolved_again_on_every_sync() -> TestResult {
 #[test]
 fn a_failed_resync_reports_what_it_found() -> TestResult {
     let servers = counting_trio(vec![Answer::Ahead(0)])?;
-    let clock = NtpClock::prime(patient(servers))?;
+    let clock = primed(patient(servers))?;
     assert!(clock.last_sync().unanswered.is_empty());
     assert!(matches!(clock.resync(), Err(ClockError::Io(_))));
     let names: Vec<_> = servers.iter().map(SocketAddr::to_string).collect();
@@ -743,7 +720,7 @@ fn a_leap_second_a_server_announces_is_noted() -> TestResult {
         (2, vec![Leap::Delete]),
     ] {
         let servers = counting_trio(vec![Answer::Leap(indicator)])?;
-        let clock = NtpClock::prime(patient(servers))?;
+        let clock = primed(patient(servers))?;
         assert_eq!(clock.last_sync().leaps, leaps);
     }
     Ok(())
@@ -756,21 +733,22 @@ fn a_leap_one_agreeing_server_announces_is_heeded_over_a_silent_majority() -> Te
         counting(vec![Answer::Ahead(0)])?.0,
         counting(vec![Answer::Ahead(0)])?.0,
     ];
-    let clock = NtpClock::prime(patient(servers))?;
+    let clock = primed(patient(servers))?;
     assert_eq!(clock.last_sync().leaps, [Leap::Insert]);
     let servers = [
         counting(vec![Answer::Leap(2)])?.0,
         counting(vec![Answer::Leap(1)])?.0,
         counting(vec![Answer::Leap(2)])?.0,
     ];
-    let clock = NtpClock::prime(patient(servers))?;
+    let clock = primed(patient(servers))?;
     assert_eq!(clock.last_sync().leaps, [Leap::Insert, Leap::Delete]);
     Ok(())
 }
 
 #[test]
 fn a_refresh_takes_a_sample_from_the_servers() -> TestResult {
-    let ntp = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
+    let (time, ntp) = driven_by(vec![0, 50])?;
+    time.advance(Duration::from_secs(1));
     assert!(matches!(
         Refresh::refresh(&ntp),
         Err(ClockError::Fault(ClockFault::Drifted))
@@ -788,8 +766,8 @@ fn a_refresh_takes_a_sample_from_the_servers() -> TestResult {
 fn two_of_three_agreeing_servers_pass_the_sync() -> TestResult {
     let honest = counting_trio(vec![Answer::Ahead(0)])?;
     let (wrong, _) = counting(vec![Answer::Ahead(100)])?;
-    let clock = NtpClock::prime(patient([honest[0], honest[1], wrong]))?;
-    reads_ahead(&clock, 0)?;
+    let clock = primed(patient([honest[0], honest[1], wrong]))?;
+    assert_eq!(clock.now()?, around(START));
     assert_eq!(clock.last_sync().falsetickers, vec![wrong.to_string()]);
     Ok(())
 }
@@ -803,13 +781,13 @@ fn fewer_than_three_answers_fail_the_sync_and_are_reported() -> TestResult {
         counting(vec![Answer::Ahead(0)])?.0,
     ];
     assert!(matches!(
-        NtpClock::prime(patient(two)),
+        primed(patient(two)),
         Err(ClockError::TooFewAnswers { answered: 2 })
     ));
     let staying = counting_trio(vec![Answer::Ahead(0); 2])?;
     let (leaving, _) = counting(vec![Answer::Ahead(0)])?;
     let servers = [staying[0], staying[1], leaving, unreachable];
-    let clock = NtpClock::prime(patient(servers))?;
+    let clock = primed(patient(servers))?;
     let before = clock.now()?;
     assert!(matches!(
         clock.resync(),
@@ -820,7 +798,7 @@ fn fewer_than_three_answers_fail_the_sync_and_are_reported() -> TestResult {
         vec![leaving.to_string(), unreachable.to_string()]
     );
     let after = clock.now()?;
-    assert!(after.width() >= before.width());
+    assert_eq!(after, before);
     assert_eq!(
         ClockError::TooFewAnswers { answered: 2 }.to_string(),
         "2 of the NTP servers answered; a sync needs 3"
@@ -860,7 +838,8 @@ fn a_status_reports_the_clock_without_counting_or_disturbing_it() -> TestResult 
 
 #[test]
 fn a_drift_found_by_a_resync_is_counted() -> TestResult {
-    let clock = NtpClock::prime(patient(trio("127.0.0.1:0", vec![0, 50])?))?;
+    let (time, clock) = driven_by(vec![0, 50])?;
+    time.advance(Duration::from_secs(1));
     assert!(clock.resync().is_err());
     let status = clock.status();
     assert_eq!((status.faults.drifted, status.failed_syncs), (1, 0));
@@ -888,7 +867,7 @@ fn an_address_that_refuses_gives_way_to_the_next() -> TestResult {
     let names = ["a.test:123", "b.test:123", "c.test:123"];
     let servers =
         patient(names).resolving_with(move |name: &str| Ok(vec![refusing, pick(&good, name)]));
-    let clock = NtpClock::prime(servers)?;
+    let clock = primed(servers)?;
     assert!(clock.last_sync().unanswered.is_empty());
     Ok(())
 }
@@ -908,7 +887,7 @@ fn a_slow_resolver_leaves_its_server_unanswered_in_time() -> TestResult {
         }
         Ok(vec![pick(&good, name)])
     });
-    let clock = NtpClock::prime(servers)?;
+    let clock = primed(servers)?;
     assert!(!finished.load(Ordering::SeqCst));
     assert_eq!(
         clock.last_sync().unanswered,
@@ -925,7 +904,7 @@ fn a_silent_address_gives_the_next_its_share_of_the_time() -> TestResult {
     let names = ["a.test:123", "b.test:123", "c.test:123"];
     let servers = patient(names)
         .resolving_with(move |name: &str| Ok(vec![silent_address, pick(&good, name)]));
-    let clock = NtpClock::prime(servers)?;
+    let clock = primed(servers)?;
     assert!(clock.last_sync().unanswered.is_empty());
     Ok(())
 }
@@ -967,28 +946,24 @@ fn straying() -> TestResult<SocketAddr> {
 #[test]
 fn stray_datagrams_before_a_reply_are_skipped() -> TestResult {
     let servers = (0..3).map(|_| straying()).collect::<TestResult<Vec<_>>>()?;
-    let clock = NtpClock::prime(patient(servers))?;
+    let clock = primed(patient(servers))?;
     assert!(clock.last_sync().unanswered.is_empty());
-    reads_ahead(&clock, 0)?;
+    assert_eq!(clock.now()?, around(START));
     Ok(())
 }
 
-fn stepping(
-    time: Arc<ManualTime>,
-    by: i64,
-    others: Vec<Arc<AtomicUsize>>,
+fn answering_after(
+    asked: Arc<Barrier>,
+    step: impl FnOnce() + Send + 'static,
 ) -> TestResult<SocketAddr> {
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     let address = socket.local_addr()?;
     background(move || {
         let mut request = [0; 48];
         let (_, client) = socket.recv_from(&mut request)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while others.iter().any(|count| asked(count) == 0) && Instant::now() < deadline {
-            thread::yield_now();
-        }
-        time.step(by);
-        let _ = socket.send_to(&reply(&request, Answer::Ahead(0)), client);
+        asked.wait();
+        step();
+        socket.send_to(&reply(&request, Answer::Ahead(0)), client)?;
         Ok(())
     });
     Ok(address)
@@ -997,17 +972,19 @@ fn stepping(
 #[test]
 fn a_step_during_a_sync_moves_actual_time_with_the_unslewed_clock() -> TestResult {
     for by in [50_000_000, -50_000_000] {
-        let actual = wall()?;
-        let time = Arc::new(ManualTime::new(actual));
-        let (first, first_asked) = counting(vec![Answer::Ahead(0)])?;
-        let (second, second_asked) = counting(vec![Answer::Ahead(0)])?;
-        let third = stepping(time.clone(), by, vec![first_asked, second_asked])?;
-        let servers = vec![first, second, third];
+        let time = time();
+        let asked = Arc::new(Barrier::new(3));
+        let stepped = time.clone();
+        let servers = vec![
+            answering_after(asked.clone(), || {})?,
+            answering_after(asked.clone(), || {})?,
+            answering_after(asked, move || stepped.step(by))?,
+        ];
         let clock = NtpClock::prime_with(patient(servers), time.clone())?;
-        assert_eq!(time.wall(), actual.wrapping_add_signed(by));
+        assert_eq!(time.wall(), START.wrapping_add_signed(by));
         let now = clock.now()?;
         assert!(
-            now.earliest.0 <= actual && actual <= now.latest.0,
+            now.earliest.0 <= START && START <= now.latest.0,
             "{by}: {now:?}"
         );
         assert!(now.width() <= 2 * DISPERSION + 2, "{by}: {now:?}");
@@ -1045,7 +1022,6 @@ fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestRes
 // clock, far past the drift limit, so samples must age on a clock it leaves
 // alone.
 struct Slewed {
-    start: u64,
     time: Arc<ManualTime>,
     clock: NtpClock<Arc<ManualTime>>,
 }
@@ -1054,12 +1030,11 @@ impl Slewed {
     /// Synced while the system clock is `error` ns ahead of actual time, with
     /// servers that find it `later` ns ahead at each resync.
     fn synced(error: i64, later: &[i64]) -> TestResult<Self> {
-        let start = wall()?;
-        let time = Arc::new(ManualTime::new(start.saturating_add_signed(error)));
+        let time = Arc::new(ManualTime::new(START.saturating_add_signed(error)));
         let errors = std::iter::once(error).chain(later.iter().copied());
         let answers = errors.map(|error| Answer::Off(-error)).collect();
         let clock = NtpClock::prime_with(patient(counting_trio(answers)?), time.clone())?;
-        Ok(Self { start, time, clock })
+        Ok(Self { time, clock })
     }
 
     fn pass(&self, actual: u64, ppm: i64) -> TestResult {
@@ -1071,7 +1046,7 @@ impl Slewed {
 
     fn holds(&self) -> TestResult {
         let reading = self.clock.now()?;
-        let actual = self.start + self.time.unslewed();
+        let actual = START + self.time.unslewed();
         assert!(
             reading.earliest.0 <= actual && actual <= reading.latest.0,
             "{actual} not in {reading:?}"
@@ -1149,5 +1124,356 @@ fn a_clock_measured_past_the_drift_limit_counts_each_faulting_read() -> TestResu
         measured.is_some_and(|(_, high)| high < -500_000),
         "{measured:?}"
     );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Back {
+    monotonic: u64,
+    unslewed: u64,
+    awake: u64,
+}
+
+// A source that breaks its promise: its clocks fall behind a `ManualTime` by
+// what a test sets, at once or once it has been read some more times.
+struct Backing {
+    time: ManualTime,
+    now: Mutex<Back>,
+    due: Mutex<Vec<(usize, Back)>>,
+    reads: AtomicUsize,
+}
+
+impl Backing {
+    fn new() -> Arc<Self> {
+        let up = Duration::from_secs(10);
+        let time = ManualTime::new(START - 10 * SECOND);
+        time.advance(up);
+        Arc::new(Self {
+            time,
+            now: Mutex::default(),
+            due: Mutex::default(),
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, back: Back) {
+        *self.now.lock() = back;
+    }
+
+    fn set_after(&self, reads: usize, back: Back) {
+        let at = self.reads.load(Ordering::SeqCst) + reads;
+        self.due.lock().push((at, back));
+    }
+
+    fn read(&self) -> Back {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        let mut due = self.due.lock();
+        let mut now = self.now.lock();
+        due.retain(|&(at, back)| {
+            if read >= at {
+                *now = back;
+            }
+            read < at
+        });
+        *now
+    }
+}
+
+impl TimeSource for Backing {
+    fn wall(&self) -> u64 {
+        self.read();
+        self.time.wall()
+    }
+
+    fn monotonic(&self) -> u64 {
+        let back = self.read().monotonic;
+        TimeSource::monotonic(&self.time) - back
+    }
+
+    fn unslewed(&self) -> u64 {
+        let back = self.read().unslewed;
+        TimeSource::unslewed(&self.time) - back
+    }
+
+    fn awake(&self) -> u64 {
+        let back = self.read().awake;
+        TimeSource::awake(&self.time) - back
+    }
+}
+
+fn backed() -> TestResult<(Arc<Backing>, NtpClock<Arc<Backing>>)> {
+    let source = Backing::new();
+    let servers = counting_trio(vec![Answer::Ahead(0); 3])?;
+    let clock = NtpClock::prime_with(patient(servers), source.clone())?;
+    Ok((source, clock))
+}
+
+fn backed_in_flight(back: Back) -> TestResult<(Arc<Backing>, NtpClock<Arc<Backing>>)> {
+    const DELAY: u64 = 10_000_000;
+    let source = Backing::new();
+    let asked = Arc::new(Barrier::new(3));
+    let servers = (0..3)
+        .map(|server| {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            let address = socket.local_addr()?;
+            let (asked, source) = (asked.clone(), source.clone());
+            background(move || {
+                for resyncing in [false, true] {
+                    let mut request = [0; 48];
+                    let (_, client) = socket.recv_from(&mut request)?;
+                    let mut half = 0;
+                    if resyncing {
+                        asked.wait();
+                        if server == 0 {
+                            source.time.advance(Duration::from_nanos(DELAY));
+                            source.set(back);
+                        }
+                        asked.wait();
+                        half = DELAY.cast_signed() / 2;
+                    }
+                    socket.send_to(&reply(&request, Answer::Off(half)), client)?;
+                }
+                Ok(())
+            });
+            Ok(address)
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    let clock = NtpClock::prime_with(patient(servers), source.clone())?;
+    Ok((source, clock))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gone {
+    Monotonic,
+    Unslewed,
+    Awake,
+    All,
+}
+
+impl Gone {
+    fn back(self, by: u64) -> Back {
+        let only = |gone| {
+            if self == gone || self == Self::All {
+                by
+            } else {
+                0
+            }
+        };
+        Back {
+            monotonic: only(Self::Monotonic),
+            unslewed: only(Self::Unslewed),
+            awake: only(Self::Awake),
+        }
+    }
+
+    fn moves_suspended(self) -> bool {
+        matches!(self, Self::Monotonic | Self::Awake)
+    }
+}
+
+const MOMENT_READS: usize = 6;
+
+// A sync reads the schedule's time and a moment, then each query two moments,
+// then one more moment.
+const SYNC_READS: usize = 1 + MOMENT_READS + 3 * 2 * MOMENT_READS + MOMENT_READS;
+
+const BACKS: [u64; 3] = [5_000, 20_000_000, 2 * SECOND];
+
+const GONE: [Gone; 4] = [Gone::Monotonic, Gone::Unslewed, Gone::Awake, Gone::All];
+
+fn every_way_back(mut case: impl FnMut(Gone, u64) -> TestResult) -> TestResult {
+    for gone in GONE {
+        for by in BACKS {
+            case(gone, by)?;
+        }
+    }
+    Ok(())
+}
+
+struct Served<'s> {
+    source: &'s Backing,
+    by: u64,
+    earliest: Nanos,
+}
+
+impl<'s> Served<'s> {
+    fn new(source: &'s Backing, by: u64) -> Self {
+        Self {
+            source,
+            by,
+            earliest: Nanos(0),
+        }
+    }
+
+    fn read(&mut self, clock: &NtpClock<Arc<Backing>>) -> Result<(), ClockFault> {
+        let reading = clock.now()?;
+        let actual = self.source.time.wall();
+        assert!(
+            reading.earliest.0 <= actual + self.by && actual <= reading.latest.0 + self.by,
+            "{actual} is more than {} from {reading:?}",
+            self.by
+        );
+        assert!(
+            reading.earliest >= self.earliest,
+            "{reading:?} {:?}",
+            self.earliest
+        );
+        self.earliest = reading.earliest;
+        Ok(())
+    }
+}
+
+fn synced(clock: &NtpClock<Arc<Backing>>) -> Result<(), ClockFault> {
+    match clock.resync() {
+        Err(ClockError::Fault(fault)) => Err(fault),
+        other => {
+            assert!(other.is_ok(), "{other:?}");
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn a_source_going_back_within_a_moment_never_passes_the_bounds() -> TestResult {
+    every_way_back(|gone, by| {
+        for read in 0..MOMENT_READS {
+            for recovers in [false, true] {
+                let (source, clock) = backed()?;
+                let mut served = Served::new(&source, by);
+                source.time.advance(Duration::from_secs(1));
+                assert_eq!(served.read(&clock), Ok(()));
+                source.set_after(read, gone.back(by));
+                if recovers {
+                    source.set_after(read + 1, Back::default());
+                }
+                let during = served.read(&clock);
+                source.set(Back::default());
+                let after = served.read(&clock);
+                assert_eq!(after, Ok(()), "{gone:?} {by} {read} {during:?}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_source_gone_back_since_the_sample_faults_or_stays_within_that() -> TestResult {
+    every_way_back(|gone, by| {
+        for read_before in [false, true] {
+            let (source, clock) = backed()?;
+            let mut served = Served::new(&source, by);
+            source.time.advance(Duration::from_secs(1));
+            if read_before {
+                assert_eq!(served.read(&clock), Ok(()));
+            }
+            source.set(gone.back(by));
+            let during = served.read(&clock);
+            let expected = match gone {
+                // A suspend that didn't happen, however small the step.
+                _ if gone.moves_suspended() => Some(ClockFault::Unsynchronized),
+                Gone::All if by > 10_000_000 => Some(ClockFault::Jumped {
+                    by: by.min(SECOND).cast_signed(),
+                }),
+                Gone::Unslewed if by > SECOND && read_before => {
+                    Some(ClockFault::Regressed { by: 999_499_749 })
+                }
+                _ => None,
+            };
+            assert_eq!(during.err(), expected, "{gone:?} {by} {read_before}");
+            source.set(Back::default());
+            assert_eq!(served.read(&clock), Ok(()), "{gone:?} {by}");
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum During {
+    AfterAskedAt,
+    InFlight,
+    BeforeAt,
+}
+
+#[test]
+fn a_source_going_back_during_a_sync_faults_or_stays_within_that() -> TestResult {
+    every_way_back(|gone, by| {
+        for during in [During::AfterAskedAt, During::InFlight, During::BeforeAt] {
+            let back = gone.back(by);
+            let (source, clock) = match during {
+                During::InFlight => backed_in_flight(back)?,
+                _ => backed()?,
+            };
+            let mut served = Served::new(&source, by);
+            source.time.advance(Duration::from_secs(64));
+            assert_eq!(served.read(&clock), Ok(()));
+            match during {
+                During::AfterAskedAt => source.set_after(1 + MOMENT_READS, back),
+                During::BeforeAt => source.set_after(SYNC_READS - MOMENT_READS, back),
+                During::InFlight => {}
+            }
+            let expected = match gone {
+                _ if gone.moves_suspended() => Err(ClockFault::Unsynchronized),
+                Gone::Unslewed if by > SECOND => Err(ClockFault::Drifted),
+                _ => Ok(()),
+            };
+            let before = source.reads.load(Ordering::SeqCst);
+            assert_eq!(synced(&clock), expected, "{gone:?} {by} {during:?}");
+            let reads = source.reads.load(Ordering::SeqCst) - before;
+            assert_eq!(reads, SYNC_READS, "{gone:?} {by} {during:?}");
+            assert_eq!(served.read(&clock), expected, "{gone:?} {by} {during:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_source_gone_back_between_syncs_faults_or_stays_within_that() -> TestResult {
+    every_way_back(|gone, by| {
+        for gap in [1, 64] {
+            let (source, clock) = backed()?;
+            let mut served = Served::new(&source, by);
+            source.time.advance(Duration::from_secs(gap));
+            source.set(gone.back(by));
+            let drifted = gone == Gone::Unslewed && by > SECOND;
+            let expected = if drifted {
+                Err(ClockFault::Drifted)
+            } else {
+                Ok(())
+            };
+            assert_eq!(synced(&clock), expected, "{gone:?} {by} {gap}");
+            let during = served.read(&clock);
+            // After a short gap the one drifted pair can't be measured.
+            if !drifted || gap == 1 {
+                assert_eq!(during, Ok(()), "{gone:?} {by} {gap}");
+            }
+            source.set(Back::default());
+            let after = served.read(&clock).err();
+            let expected = match gone {
+                _ if gone.moves_suspended() => Some(ClockFault::Unsynchronized),
+                Gone::All if by > 10_000_000 => Some(ClockFault::Jumped {
+                    by: -by.cast_signed(),
+                }),
+                Gone::Unslewed if drifted && gap > 1 => Some(ClockFault::Drifted),
+                _ => None,
+            };
+            assert_eq!(after, expected, "{gone:?} {by} {gap}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "fails: a source whose unslewed clock goes back is trusted, #97"]
+fn a_reading_holds_actual_time_when_the_unslewed_clock_goes_back() -> TestResult {
+    let (source, clock) = backed()?;
+    source.time.advance(Duration::from_secs(1));
+    source.set(Gone::Unslewed.back(20_000_000));
+    if let Ok(reading) = clock.now() {
+        let actual = source.time.wall();
+        assert!(
+            reading.earliest.0 <= actual && actual <= reading.latest.0,
+            "{actual} not in {reading:?}"
+        );
+    }
     Ok(())
 }
