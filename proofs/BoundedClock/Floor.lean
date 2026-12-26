@@ -6,14 +6,13 @@ import BoundedClock.Wait
 `Floor` in `wall.rs` raises each raw reading's `earliest` to the highest it
 has served, under the lock the raw reading's clock sample is taken under. A
 raw reading that ends short of the floor faults, and the floor then stays
-faulted until a raw `earliest` reaches it. `NtpClock` resets it when it
-clears an inserted leap.
+faulted until a raw `earliest` reaches it. Nothing resets it.
 
 A history is what one clock does under its lock, in order: each raw reading,
-with the instant its sample was taken, and each reset. G7 rests on nothing
-but the history having no reset. G2 rests on every raw reading since the last
-reset having held actual time, so a wrong `earliest` that stays short of
-later `latest`s is served on, as `wrong_earliest_is_carried` shows.
+with the instant its sample was taken. G7 rests on nothing else. G2 rests on
+every raw reading having held actual time, so a wrong `earliest` that stays
+short of later `latest`s is served on, as `wrong_earliest_is_carried`
+shows.
 -/
 
 namespace BoundedClock.Floor
@@ -115,107 +114,89 @@ theorem hold_floor (f : Floor) (raw : Span) : f.earliest ≤ (hold f raw).1.earl
     omega
   · exact Nat.le_refl _
 
-inductive Event where
-  | read (raw : Span) (point : Nat)
-  | reset
-  deriving DecidableEq
+/-- A raw reading and the instant its sample was taken. -/
+abbrev Read := Span × Nat
 
-def step (f : Floor) : Event → Floor
-  | .read raw _ => (hold f raw).1
-  | .reset => start
+def after (f : Floor) (es : List Read) : Floor := es.foldl (fun f e => (hold f e.1).1) f
 
-def after (f : Floor) (es : List Event) : Floor := es.foldl step f
-
-theorem floor_never_falls {es : List Event} (f : Floor) (none : Event.reset ∉ es) :
-    f.earliest ≤ (after f es).earliest := by
+theorem floor_never_falls (es : List Read) (f : Floor) : f.earliest ≤ (after f es).earliest := by
   induction es generalizing f with
   | nil => exact Nat.le_refl _
-  | cons e rest ih =>
-    have tail := ih (step f e) fun h => none (List.mem_cons_of_mem _ h)
-    cases e with
-    | read raw p => exact Nat.le_trans (hold_floor f raw) tail
-    | reset => exact absurd List.mem_cons_self none
+  | cons e rest ih => exact Nat.le_trans (hold_floor f e.1) (ih _)
 
-/-- G7's core: with no reset between them, a later served `earliest` is at
-least an earlier one, whatever the raw readings were. -/
-theorem earliest_never_falls {f : Floor} {raw₁ raw₂ r₁ r₂ : Span} {mid : List Event}
-    (none : Event.reset ∉ mid) (h₁ : (hold f raw₁).2 = .ok r₁)
+/-- G7's core: a later served `earliest` is at least an earlier one, whatever
+the raw readings were. -/
+theorem earliest_never_falls {f : Floor} {raw₁ raw₂ r₁ r₂ : Span} {mid : List Read}
+    (h₁ : (hold f raw₁).2 = .ok r₁)
     (h₂ : (hold (after (hold f raw₁).1 mid) raw₂).2 = .ok r₂) : r₁.earliest ≤ r₂.earliest := by
-  have floor := floor_never_falls (hold f raw₁).1 none
+  have floor := floor_never_falls mid (hold f raw₁).1
   rw [(hold_ok h₁).2] at floor h₂
   rw [(peek_ok (hold_ok h₂).1).2]
   exact Nat.le_trans floor (Nat.le_max_right _ _)
 
-/-- Every raw reading holds actual time at its instant, and actual time
-doesn't go back from one to the next, but across a reset. `last` is actual
-time at the latest reading since a reset. -/
-def Honest (τ : Nat → Nat) : Nat → List Event → Prop
+/-- Every raw reading holds actual time at its instant, the instants are in
+order, and actual time never again goes back before a reading's `earliest`:
+true of a timescale that never goes back, and across a UTC leap by
+`Across.earliest_stays_behind`. -/
+def Honest (τ : Nat → Nat) : Nat → List Read → Prop
   | _, [] => True
-  | last, .read raw p :: rest => raw.Brackets (τ p) ∧ last ≤ τ p ∧ Honest τ (τ p) rest
-  | _, .reset :: rest => Honest τ 0 rest
+  | last, (raw, p) :: rest =>
+    raw.Brackets (τ p) ∧ last ≤ p ∧ (∀ q, p ≤ q → raw.earliest ≤ τ q) ∧ Honest τ p rest
+
+/-- The floor is behind actual time from `last` on, and only a raw
+`earliest`, or an earlier floor, raises it. -/
+def Behind (τ : Nat → Nat) (last : Nat) (f : Floor) : Prop := ∀ q, last ≤ q → f.earliest ≤ τ q
 
 /-- G2 and G1 through the floor: an honest clock never faults `Regressed`,
-and each reading it serves holds actual time at its instant. -/
-theorem honest_reads {τ : Nat → Nat} {pre post : List Event} {raw : Span} {p last : Nat}
-    {f : Floor} (below : f.earliest ≤ last) (clear : f.regressed = false)
-    (honest : Honest τ last (pre ++ .read raw p :: post)) :
-    ∃ r, (hold (after f pre) raw).2 = .ok r ∧ r.Brackets (τ p) ∧ r.earliest ≤ r.latest := by
+and each reading it serves holds actual time at its instant, and stays behind
+it. -/
+theorem honest_reads {τ : Nat → Nat} {pre post : List Read} {raw : Span} {p last : Nat}
+    {f : Floor} (below : Behind τ last f) (clear : f.regressed = false)
+    (honest : Honest τ last (pre ++ (raw, p) :: post)) :
+    ∃ r, (hold (after f pre) raw).2 = .ok r ∧ r.Brackets (τ p) ∧ r.earliest ≤ r.latest ∧
+      ∀ q, p ≤ q → r.earliest ≤ τ q := by
   induction pre generalizing f last with
   | nil =>
-    obtain ⟨held, le, _⟩ := honest
-    obtain ⟨r, hr, hb⟩ := peek_brackets held (Nat.le_trans below le) clear
-    refine ⟨r, ?_, hb, Nat.le_trans hb.1 hb.2⟩
-    simp only [after, List.foldl_nil, hold, hr]
+    obtain ⟨held, le, stays, _⟩ := honest
+    obtain ⟨r, hr, hb⟩ := peek_brackets held (below p le) clear
+    refine ⟨r, ?_, hb, Nat.le_trans hb.1 hb.2, fun q hq => ?_⟩
+    · simp only [after, List.foldl_nil, hold, hr]
+    · rw [(peek_ok hr).2]
+      exact Nat.max_le.mpr ⟨stays q hq, below q (Nat.le_trans le hq)⟩
   | cons e rest ih =>
-    cases e with
-    | read raw' q =>
-      obtain ⟨held, le, tail⟩ := honest
-      have floor : f.earliest ≤ τ q := Nat.le_trans below le
-      obtain ⟨r, hr, hb⟩ := peek_brackets held floor clear
-      have next : (hold f raw').1 = ⟨r.earliest, false⟩ := by simp only [hold, hr]
-      have := ih (f := (hold f raw').1) (last := τ q) (by rw [next]; exact hb.1)
-        (by rw [next]) tail
-      exact this
-    | reset => exact ih (f := start) (last := 0) (Nat.le_refl _) rfl honest
+    obtain ⟨raw', q'⟩ := e
+    obtain ⟨held, le, stays, tail⟩ := honest
+    obtain ⟨r, hr, _⟩ := peek_brackets held (below q' le) clear
+    have next : (hold f raw').1 = ⟨r.earliest, false⟩ := by simp only [hold, hr]
+    refine ih (f := (hold f raw').1) (last := q') ?_ (by rw [next]) tail
+    intro q hq
+    rw [next, (peek_ok hr).2]
+    exact Nat.max_le.mpr ⟨stays q hq, below q (Nat.le_trans le hq)⟩
 
 /-- The calls a clock with history `es` answers with a reading: each took its
 sample, under the lock, during the call. -/
-def served (es : List Event) (c : Call) : Prop :=
-  ∃ i raw p, es[i]? = some (Event.read raw p) ∧ c.inv ≤ p ∧ p ≤ c.ret ∧
+def served (es : List Read) (c : Call) : Prop :=
+  ∃ i raw p, es[i]? = some (raw, p) ∧ c.inv ≤ p ∧ p ≤ c.ret ∧
     (hold (after start (es.take i)) raw).2 = .ok c.reading
 
 /-- The clock with history `es`, waiting as `wall::wait` does. -/
-def clockOf (es : List Event) : Clock where
+def clockOf (es : List Read) : Clock where
   calls := served es
   waits := Waits (served es)
 
 /-- The lock orders the samples. -/
-def Locked (es : List Event) : Prop :=
-  ∀ (i j : Nat) (raw₁ : Span) (p₁ : Nat) (raw₂ : Span) (p₂ : Nat), es[i]? = some (Event.read raw₁ p₁) → es[j]? = some (Event.read raw₂ p₂) →
-    i < j → p₁ < p₂
-
-/-- A reset comes between two readings only where actual time went back
-between them, as at an inserted leap. -/
-def ResetsAtLeaps (τ : Nat → Nat) (es : List Event) : Prop :=
-  ∀ (i j : Nat) (raw₁ : Span) (p₁ : Nat) (raw₂ : Span) (p₂ : Nat), es[i]? = some (Event.read raw₁ p₁) → es[j]? = some (Event.read raw₂ p₂) →
-    i < j → Event.reset ∈ (es.drop (i + 1)).take (j - (i + 1)) →
-    ∃ a b, p₁ ≤ a ∧ a ≤ b ∧ b ≤ p₂ ∧ τ b < τ a
+def Locked (es : List Read) : Prop :=
+  ∀ (i j : Nat) (raw₁ : Span) (p₁ : Nat) (raw₂ : Span) (p₂ : Nat),
+    es[i]? = some (raw₁, p₁) → es[j]? = some (raw₂, p₂) → i < j → p₁ < p₂
 
 /-- G7: the clock keeps `earliest`. -/
-theorem keeps_earliest {τ : Nat → Nat} {es : List Event} (locked : Locked es)
-    (leaps : ResetsAtLeaps τ es) : KeepsEarliest τ (clockOf es) := by
+theorem keeps_earliest {es : List Read} (locked : Locked es) : KeepsEarliest (clockOf es) := by
   unfold Locked at locked
-  unfold ResetsAtLeaps at leaps
-  intro c₁ c₂ ⟨i, raw₁, p₁, hi, inv₁, ret₁, h₁⟩ ⟨j, raw₂, p₂, hj, inv₂, ret₂, h₂⟩ apart steady
+  intro c₁ c₂ ⟨i, raw₁, p₁, hi, inv₁, ret₁, h₁⟩ ⟨j, raw₂, p₂, hj, inv₂, ret₂, h₂⟩ apart
   rcases Nat.lt_trichotomy i j with lt | eq | gt
-  · have none : Event.reset ∉ (es.drop (i + 1)).take (j - (i + 1)) := by
-      intro mem
-      obtain ⟨a, b, ha, hab, hb, back⟩ := leaps i j raw₁ p₁ raw₂ p₂ hi hj lt mem
-      have := steady a b (by omega) hab (by omega)
-      omega
-    obtain ⟨il, ie⟩ := List.getElem?_eq_some_iff.mp hi
+  · obtain ⟨il, ie⟩ := List.getElem?_eq_some_iff.mp hi
     have split : es.take j =
-        es.take i ++ Event.read raw₁ p₁ :: (es.drop (i + 1)).take (j - (i + 1)) := by
+        es.take i ++ (raw₁, p₁) :: (es.drop (i + 1)).take (j - (i + 1)) := by
       have sum : j = (i + 1) + (j - (i + 1)) := by omega
       conv => lhs; rw [sum]
       rw [List.take_add, List.take_succ_eq_append_getElem il, ie, List.append_assoc]
@@ -224,9 +205,9 @@ theorem keeps_earliest {τ : Nat → Nat} {es : List Event} (locked : Locked es)
         after (hold (after start (es.take i)) raw₁).1
           ((es.drop (i + 1)).take (j - (i + 1))) := by
       rw [split]
-      simp only [after, List.foldl_append, List.foldl_cons, step]
+      simp only [after, List.foldl_append, List.foldl_cons]
     rw [state] at h₂
-    exact earliest_never_falls none h₁ h₂
+    exact earliest_never_falls h₁ h₂
   · subst eq
     rw [hi] at hj
     cases hj
@@ -237,26 +218,41 @@ theorem keeps_earliest {τ : Nat → Nat} {es : List Event} (locked : Locked es)
   · have := locked j i raw₂ p₂ raw₁ p₁ hj hi gt
     omega
 
-/-- G1 and G2 for every call of an honest clock. -/
-theorem honest_meets {τ : Nat → Nat} {es : List Event} (honest : Honest τ 0 es) :
-    Meets τ (clockOf es) := by
-  refine ⟨fun c ⟨i, raw, p, hi, inv, ret, h⟩ => ?_, fun _ w => waits_resolved w⟩
+/-- Every reading an honest clock serves is well formed, and actual time never
+again falls below its `earliest`. -/
+theorem honest_served {τ : Nat → Nat} {es : List Read} (honest : Honest τ 0 es) {c : Call}
+    (h : served es c) : WellFormed c ∧ Stays τ c := by
+  obtain ⟨i, raw, p, hi, inv, ret, h⟩ := h
   obtain ⟨il, ie⟩ := List.getElem?_eq_some_iff.mp hi
-  have split : es = es.take i ++ Event.read raw p :: es.drop (i + 1) := by
+  have split : es = es.take i ++ (raw, p) :: es.drop (i + 1) := by
     rw [← ie, List.getElem_cons_drop, List.take_append_drop]
   rw [split] at honest
-  obtain ⟨r, hr, hb, hw⟩ := honest_reads (f := start) (Nat.le_refl _) rfl honest
+  obtain ⟨r, hr, hb, hw, stays⟩ :=
+    honest_reads (f := start) (fun _ _ => Nat.zero_le _) rfl honest
   rw [h] at hr
   cases hr
-  exact ⟨hw, p, inv, ret, hb⟩
+  exact ⟨hw, p, inv, ret, hb, stays⟩
+
+/-- G1 and G2 for every call of an honest clock. -/
+theorem honest_meets {τ : Nat → Nat} {es : List Read} (honest : Honest τ 0 es) :
+    Meets τ (clockOf es) :=
+  ⟨fun _ h => ⟨(honest_served honest h).1, (honest_served honest h).2.bracketed⟩,
+    fun _ w => waits_resolved w⟩
+
+/-- G11 through the floor, on any two honest clocks: once a wait resolves on
+one, every later reading of the other has `latest` past the moment. -/
+theorem honest_commit_wait {τ : Nat → Nat} {es₁ es₂ : List Read} {w : Guarantees.Wait} {c : Call}
+    (h₁ : Honest τ 0 es₁) (h₂ : Honest τ 0 es₂) (hw : (clockOf es₁).waits w)
+    (hc : (clockOf es₂).calls c) (after : w.res ≤ c.inv) : w.moment < c.reading.latest := by
+  have resolved := waits_resolved (k := clockOf es₁) hw
+  exact commit_wait (waited_on (honest_served h₁ resolved.1).2 resolved)
+    (honest_served h₂ hc).2.bracketed after
 
 /-- G8 on the floor's clock, however wrong its raw readings: once a wait
-resolves, every later reading has its moment passed, until a leap second. -/
-theorem waited_stays_passed {τ : Nat → Nat} {es : List Event} {w : Guarantees.Wait} {c : Call}
-    (locked : Locked es) (leaps : ResetsAtLeaps τ es) (hw : (clockOf es).waits w)
-    (hc : (clockOf es).calls c) (after : w.res ≤ c.inv)
-    (noLeap : ∀ a b, w.on.inv ≤ a → a ≤ b → b ≤ c.ret → τ a ≤ τ b) :
-    w.moment < c.reading.earliest :=
-  (waits_resolved (k := clockOf es) hw).stays_passed (keeps_earliest locked leaps) hc after noLeap
+resolves, every later reading has its moment passed. -/
+theorem waited_stays_passed {es : List Read} {w : Guarantees.Wait} {c : Call}
+    (locked : Locked es) (hw : (clockOf es).waits w) (hc : (clockOf es).calls c)
+    (after : w.res ≤ c.inv) : w.moment < c.reading.earliest :=
+  (waits_resolved (k := clockOf es) hw).stays_passed (keeps_earliest locked) hc after
 
 end BoundedClock.Floor

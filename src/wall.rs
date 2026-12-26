@@ -267,11 +267,7 @@ impl LeapSecond {
     }
 
     pub(crate) fn passed_by(&self, earliest: Nanos) -> bool {
-        let past = match self.kinds {
-            Kinds::Deleted => self.last_second(),
-            Kinds::Inserted | Kinds::Either => Nanos(self.month_end),
-        };
-        earliest >= past
+        earliest.0 >= self.month_end
     }
 
     fn joined(self, pending: Self) -> Self {
@@ -285,11 +281,11 @@ impl LeapSecond {
         }
     }
 
-    fn unix_steps(self) -> impl Iterator<Item = (Nanos, i128)> {
+    fn unix_steps(self) -> impl Iterator<Item = i128> {
         let second = i128::from(SECOND);
         [
-            (self.kinds != Kinds::Deleted).then_some((self.last_second(), -second)),
-            (self.kinds != Kinds::Inserted).then_some((Nanos(self.month_end), second)),
+            (self.kinds != Kinds::Deleted).then_some(-second),
+            (self.kinds != Kinds::Inserted).then_some(second),
         ]
         .into_iter()
         .flatten()
@@ -309,6 +305,14 @@ impl Taken {
 
     pub(crate) fn latest(&self) -> Nanos {
         Nanos(self.middle().saturating_add(self.sample.bound))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spanned(&self) -> Reading {
+        Reading {
+            earliest: self.earliest(),
+            latest: self.latest(),
+        }
     }
 
     fn middle(&self) -> u64 {
@@ -349,6 +353,13 @@ pub(crate) struct Sampled<T> {
     state: Mutex<State>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Synced {
+    pub(crate) taken: Taken,
+    pub(crate) spanned: Reading,
+    pub(crate) leap: Option<LeapSecond>,
+}
+
 #[derive(Debug)]
 struct State {
     window: Window,
@@ -356,14 +367,6 @@ struct State {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Agreement {
-    AsIs,
-    Moved,
-    Both,
-    Neither,
-}
-
-#[derive(Clone, Copy, Debug)]
 struct Leaps {
     pending: Option<LeapSecond>,
     passed: Option<u64>,
@@ -375,43 +378,27 @@ impl Leaps {
             .is_some_and(|leap| latest >= leap.last_second())
     }
 
+    // `spanned` is from the earliest actual time can have been as the sync
+    // began to the latest it can have been as its sample was stored. Gives
+    // the leap the sync cleared, or the leaps to keep as it takes no sample:
+    // it may span a leap, or fall in its last second.
     fn judge(
         self,
-        fresh: &Taken,
         announced: Option<LeapSecond>,
-        agrees_moved_by: impl Fn(i128) -> bool,
-    ) -> (Self, Agreement, bool) {
-        let as_is = agrees_moved_by(0);
-        let moved = |back: bool| {
-            self.pending
-                .into_iter()
-                .flat_map(LeapSecond::unix_steps)
-                .any(|(from, by)| {
-                    by.is_negative() == back && fresh.latest() >= from && agrees_moved_by(by)
-                })
-        };
-        let back = moved(true);
-        let agreement = match (as_is, back || moved(false)) {
-            (true, false) => Agreement::AsIs,
-            (false, true) => Agreement::Moved,
-            (true, true) => Agreement::Both,
-            (false, false) => Agreement::Neither,
-        };
-        let past = agreement == Agreement::Moved
-            || self
-                .pending
-                .is_some_and(|pending| pending.passed_by(fresh.earliest()));
-        let passed = if past {
-            self.pending.map(|pending| pending.month_end)
-        } else {
-            self.passed
-        };
-        let pending = [announced, self.pending.filter(|_| !past)]
+        spanned: Reading,
+    ) -> Result<(Self, Option<LeapSecond>), Self> {
+        let cleared = self.pending.filter(|leap| leap.passed_by(spanned.earliest));
+        let passed = cleared.map(|leap| leap.month_end).or(self.passed);
+        let pending = [announced, self.pending.filter(|_| cleared.is_none())]
             .into_iter()
             .flatten()
             .reduce(LeapSecond::joined)
             .filter(|leap| passed != Some(leap.month_end));
-        (Self { pending, passed }, agreement, past && back)
+        let leaps = Self { pending, passed };
+        if cleared.is_none() && leaps.may_be_past(spanned.latest) {
+            return Err(leaps);
+        }
+        Ok((leaps, cleared))
     }
 }
 
@@ -461,14 +448,25 @@ impl<T: TimeSource> Sampled<T> {
     #[cfg(test)]
     pub(crate) fn new(sample: Sample, time: T) -> Self {
         let at = time.moment();
-        Self::taking(Taken { sample, at }, None, time)
-    }
-
-    pub(crate) fn taking(first: Taken, leap: Option<LeapSecond>, time: T) -> Self {
         let leaps = Leaps {
-            pending: leap,
+            pending: None,
             passed: None,
         };
+        Self::holding(Taken { sample, at }, leaps, time)
+    }
+
+    pub(crate) fn taking(synced: Synced, time: T) -> Result<Self, ClockFault> {
+        let leaps = Leaps {
+            pending: None,
+            passed: None,
+        };
+        let (leaps, _) = leaps
+            .judge(synced.leap, synced.spanned)
+            .map_err(|_| ClockFault::Unsynchronized)?;
+        Ok(Self::holding(synced.taken, leaps, time))
+    }
+
+    fn holding(first: Taken, leaps: Leaps, time: T) -> Self {
         Self {
             time,
             state: Mutex::new(State {
@@ -494,11 +492,24 @@ impl<T: TimeSource> Sampled<T> {
     #[cfg(test)]
     pub(crate) fn add(&self, sample: Sample) -> Result<(), ClockFault> {
         let at = self.time.moment();
-        self.take(Taken { sample, at }, None)
+        let taken = Taken { sample, at };
+        self.take(Synced {
+            taken,
+            spanned: taken.spanned(),
+            leap: None,
+        })
     }
 
-    pub(crate) fn take(&self, fresh: Taken, leap: Option<LeapSecond>) -> Result<(), ClockFault> {
+    pub(crate) fn take(&self, synced: Synced) -> Result<(), ClockFault> {
+        let fresh = synced.taken;
         let mut state = self.state.lock();
+        let (leaps, cleared) = match state.window.leaps.judge(synced.leap, synced.spanned) {
+            Ok(judged) => judged,
+            Err(kept) => {
+                state.window.leaps = kept;
+                return Err(ClockFault::Unsynchronized);
+            }
+        };
         let window = &state.window;
         let drift = window.drift;
         let (mut samples, earlier): (VecDeque<Taken>, Vec<_>) = window
@@ -512,28 +523,19 @@ impl<T: TimeSource> Sampled<T> {
                 .map(|&(low, high)| (low + unix_step, high + unix_step));
             meet(moved.chain([ours])).is_some()
         };
-        let (leaps, agreement, repeated) = window.leaps.judge(&fresh, leap, agrees_moved_by);
+        let as_is = agrees_moved_by(0);
+        let moved = cleared.is_some_and(|leap| leap.unix_steps().any(agrees_moved_by));
         if samples.len() == WINDOW {
             samples.pop_front();
         }
         let mut next = Window::of(samples, fresh, leaps);
-        let restarts = match agreement {
-            Agreement::AsIs => false,
-            // Alone, the fresh sample would be unmeasured and read again.
-            Agreement::Neither => !next.drift.breaks_limit(),
-            Agreement::Moved | Agreement::Both => true,
-        };
-        if restarts {
+        // Alone, the fresh sample would be unmeasured and read again.
+        if moved || !as_is && !next.drift.breaks_limit() {
             next = Window::of(VecDeque::new(), fresh, leaps);
         }
         let broken = next.drift.breaks_limit();
         state.window = next;
-        // Unix time repeats a second at an inserted leap, so the floor may be
-        // ahead of it.
-        if repeated {
-            state.floor = Floor::default();
-        }
-        if agreement == Agreement::Neither || broken {
+        if !(as_is || moved) || broken {
             Err(ClockFault::Drifted)
         } else {
             Ok(())
@@ -864,6 +866,68 @@ pub(crate) mod verification {
             reading.map(|reading| (reading.earliest.0, reading.latest.0)),
             model
         );
+    }
+
+    fn a_leap() -> Option<LeapSecond> {
+        let month_end = if kani::any() { 10 } else { 11 } * SECOND;
+        let kinds: &[Leap] = match kani::any::<u8>() % 4 {
+            0 => &[],
+            1 => &[Leap::Insert],
+            2 => &[Leap::Delete],
+            _ => &[Leap::Insert, Leap::Delete],
+        };
+        LeapSecond::of_kinds(month_end, kinds)
+    }
+
+    // `judge` in proofs/BoundedClock/Across.lean.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(kissat)]
+    fn judge_matches_the_model() {
+        let before = Leaps {
+            pending: a_leap(),
+            passed: kani::any::<bool>().then_some(10 * SECOND),
+        };
+        let announced = a_leap();
+        let near_a_leap = || {
+            let at = near([9, 10, 11].map(|at| at * i128::from(SECOND)));
+            Nanos(fits(at))
+        };
+        let spanned = Reading {
+            earliest: near_a_leap(),
+            latest: near_a_leap(),
+        };
+        let joined = |a: LeapSecond, b: LeapSecond| LeapSecond {
+            month_end: a.month_end,
+            kinds: if a.month_end != b.month_end || a.kinds == b.kinds {
+                a.kinds
+            } else {
+                Kinds::Either
+            },
+        };
+        let cleared = before
+            .pending
+            .filter(|leap| spanned.earliest.0 >= leap.month_end);
+        let passed = cleared.map(|leap| leap.month_end).or(before.passed);
+        let kept = before.pending.filter(|_| cleared.is_none());
+        let pending = match (announced, kept) {
+            (Some(announced), Some(kept)) => Some(joined(announced, kept)),
+            (announced, kept) => announced.or(kept),
+        }
+        .filter(|leap| passed != Some(leap.month_end));
+        let refused = cleared.is_none()
+            && pending.is_some_and(|leap| spanned.latest.0 >= leap.month_end - SECOND);
+        match before.judge(announced, spanned) {
+            Ok((leaps, was_cleared)) => {
+                assert!(!refused);
+                assert_eq!(was_cleared, cleared);
+                assert_eq!((leaps.pending, leaps.passed), (pending, passed));
+            }
+            Err(leaps) => {
+                assert!(refused);
+                assert_eq!((leaps.pending, leaps.passed), (pending, passed));
+            }
+        }
     }
 
     #[kani::proof]
@@ -1538,7 +1602,11 @@ mod tests {
                 sample: sample(0, MS),
                 at: time.moment(),
             };
-            let sampled = Sampled::taking(first, Some(leap), time.clone());
+            let leaps = Leaps {
+                pending: Some(leap),
+                passed: None,
+            };
+            let sampled = Sampled::holding(first, leaps, time.clone());
             Self { time, sampled }
         }
 
@@ -1554,7 +1622,11 @@ mod tests {
                 sample: sample(offset * MS as i64, bound * MS),
                 at: self.time.moment(),
             };
-            self.sampled.take(fresh, announced)
+            self.sampled.take(Synced {
+                taken: fresh,
+                spanned: fresh.spanned(),
+                leap: announced,
+            })
         }
 
         fn holds(&self, millis: u64) -> TestResult<bool> {
@@ -1570,6 +1642,7 @@ mod tests {
     const INSERT: &[Leap] = &[Leap::Insert];
     const DELETE: &[Leap] = &[Leap::Delete];
     const EITHER: &[Leap] = &[Leap::Insert, Leap::Delete];
+    const REFUSED: Result<(), ClockFault> = Err(ClockFault::Unsynchronized);
 
     fn leap(month_end: u64, kinds: &[Leap]) -> TestResult<LeapSecond> {
         Ok(LeapSecond::of_kinds(month_end, kinds).ok_or("a leap")?)
@@ -1582,7 +1655,7 @@ mod tests {
         let leaping = Leaping::before(leap(6_001 * MS, INSERT)?);
         assert!(leaping.unsynchronized());
         for millis in [0, 1, 1] {
-            leaping.take_after(millis, 0, 1, None)?;
+            assert_eq!(leaping.take_after(millis, 0, 1, None), REFUSED);
             assert!(leaping.unsynchronized());
         }
         leaping.take_after(1_000, 0, 1, None)?;
@@ -1601,10 +1674,13 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_in_an_inserted_leaps_repeated_second_replaces_the_window() -> TestResult {
+    fn only_a_sync_past_an_inserted_leaps_repeated_second_replaces_the_window() -> TestResult {
         let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
-        leaping.take_after(1_500, -1_000, 1, None)?;
-        assert!(leaping.holds(5_500)?);
+        assert_eq!(leaping.take_after(1_500, -1_000, 1, None), REFUSED);
+        assert!(leaping.unsynchronized());
+        leaping.take_after(1_000, -1_000, 1, None)?;
+        assert!(leaping.holds(6_500)?);
+        assert_eq!(leaping.sampled.state.lock().window.older.len(), 0);
         Ok(())
     }
 
@@ -1631,11 +1707,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_that_cannot_tell_keeps_the_leap_and_only_itself() -> TestResult {
+    fn a_sync_that_cannot_tell_keeps_the_leap_and_takes_nothing() -> TestResult {
         let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
-        leaping.take_after(1_500, -500, 600, None)?;
+        assert_eq!(leaping.take_after(1_500, -500, 600, None), REFUSED);
         assert!(leaping.unsynchronized());
-        leaping.take_after(0, -1_000, 1, None)?;
+        assert_eq!(leaping.take_after(0, -1_000, 1, None), REFUSED);
         assert!(leaping.unsynchronized());
         leaping.take_after(600, -1_000, 1, None)?;
         assert!(leaping.holds(6_100)?);
@@ -1666,24 +1742,23 @@ mod tests {
         })?;
         leaping.sampled.state.lock().floor = held;
         leaping.time.step(step * MS as i64);
-        leaping.take_after(1_500, offset, bound, None)?;
+        let stored = leaping.take_after(1_500, offset, bound, None);
+        assert!(matches!(stored, Ok(()) | REFUSED), "{stored:?}");
         let floor = leaping.sampled.state.lock().floor;
         Ok((held, floor))
     }
 
     #[test]
-    fn only_a_sync_that_moves_back_past_an_inserted_leap_resets_the_floor() -> TestResult {
-        for (month_end, step, offset) in [(6_000, 0, -1_000), (5_400, -1_000, 0)] {
-            let (_, floor) = floor_after(INSERT, month_end, step, offset, 1)?;
-            assert_eq!(floor, Floor::default(), "{month_end} {step} {offset}");
-        }
-        for (kinds, month_end, offset, bound) in [
-            (INSERT, 6_000, -500, 600),
-            (INSERT, 6_000, 0, 1),
-            (DELETE, 7_000, 1_000, 1),
+    fn no_sync_at_a_leap_resets_the_floor() -> TestResult {
+        for (kinds, month_end, step, offset, bound) in [
+            (INSERT, 6_000, 0, -1_000, 1),
+            (INSERT, 5_400, -1_000, 0, 1),
+            (INSERT, 6_000, 0, -500, 600),
+            (INSERT, 6_000, 0, 0, 1),
+            (DELETE, 7_000, 0, 1_000, 1),
         ] {
-            let (held, floor) = floor_after(kinds, month_end, 0, offset, bound)?;
-            assert_eq!(floor, held, "{kinds:?} {offset} {bound}");
+            let (held, floor) = floor_after(kinds, month_end, step, offset, bound)?;
+            assert_eq!(floor, held, "{kinds:?} {month_end} {offset} {bound}");
         }
         Ok(())
     }
@@ -1695,10 +1770,12 @@ mod tests {
         let leaping = Leaping { time, sampled };
         leaping.time.advance(Duration::from_millis(900));
         assert!(leaping.holds(5_900)?);
-        leaping.take_after(0, 0, 1, Some(leap(6_000 * MS, INSERT)?))?;
+        let inserted = leap(6_000 * MS, INSERT)?;
+        assert_eq!(leaping.take_after(0, 0, 1, Some(inserted)), REFUSED);
         assert!(leaping.unsynchronized());
-        leaping.take_after(200, -1_000, 1, None)?;
-        assert!(leaping.holds(5_100)?);
+        assert_eq!(leaping.take_after(200, -1_000, 1, None), REFUSED);
+        leaping.take_after(1_000, -1_000, 1, None)?;
+        assert!(leaping.holds(6_100)?);
         Ok(())
     }
 
@@ -1727,8 +1804,9 @@ mod tests {
         leaping.take_after(500, 1_000, 1, None)?;
         assert!(leaping.holds(7_500)?);
         let leaping = Leaping::before(either);
-        leaping.take_after(2_500, -1_000, 1, None)?;
-        assert!(leaping.holds(6_500)?);
+        assert_eq!(leaping.take_after(2_500, -1_000, 1, None), REFUSED);
+        leaping.take_after(1_000, -1_000, 1, None)?;
+        assert!(leaping.holds(7_500)?);
         Ok(())
     }
 
@@ -1736,7 +1814,7 @@ mod tests {
     fn a_sync_announcing_the_other_kind_joins_the_pending_leap() -> TestResult {
         let leaping = Leaping::before(leap(7_000 * MS, INSERT)?);
         leaping.take_after(0, 0, 1, Some(leap(7_000 * MS, DELETE)?))?;
-        leaping.take_after(1_500, 0, 1, None)?;
+        assert_eq!(leaping.take_after(1_500, 0, 1, None), REFUSED);
         assert!(leaping.unsynchronized());
         Ok(())
     }
@@ -1745,7 +1823,7 @@ mod tests {
     fn a_passed_leap_still_announced_is_not_noted_again() -> TestResult {
         let inserted = leap(6_000 * MS, INSERT)?;
         let leaping = Leaping::before(inserted);
-        leaping.take_after(1_500, -1_000, 1, Some(inserted))?;
+        leaping.take_after(2_500, -1_000, 1, Some(inserted))?;
         leaping.take_after(200, -1_000, 1, Some(inserted))?;
         leaping.time.advance(Duration::from_millis(1_000));
         assert!(leaping.sampled.now().is_ok());
