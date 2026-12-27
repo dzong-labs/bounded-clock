@@ -19,4 +19,12 @@ structure Span where
 def Span.Brackets (s : Span) (t : Nat) : Prop :=
   s.earliest ≤ t ∧ t ≤ s.latest
 
+/-- `MAX_BOUND` in `wall.rs`. -/
+def maxBound : Nat := 1000000000
+
+/-- G15: half the width, rounded down, is at most `MAX_BOUND`. A span's
+`latest` short of its `earliest` would pass too, so G15 is read with G1. -/
+def Span.Capped (s : Span) : Prop :=
+  (s.latest - s.earliest) / 2 ≤ maxBound
+
 end BoundedClock

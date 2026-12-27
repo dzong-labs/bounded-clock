@@ -1046,6 +1046,26 @@ pub(crate) mod verification {
         }
     }
 
+    // `spanning_capped` and `peek_capped` in proofs/BoundedClock, G15.
+    #[kani::proof]
+    fn a_served_reading_is_capped() {
+        let (low, high): (i128, i128) = (kani::any(), kani::any());
+        // Far past any range of an `i64` offset and `u64` clocks and bounds.
+        let limit = 1u128 << 126;
+        kani::assume(low <= high && low.unsigned_abs() < limit && high.unsigned_abs() < limit);
+        let cap = i128::from(MAX_BOUND);
+        let spanned = spanning(low, high);
+        assert_eq!(spanned.is_err(), (high - low) / 2 > cap);
+        let mut floor = Floor {
+            earliest: Nanos(kani::any()),
+            regressed: kani::any(),
+        };
+        if let Ok(reading) = spanned.and_then(|raw| floor.hold(raw)) {
+            assert!(reading.earliest <= reading.latest);
+            assert!((reading.latest.0 - reading.earliest.0) / 2 <= MAX_BOUND);
+        }
+    }
+
     #[kani::proof]
     fn until_past_matches_the_model() {
         let earliest: u64 = fits(near([0, U64_MAX]));
@@ -2013,6 +2033,37 @@ mod tests {
         Ok(())
     }
 
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            rng_seed: proptest::test_runner::RngSeed::Fixed(20_261_008),
+            ..ProptestConfig::default()
+        })]
+
+        // G15 and E10.
+        #[test]
+        fn a_reading_is_ok_until_its_half_width_passes_the_cap(
+            bound in MAX_BOUND - 3 * MS..=MAX_BOUND + 1,
+            passed in 0..8 * SECOND,
+            offset in -1_000_000_000_000i64..1_000_000_000_000,
+        ) {
+            let time = std::sync::Arc::new(crate::ManualTime::new(1_800_000_000 * SECOND));
+            let sampled = Sampled::new(sample(offset, bound), time.clone());
+            time.advance(Duration::from_nanos(passed));
+            let grown = (u128::from(passed) * u128::from(MAX_DRIFT_PPB)).div_ceil(1_000_000_000);
+            let half = u128::from(bound) + grown;
+            match sampled.now() {
+                Ok(reading) => {
+                    prop_assert!(half <= u128::from(MAX_BOUND), "{reading:?}");
+                    prop_assert_eq!(u128::from(reading.width()), 2 * half);
+                }
+                Err(fault) => {
+                    prop_assert!(half > u128::from(MAX_BOUND), "{fault}");
+                    prop_assert_eq!(fault, ClockFault::Unsynchronized);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_window_too_wide_is_unsynchronized() {
         let time = crate::ManualTime::new(5_000 * MS);
@@ -2793,7 +2844,9 @@ mod histories {
                     }
                     Event::Read => {
                         let now = time.moment();
-                        prop_assert_eq!(sampled.now().ok(), read(&model, &mut floor, now));
+                        let reading = sampled.now().ok();
+                        prop_assert!(reading.is_none_or(|r| r.width() / 2 <= MAX_BOUND));
+                        prop_assert_eq!(reading, read(&model, &mut floor, now));
                     }
                 }
                 agree(&sampled, &model);

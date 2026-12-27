@@ -4,7 +4,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     pin::Pin,
     sync::{
-        Arc, Barrier,
+        Arc, Barrier, LazyLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -19,6 +19,7 @@ use bounded_clock::{
 };
 use bounded_clock::{Clock, ClockFault, Nanos, Reading};
 use parking_lot::Mutex;
+use proptest::{collection::vec, prelude::*, test_runner::RngSeed};
 use tokio::time::timeout;
 
 mod common;
@@ -1530,4 +1531,77 @@ fn a_reading_holds_actual_time_when_the_unslewed_clock_goes_back() -> TestResult
         );
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Serving {
+    Silent,
+    Refused,
+    Kissed,
+    // Ahead by this many tenths of a second, far past its bound.
+    Ahead(i8),
+}
+
+const SERVINGS: [Serving; 6] = [
+    Serving::Silent,
+    Serving::Refused,
+    Serving::Kissed,
+    Serving::Ahead(-1),
+    Serving::Ahead(0),
+    Serving::Ahead(1),
+];
+
+fn serving(serving: Serving) -> SocketAddr {
+    let answer = match serving {
+        Serving::Silent => return silent(),
+        Serving::Refused => return udp(|_| Ok(refused())),
+        Serving::Kissed => Answer::Kiss(b"RATE"),
+        Serving::Ahead(tenths) => Answer::Off(i64::from(tenths) * (SECOND / 10) as i64),
+    };
+    udp(move |request| Ok(vec![answered(request, answer)?]))
+}
+
+// Hosted once, as addresses run out over many cases: each listed place has a
+// server of every kind to itself.
+static PLACES: LazyLock<[[SocketAddr; SERVINGS.len()]; 6]> =
+    LazyLock::new(|| std::array::from_fn(|_| SERVINGS.map(serving)));
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(20_261_008),
+        ..ProptestConfig::default()
+    })]
+
+    // G14, E11, E12.
+    #[test]
+    fn a_clock_is_built_only_by_a_sync_with_a_quorum(
+        listed in vec(0..SERVINGS.len(), 0..=6),
+    ) {
+        let ahead: Vec<_> = listed
+            .iter()
+            .filter_map(|&kind| match SERVINGS.get(kind) {
+                Some(&Serving::Ahead(tenths)) => Some(tenths),
+                _ => None,
+            })
+            .collect();
+        let agreeing = (-1..=1)
+            .map(|at| ahead.iter().filter(|&&tenths| tenths == at).count())
+            .max()
+            .unwrap_or(0);
+        let quorum = ahead.len() >= 3 && agreeing > ahead.len() / 2;
+        let servers = listed.iter().zip(PLACES.iter()).filter_map(|(&kind, place)| place.get(kind));
+        let primed = primed(scripted(servers));
+        prop_assert_eq!(primed.is_ok(), quorum, "{:?}", primed.as_ref().err());
+        match primed {
+            Ok(clock) => prop_assert!(clock.now().is_ok()),
+            Err(failed) => match ahead.len() {
+                1 | 2 => prop_assert!(
+                    matches!(failed, ClockError::TooFewAnswers { answered } if answered == ahead.len()),
+                    "{failed}"
+                ),
+                0 => {}
+                _ => prop_assert!(matches!(failed, ClockError::Disagree), "{failed}"),
+            },
+        }
+    }
 }

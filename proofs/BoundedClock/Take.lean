@@ -10,12 +10,13 @@ read it. `raws` is the raw readings such a history hands the floor.
 
 A sync is what `agree` gives: the sample and the moment it was taken, the ends
 of `spanned`, and the leap it noted. One that fails before `take` leaves the
-window as it was, so it isn't in a history.
+window as it was, so it isn't in a history. `agree` is modelled as far as the
+sample and its moment.
 -/
 
 namespace BoundedClock.Take
 
-open Leap Across Sample Drift Taken Measured Meet Now
+open Leap Across Sample Drift Taken Measured Meet Now Select Vote
 
 structure Window where
   older : List Taken
@@ -36,6 +37,50 @@ structure Synced where
   begun : Nat
   ended : Nat
   announced : Option Second
+
+/-- `agree` in `ntp/mod.rs`: `answers` are the replies that answered, each
+aged to the moment `m`, or `none` where aging it faulted, which fails the
+sync. -/
+def agree {α : Type} (heed : List α → List α) (answers : List (Option (Sample × Option α)))
+    (es : List Edge) (m : Moment) : Option Taken :=
+  if answers.all (·.isSome) then
+    match vote heed (answers.filterMap id) es with
+    | .ok v => some ⟨v.sample, m⟩
+    | .error _ => none
+  else none
+
+/-- A2 as far as the clock can see it: enough answers, and a point that more
+than half their ranges cover. -/
+def Quorum {α : Type} (answers : List (Sample × Option α)) : Prop :=
+  minAnswers ≤ answers.length ∧
+    ∃ p, majority (ranges answers) ≤ coverage (ranges answers) p
+
+/-- G14's sync: one `agree` gives was voted by a quorum. `valid` is the Rust
+types of a sample, and `sorted` and `perm` the sort `select` does. -/
+theorem agree_quorum {α : Type} {heed : List α → List α}
+    {answers : List (Option (Sample × Option α))} {es : List Edge} {m : Moment} {t : Taken}
+    (valid : ∀ a ∈ answers.filterMap id, a.1.Valid) (sorted : es.Pairwise Edge.Le)
+    (perm : es.Perm (edges (ranges (answers.filterMap id))))
+    (h : agree heed answers es m = some t) : Quorum (answers.filterMap id) := by
+  unfold agree at h
+  split at h
+  · split at h
+    · rename_i v voted
+      refine ⟨Nat.le_of_not_lt fun few => ?_, ?_⟩
+      · rw [vote_too_few few] at voted
+        cases voted
+      · obtain ⟨lo, hi, selected, _⟩ := vote_ok voted
+        exact ⟨lo, (select_some (ranges_wellFormed valid) sorted perm selected).1⟩
+    · cases h
+  · cases h
+
+/-- E11, E12: with no answer, or one or two, the sync fails. -/
+theorem agree_too_few {α : Type} {heed : List α → List α}
+    {answers : List (Option (Sample × Option α))} {es : List Edge} {m : Moment}
+    (few : (answers.filterMap id).length < minAnswers) : agree heed answers es m = none := by
+  unfold agree
+  rw [vote_too_few few]
+  split <;> rfl
 
 /-- What `take` returns. -/
 inductive Stored where
@@ -205,9 +250,9 @@ theorem raws_locked {es : List Event} {w : Window} (order : es.Pairwise Event.Be
   rw [e] at this
   exact this
 
-/-- G1 for every raw reading, on no assumption. -/
-theorem raws_wellFormed {es : List Event} {w : Window} {x : Floor.Read} (h : x ∈ raws w es) :
-    x.1.earliest ≤ x.1.latest := by
+/-- Every raw reading is one a window gave. -/
+theorem raws_from_read {es : List Event} {w : Window} {x : Floor.Read} (h : x ∈ raws w es) :
+    ∃ (w' : Window) (m : Moment), w'.read m = some x.1 := by
   induction es generalizing w with
   | nil => cases h
   | cons e rest ih =>
@@ -215,8 +260,20 @@ theorem raws_wellFormed {es : List Event} {w : Window} {x : Floor.Read} (h : x �
     | sync start stored s => exact ih h
     | read m p =>
       rcases mem_raws_read.mp h with ⟨r, hr, rfl⟩ | h
-      · exact now_wellFormed hr
+      · exact ⟨w, m, hr⟩
       · exact ih h
+
+/-- G1 for every raw reading, on no assumption. -/
+theorem raws_wellFormed {es : List Event} {w : Window} {x : Floor.Read} (h : x ∈ raws w es) :
+    x.1.earliest ≤ x.1.latest := by
+  obtain ⟨_, _, read⟩ := raws_from_read h
+  exact now_wellFormed read
+
+/-- G15 for every raw reading, on no assumption. -/
+theorem raws_capped {es : List Event} {w : Window} {x : Floor.Read} (h : x ∈ raws w es) :
+    x.1.Capped := by
+  obtain ⟨_, _, read⟩ := raws_from_read h
+  exact now_capped read
 
 /- A second sample that overlaps is kept beside the first. One a second off is
 kept too: the two measure past the drift limit, and the fresh one alone would

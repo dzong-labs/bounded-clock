@@ -4,8 +4,9 @@ import BoundedClock.Bracket
 /-!
 # The guarantees over a clock's history
 
-G1 to G4 and G7 to G12 for an `NtpClock` built by one sync and then syncing
-and reading in any order, with and without a UTC leap.
+G1 to G4, G7 to G12, G14 and G15 for an `NtpClock` built by one sync and then
+syncing and reading in any order, with and without a UTC leap. G14 and G15 rest
+on no assumption.
 
 Time is physical here: `unleapt i` is what actual time at the instant `i`
 would be had there been no leap, so a difference of it is time that passed,
@@ -200,6 +201,22 @@ structure Answers {α : Type} (shift : Int → Int) (unleapt : Nat → Nat) (sta
     vote heed ((heard.map Heard.marked).map (·.1)) es = .ok v ∧ s.taken.sample = v.sample
   fits : i64Min + 1000000000 ≤ (unleapt stored : Int) - s.taken.moment.wall ∧
     (unleapt stored : Int) - s.taken.moment.wall ≤ i64Max - 1000000000
+
+/-- The sample `Answers` stores is the one `Take.agree` gives for them. -/
+theorem answers_agreed {α : Type} {shift : Int → Int} {start stored : Nat} {s : Take.Synced}
+    {heard : List (Heard α)} (a : Answers shift unleapt start stored s heard) :
+    ∃ heed es, es.Pairwise Edge.Le ∧
+      es.Perm (edges (ranges ((heard.map fun h => some (h.s1, h.leap)).filterMap id))) ∧
+      agree heed (heard.map fun h => some (h.s1, h.leap)) es s.taken.moment = some s.taken := by
+  obtain ⟨heed, es, v, sorted, perm, voted, sample⟩ := a.voted
+  have m : (heard.map fun h => some (h.s1, h.leap)).filterMap id =
+      (heard.map Heard.marked).map (·.1) := by
+    simp [Heard.marked, List.filterMap_map, Function.comp_def]
+  refine ⟨heed, es, sorted, m ▸ perm, ?_⟩
+  unfold agree
+  rw [ite_eq_left (by simp), m, voted]
+  dsimp only
+  rw [← sample]
 
 /-- When every correct server's stamps fell on one side of any leap, the
 stored sample holds the actual offset on that side's scale. -/
@@ -1281,8 +1298,8 @@ theorem sole {w : Window} {s : Take.Synced} {l : Leaps} {P : Taken.Taken → Pro
   simp only [Window.samples, window, List.nil_append, List.mem_singleton] at ht
   exact ht ▸ h
 
-/-- A7: the clock has heard of the leap before its readings reach the month's
-last second. It was built past the month's end, or built noting the leap, or
+/-- What the proofs ask of A7, and no more than it says: a sync may still hear
+of the leap in the month's last second. The clock was built past the month's end, or built noting the leap, or
 had it noted by a sync `a` that began before the leap, with every reading
 before that short of the last second, or was read only before the leap and
 short of that second. -/
@@ -1390,6 +1407,48 @@ theorem ntp_well_formed {h : History} {w : Window} {c : Call} (served : (h.clock
   obtain ⟨i, raw, p, hi, _, _, served⟩ := served
   exact Floor.peek_wellFormed (raws_wellFormed (List.mem_of_getElem? hi))
     (Floor.hold_ok served).1
+
+/-- G15, on no assumption. -/
+theorem ntp_capped {h : History} {w : Window} {c : Call} (served : (h.clock w).calls c) :
+    c.reading.Capped := by
+  obtain ⟨i, raw, p, hi, _, _, served⟩ := served
+  exact Floor.peek_capped (raws_capped (List.mem_of_getElem? hi)) (Floor.hold_ok served).1
+
+/-- A clock as `NtpClock::prime_with` builds it: `agree`'s sync of `answers`,
+then `Sampled::taking`, then whatever is done under its lock. It assumes
+nothing of the servers or of time: `valid` is the Rust types, `sorted` and
+`perm` the sort `select` does, and `order` what the lock gives. -/
+structure Primed {α : Type} (heed : List α → List α)
+    (answers : List (Option (Sample.Sample × Option α))) (es : List Edge) (h : History)
+    (w : Window) : Prop where
+  agreed : agree heed answers es h.build.taken.moment = some h.build.taken
+  built : taking h.build = some w
+  valid : ∀ a ∈ answers.filterMap id, a.1.Valid
+  sorted : es.Pairwise Edge.Le
+  perm : es.Perm (edges (ranges (answers.filterMap id)))
+  order : Ordered h.all
+
+/-- G14, on no assumption: a clock that gives a reading was built by a sync
+with a quorum, and took the reading's moment, during the call, no earlier than
+that sync stored its sample. E31: a restart's clock has a history of its own,
+so this holds of it anew. -/
+theorem ntp_synced_before_reading {α : Type} {heed : List α → List α}
+    {answers : List (Option (Sample.Sample × Option α))} {es : List Edge}
+    {h : History} {w : Window} {c : Call} (primed : Primed heed answers es h w) (served : (h.clock w).calls c) :
+    Quorum (answers.filterMap id) ∧ ∃ p, h.stored ≤ p ∧ c.inv ≤ p ∧ p ≤ c.ret := by
+  refine ⟨agree_quorum primed.valid primed.sorted primed.perm primed.agreed, ?_⟩
+  obtain ⟨i, raw, p, hi, inv, ret, _⟩ := served
+  obtain ⟨m, read⟩ := raws_instants (List.mem_of_getElem? hi)
+  exact ⟨p, (List.pairwise_cons.mp primed.order.pairwise).1 _ read, inv, ret⟩
+
+/-- E7: nor does a wait resolve before that sync, whatever its moment. -/
+theorem ntp_synced_before_wait {α : Type} {heed : List α → List α}
+    {answers : List (Option (Sample.Sample × Option α))} {es : List Edge}
+    {h : History} {w : Window} {wt : Guarantees.Wait} (primed : Primed heed answers es h w) (waited : (h.clock w).waits wt) :
+    Quorum (answers.filterMap id) ∧ h.stored ≤ wt.res := by
+  have resolved := waits_resolved (k := h.clock w) waited
+  obtain ⟨quorum, p, stored, _, ret⟩ := ntp_synced_before_reading primed resolved.1
+  exact ⟨quorum, Nat.le_trans stored (Nat.le_trans ret resolved.2.1)⟩
 
 /-- G2. -/
 theorem ntp_bracketed {τ : Nat → Nat} {h : History} {w : Window} {c : Call} (a : Honest τ h w)
@@ -1868,6 +1927,22 @@ theorem unheard_is_honest :
         (fun x => decide (time x.2 < jump.at ∧ x.1.latest < jump.monthEnd - Leap.second)) =
         true := by decide
     exact fun x hx => of_decide_eq_true (List.all_eq_true.mp read x hx)
+
+/-- The clock of `smooth` was primed by three answers that agree, and reads. -/
+theorem smooth_is_primed :
+    Primed (α := Unit) id (List.replicate 3 (some (⟨0, 955⟩, none)))
+        [⟨-955, false⟩, ⟨-955, false⟩, ⟨-955, false⟩, ⟨955, true⟩, ⟨955, true⟩, ⟨955, true⟩]
+        smooth first ∧ ∃ c, (smooth.clock first).calls c := by
+  refine ⟨⟨by rfl, rfl, fun a ha => ?_, ?_, ?_, ?_⟩, smooth_is_honest.2⟩
+  · simp only [List.replicate, List.filterMap_cons, id_eq, List.filterMap_nil, List.mem_cons,
+      List.not_mem_nil, or_false, or_self] at ha
+    subst ha
+    unfold Sample.Sample.Valid
+    decide
+  · simp [Edge.Le]
+  · decide
+  · exact ⟨by simp [smooth, History.all, Event.Before, Event.first, seconds],
+      by simp [smooth, History.all, Event.Sane]⟩
 
 /- It reads before the leap and after it. -/
 example : (raws pending leaping.events).length = 2 := by decide
