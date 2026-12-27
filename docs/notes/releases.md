@@ -12,7 +12,7 @@ No release is built on a developer's machine. The maintainer tags a commit on `m
 
 ## Cutting a release
 
-1. Set `version` in `Cargo.toml` to the release's version, through a pull request like any other change.
+1. Set `version` in `Cargo.toml` and `tag` in the README's quick start to the release's version, through a pull request like any other change.
 2. Pull `main` and tag the commit to release with a signed, annotated tag, then push the tag:
 
    ```sh
