@@ -365,12 +365,15 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::seeded())]
+
         #[test]
         fn an_aged_answer_holds_actual_time_while_drift_stays_within_a5(
             offset in -1_000_000_000_000i64..1_000_000_000_000,
             bound in 0u64..1_000_000_000,
             within in edge_or_between(),
-            actual in 0u64..1_000_000_000_000,
+            // Short spans excuse little slew, so the jump limit is reached.
+            actual in prop_oneof![0u64..2_000_000_000, 0u64..1_000_000_000_000],
             rate in edge_or_between(),
             slew in -1_000i64..1_000,
             pause in prop_oneof![Just(0u64), 0u64..12_000_000],
@@ -397,11 +400,17 @@ mod tests {
                 unslewed: at.unslewed + unslewed,
                 ..moment(0, at.monotonic + counted, 0)
             };
-            if let Ok(aged) = answer.aged(stamped) {
-                let (offset, bound) = (i128::from(aged.offset), i128::from(aged.bound));
-                prop_assert!(offset - bound <= after && after <= offset + bound, "{after} not in {offset}±{bound}");
-                let widened = (pause.cast_signed() + step).unsigned_abs();
-                prop_assert!(aged.bound - answer.sample.bound <= wall::drift(Duration::from_nanos(unslewed)) + widened);
+            let widened = (pause.cast_signed() + step).unsigned_abs();
+            match answer.aged(stamped) {
+                Ok(aged) => {
+                    let (offset, bound) = (i128::from(aged.offset), i128::from(aged.bound));
+                    prop_assert!(offset - bound <= after && after <= offset + bound, "{after} not in {offset}±{bound}");
+                    prop_assert!(aged.bound - answer.sample.bound <= wall::drift(Duration::from_nanos(unslewed)) + widened);
+                }
+                Err(fault) => {
+                    prop_assert!(matches!(fault, ClockFault::Jumped { .. }), "{fault}");
+                    prop_assert!(widened > 10_000_000, "{fault}");
+                }
             }
         }
 

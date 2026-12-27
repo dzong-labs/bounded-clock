@@ -13,6 +13,14 @@ mod wall;
 
 use std::io;
 
+#[cfg(test)]
+fn seeded() -> proptest::test_runner::Config {
+    proptest::test_runner::Config {
+        rng_seed: proptest::test_runner::RngSeed::Fixed(20_261_008),
+        ..proptest::test_runner::Config::default()
+    }
+}
+
 pub use clock::{Clock, ClockFault, Nanos, Reading};
 pub use dev::DevClock;
 #[cfg(feature = "test-util")]

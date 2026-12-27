@@ -23,7 +23,7 @@ CI's `passed` check must succeed. It runs these, and the hooks run most of them 
 - Formatting: `cargo fmt --all --check`.
 - Lints: `cargo clippy --all-targets --all-features` with warnings denied. The crate denies `unsafe` outside the libc call that reads Linux's clocks, and denies `unwrap`, `expect`, `panic!`, indexing and their kin, tests included: failures are values, and tests return `Result` and propagate with `?`.
 - Docs: `cargo doc --no-deps` with warnings denied.
-- Tests: `cargo test`, in the dev and release profiles.
+- Tests: `cargo test`, in the dev and release profiles. They need IPv6 loopback (`::1`).
 - Coverage: line coverage stays at or above 95%, measured with `cargo llvm-cov`.
 - Mutation testing: no mutant of a line the pull request changes survives `cargo mutants`.
 - Dependency audit: `cargo audit --deny warnings`, and again with `--file fuzz/Cargo.lock`, since the fuzz crate keeps its own lockfile.

@@ -161,17 +161,15 @@ fn an_ntp_clock_reads_the_servers_time() -> TestResult {
 
 #[test]
 fn an_ntp_clock_reaches_a_server_over_ipv6() -> TestResult {
-    if UdpSocket::bind("[::1]:0").is_ok() {
-        let servers = [
-            listening("[::1]:0", vec![0])?,
-            listening("[::1]:0", vec![0])?,
-            listening("[::1]:0", vec![0])?,
-        ];
-        // Real time passes here, so no test waits out the default deadline.
-        let servers = Servers::new(servers).answering_within(Duration::from_secs(4));
-        let clock = primed(servers)?;
-        assert_eq!(clock.now()?, around(START));
-    }
+    let servers = [
+        listening("[::1]:0", vec![0])?,
+        listening("[::1]:0", vec![0])?,
+        listening("[::1]:0", vec![0])?,
+    ];
+    // Real time passes here, so this waits far longer than the default second.
+    let servers = Servers::new(servers).answering_within(Duration::from_secs(10));
+    let clock = primed(servers)?;
+    assert_eq!(clock.now()?, around(START));
     Ok(())
 }
 
@@ -334,7 +332,8 @@ fn a_step_either_way_faults_the_clock_until_a_resync() -> TestResult {
         time.step(by);
         assert_eq!(clock.now(), Err(ClockFault::Jumped { by }));
         clock.resync()?;
-        assert!(clock.now().is_ok());
+        // The servers answer with the stepped system clock's time.
+        assert_read(&clock, START.wrapping_add_signed(by))?;
     }
     Ok(())
 }
@@ -345,8 +344,7 @@ fn a_suspend_the_monotonic_clock_misses_is_a_jump() -> TestResult {
     time.step(60_000_000_000);
     assert_eq!(clock.now(), Err(ClockFault::Jumped { by: 60_000_000_000 }));
     clock.resync()?;
-    assert!(clock.now().is_ok());
-    Ok(())
+    assert_read(&clock, START + 60 * SECOND)
 }
 
 #[test]
@@ -975,7 +973,7 @@ fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestRes
         ]);
         let clock = NtpClock::prime_with(scripted(servers), time.clone())?;
         time.advance(Duration::from_secs(1));
-        assert!(clock.now().is_ok());
+        assert_holds(clock.now()?, MONTH_END - 2 * SECOND);
         time.advance(Duration::from_secs(1));
         assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
         assert_eq!(clock.status().fault, Some(ClockFault::Unsynchronized));
@@ -984,7 +982,8 @@ fn a_clock_wont_read_past_an_announced_leap_second_until_it_resyncs() -> TestRes
         assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
         time.advance(Duration::from_secs(3));
         clock.resync()?;
-        assert!(clock.now().is_ok());
+        // The servers never leap: they answer with the system clock's time.
+        assert_read(&clock, MONTH_END + 2 * SECOND)?;
     }
     Ok(())
 }
@@ -1584,22 +1583,32 @@ proptest! {
                 _ => None,
             })
             .collect();
-        let agreeing = (-1..=1)
-            .map(|at| ahead.iter().filter(|&&tenths| tenths == at).count())
+        let (agreeing, majority_at) = (-1..=1)
+            .map(|at| (ahead.iter().filter(|&&tenths| tenths == at).count(), at))
             .max()
-            .unwrap_or(0);
+            .unwrap_or_default();
         let quorum = ahead.len() >= 3 && agreeing > ahead.len() / 2;
         let servers = listed.iter().zip(PLACES.iter()).filter_map(|(&kind, place)| place.get(kind));
         let primed = primed(scripted(servers));
         prop_assert_eq!(primed.is_ok(), quorum, "{:?}", primed.as_ref().err());
         match primed {
-            Ok(clock) => prop_assert!(clock.now().is_ok()),
+            Ok(clock) => {
+                let actual = START.wrapping_add_signed(i64::from(majority_at) * (SECOND / 10) as i64);
+                assert_holds(clock.now()?, actual);
+            }
             Err(failed) => match ahead.len() {
                 1 | 2 => prop_assert!(
                     matches!(failed, ClockError::TooFewAnswers { answered } if answered == ahead.len()),
                     "{failed}"
                 ),
-                0 => {}
+                0 if listed.is_empty() => {
+                    prop_assert!(matches!(failed, ClockError::NoServers), "{failed}");
+                }
+                0 => prop_assert!(
+                    matches!(failed, ClockError::Io(_))
+                        || matches!(failed, ClockError::Kiss(code) if &code == b"RATE"),
+                    "{failed}"
+                ),
                 _ => prop_assert!(matches!(failed, ClockError::Disagree), "{failed}"),
             },
         }

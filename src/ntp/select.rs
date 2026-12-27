@@ -251,6 +251,8 @@ mod tests {
     use super::*;
 
     proptest! {
+        #![proptest_config(crate::seeded())]
+
         #[test]
         fn the_selection_spans_every_point_a_majority_covers_and_no_other_edge(
             ranges in vec((-1_000i128..1_000, 0i128..500), 1..8),
@@ -299,17 +301,18 @@ mod tests {
         #[test]
         fn a_vote_with_an_honest_majority_holds_the_actual_offset(
             actual in -1_000i64..1_000,
-            honest in vec((-500i64..500, 0u64..500), 2..6),
-            lying in vec((-2_000i64..2_000, 0u64..500), 0..5),
+            // A vote needs three answers.
+            (honest, lying) in (2usize..6).prop_flat_map(|honest| (
+                vec((-500i64..500, 0u64..500), honest),
+                vec((-2_000i64..2_000, 0u64..500), usize::from(honest == 2)..honest),
+            )),
         ) {
-            let lying = lying.into_iter().take(honest.len() - 1);
             let answers: Vec<_> = honest
                 .iter()
                 .map(|&(off, extra)| Sample { offset: actual + off, bound: off.unsigned_abs() + extra })
-                .chain(lying.map(|(offset, bound)| Sample { offset, bound }))
+                .chain(lying.into_iter().map(|(offset, bound)| Sample { offset, bound }))
                 .map(|sample| (sample, None))
                 .collect();
-            prop_assume!(answers.len() >= MIN_ANSWERS);
             let Ok(vote) = vote(&answers) else {
                 return Err(TestCaseError::fail("a majority holds the actual offset"));
             };
@@ -331,8 +334,17 @@ mod tests {
                 .into_iter()
                 .map(|(offset, bound, leap)| (Sample { offset, bound }, leap))
                 .collect();
-            let Ok(vote) = vote(&answers) else { return Ok(()) };
             let ranges: Vec<_> = answers.iter().map(|(sample, _)| range(sample)).collect();
+            let vote = match vote(&answers) {
+                Ok(vote) => vote,
+                Err(failed) => {
+                    prop_assert!(matches!(failed, ClockError::Disagree), "{failed}");
+                    for &range in &ranges {
+                        prop_assert!(!holds_a_majority_point(&ranges, range), "{ranges:?}");
+                    }
+                    return Ok(());
+                }
+            };
             for (&range, &trueticker) in ranges.iter().zip(&vote.truetickers) {
                 prop_assert_eq!(trueticker, holds_a_majority_point(&ranges, range));
             }

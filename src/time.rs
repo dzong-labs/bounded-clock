@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn the_os_system_clock_reads_between_the_readings_around_it() {
+    fn the_os_system_clock_reads_the_system_clock() {
         let reads = [1_791_417_600_000_000_700, 1_791_417_601_000_009_100];
         let (wall, asked) = scripted(&reads, || [OsTime.wall(), OsTime.wall()]);
         assert_eq!(wall, reads);
@@ -557,8 +557,9 @@ mod tests {
         let reads = [
             0, 1_000, 2_000, 7, 3_000, 4_000, 20_000, 15_000, 15_000, 7, 15_000, 15_000,
         ];
-        let ((first, second), _) = scripted(&reads, || (OsTime.moment(), OsTime.moment()));
+        let ((first, second), asked) = scripted(&reads, || (OsTime.moment(), OsTime.moment()));
         assert!(!first.suspended_before(second), "{first:?} {second:?}");
+        assert_eq!(asked.len(), reads.len());
     }
 
     #[cfg(target_os = "linux")]
@@ -678,6 +679,31 @@ mod tests {
         assert_eq!(asked, [moment, moment].concat());
     }
 
+    // Yields between a moment's two monotonic reads, so that an advance can
+    // fall there even on one CPU.
+    #[cfg(feature = "test-util")]
+    struct Yielding(Arc<ManualTime>);
+
+    #[cfg(feature = "test-util")]
+    impl TimeSource for Yielding {
+        fn wall(&self) -> u64 {
+            self.0.wall()
+        }
+
+        fn monotonic(&self) -> u64 {
+            TimeSource::monotonic(&self.0)
+        }
+
+        fn unslewed(&self) -> u64 {
+            thread::yield_now();
+            TimeSource::unslewed(&self.0)
+        }
+
+        fn awake(&self) -> u64 {
+            TimeSource::awake(&self.0)
+        }
+    }
+
     #[cfg(feature = "test-util")]
     #[test]
     fn manual_time_advanced_beside_a_moment_tells_no_suspend() {
@@ -688,17 +714,35 @@ mod tests {
             let (time, done) = (time.clone(), done.clone());
             move || {
                 while !done.load(Ordering::Relaxed) {
-                    time.advance(Duration::from_nanos(1));
+                    // Yielding lets the reader run on one CPU; a burst between
+                    // yields keeps reads landing inside an advance.
+                    for _ in 0..1_000 {
+                        time.advance(Duration::from_nanos(1));
+                    }
+                    thread::yield_now();
                 }
             }
         });
+        let time = Yielding(time);
         let first = time.moment();
-        let told = (0..100_000)
-            .map(|_| time.moment())
-            .find(|&moment| first.suspended_before(moment));
+        let mut told = None;
+        let mut overlapped = 0;
+        for _ in 0..1_000_000 {
+            if overlapped == 100 {
+                break;
+            }
+            let moment = time.moment();
+            if first.suspended_before(moment) {
+                told = Some(moment);
+                break;
+            }
+            // Its two monotonic reads differ only if an advance fell between.
+            overlapped += u32::from(moment.uncertainty > 0);
+        }
         done.store(true, Ordering::Relaxed);
         assert!(advancing.join().is_ok());
         assert_eq!(told, None);
+        assert_eq!(overlapped, 100);
     }
 
     #[test]

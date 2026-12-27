@@ -581,7 +581,12 @@ mod tests {
         };
         let clock = NtpClock::holding(Servers::none(), sample, time.clone());
         for _ in 0..3 {
-            clock.now()?;
+            let before = time.time.wall();
+            let reading = clock.now()?;
+            // Of equally wide moments the first is kept, and its system clock
+            // is read fourth.
+            let actual = before + 40 * MS;
+            assert!(holds(reading, actual), "{actual} {reading:?}");
         }
         Ok(())
     }
@@ -653,7 +658,7 @@ mod tests {
                     let passed = [SECOND, SECOND + 1_000, 2 * SECOND];
                     reads.extend(passed.iter().flat_map(|&at| moment(at, read_on)));
                     reads.extend(moment(3 * SECOND, read_on));
-                    scripted(&reads, || {
+                    let (ran, asked) = scripted(&reads, || {
                         let sample = Sample { offset: 0, bound };
                         let clock = NtpClock::holding(Servers::none(), sample, OsTime);
                         let mut earliest = crate::Nanos(0);
@@ -673,8 +678,9 @@ mod tests {
                         let first = clock.sampled.time().moment();
                         assert!(first.monotonic >= 3 * SECOND - APART, "{first:?}");
                         TestResult::Ok(())
-                    })
-                    .0?;
+                    });
+                    ran?;
+                    assert_eq!(asked.len(), reads.len());
                 }
             }
         }
@@ -885,7 +891,7 @@ mod fault_on_detection {
 mod across_a_leap {
     use std::{sync::Arc, time::Duration};
 
-    use proptest::{collection::vec, prelude::*, test_runner::RngSeed};
+    use proptest::{collection::vec, prelude::*};
 
     use super::fixtures::{MONTH_END, agreed};
     use super::packet::Answer;
@@ -896,9 +902,8 @@ mod across_a_leap {
 
     fn config() -> ProptestConfig {
         ProptestConfig {
-            rng_seed: RngSeed::Fixed(20_261_008),
             max_shrink_iters: 64,
-            ..ProptestConfig::default()
+            ..crate::seeded()
         }
     }
 
