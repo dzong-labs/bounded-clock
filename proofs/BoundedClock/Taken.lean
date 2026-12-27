@@ -319,6 +319,17 @@ theorem never_without_a_suspend {S : Suspends} {r n : Moment}
   unfold Moment.suspendedBefore
   omega
 
+/-- A suspend since a moment is told of every moment read after it, so it
+faults each read until a sync takes a newer sample. -/
+theorem a_suspend_stays_told {S : Suspends} {r n : Moment} {t : Int} (taken : Timed S r)
+    (now : Timed S n) (slept : S.total (lo r) < S.total t) (order : lo r ≤ t) (later : t ≤ hi n) :
+    r.suspendedBefore n := by
+  have := taken.most_le
+  have := now.least_ge
+  have := S.mono _ _ later
+  unfold Moment.suspendedBefore
+  rcases S.long _ _ order with h | h <;> omega
+
 /-- A sample `Taken::range` reads has no more suspended at
 the end of the call's moment than at the start of its own. -/
 theorem range_never_across_a_suspend {S : Suspends} {t : Taken} {m : Moment}
@@ -341,6 +352,10 @@ private def slept : Suspends where
 
 private def before : Moment := ⟨100, 100, 4, 100, 0, 0⟩
 private def after : Moment := ⟨2000, 2000, 4, 2000, 500, 500⟩
+
+example : before.suspendedBefore after :=
+  a_suspend_stays_told (S := slept) (t := 1000) ⟨by decide, by decide⟩ ⟨by decide, by decide⟩
+    (by decide) (by decide) (by decide)
 
 /-- A suspend that meets every hypothesis above: the sample from before it is
 refused, and one from after it is read. -/

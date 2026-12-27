@@ -582,20 +582,22 @@ mod model {
         (measured + beyond).min(U64_MAX)
     }
 
-    pub(crate) fn widening(from: Moment, to: Moment) -> Option<i128> {
+    pub(crate) fn widening(from: Moment, to: Moment) -> Result<i128, ClockFault> {
         if from.suspended_at_most < to.suspended_at_least
             || to.suspended_at_most < from.suspended_at_least
         {
-            return None;
+            return Err(ClockFault::Unsynchronized);
         }
         let counted = (i128::from(to.monotonic) - i128::from(from.monotonic)).max(0);
         let jump = i128::from(to.wall) - i128::from(from.wall) - counted;
         let slack = (i128::from(from.uncertainty) + i128::from(to.uncertainty)).min(U64_MAX);
         let excused = (2 * (counted * 500 / 1_000_000).min(U64_MAX)).min(U64_MAX);
         if JUMP_LIMIT + slack + excused < jump.abs() {
-            return None;
+            return Err(ClockFault::Jumped {
+                by: clamp_i64(jump),
+            });
         }
-        Some((jump.abs().min(U64_MAX) + slack).min(U64_MAX))
+        Ok((jump.abs().min(U64_MAX) + slack).min(U64_MAX))
     }
 
     pub(super) fn meet(ranges: &[(i128, i128)]) -> Option<(i128, i128)> {
@@ -638,12 +640,41 @@ mod model {
         })
     }
 
-    pub(super) fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
+    pub(super) fn range(
+        taken: &Taken,
+        now: Moment,
+        drift: Drift,
+    ) -> Result<(i128, i128), ClockFault> {
         let widen = widening(taken.at, now)?;
         let elapsed = (i128::from(now.unslewed) - i128::from(taken.at.unslewed)).max(0);
         let center = i128::from(taken.at.wall) + i128::from(taken.sample.offset) + elapsed;
         let bound = i128::from(taken.sample.bound) + grown(drift, elapsed) + widen;
-        Some((center - bound, center + bound))
+        Ok((center - bound, center + bound))
+    }
+
+    // `reading` in proofs/BoundedClock/Now.lean.
+    pub(super) fn read(
+        samples: &[Taken],
+        drift: Drift,
+        pending: Option<LeapSecond>,
+        now: Moment,
+    ) -> Result<Reading, ClockFault> {
+        let (newest, older) = samples.split_last().ok_or(ClockFault::Unsynchronized)?;
+        let ours = range(newest, now, drift)?;
+        if breaks(drift) {
+            return Err(ClockFault::Drifted);
+        }
+        let mut ranges: Vec<_> = older
+            .iter()
+            .filter_map(|taken| range(taken, now, drift).ok())
+            .collect();
+        ranges.push(ours);
+        let (low, high) = meet(&ranges).ok_or(ClockFault::Drifted)?;
+        let reading = spanning(low, high).ok_or(ClockFault::Unsynchronized)?;
+        if pending.is_some_and(|leap| reading.latest.0 >= leap.month_end - SECOND) {
+            return Err(ClockFault::Unsynchronized);
+        }
+        Ok(reading)
     }
 
     fn pair(earlier: &Taken, later: &Taken) -> Option<(i128, i128)> {
@@ -750,13 +781,11 @@ mod model {
         }
         let fresh = synced.taken;
         let drift = drift_of(&window.samples);
-        let Some(ours) = range(&fresh, fresh.at, drift) else {
-            return Err(ClockFault::Unsynchronized);
-        };
+        let ours = range(&fresh, fresh.at, drift)?;
         let mut samples = Vec::new();
         let mut earlier = Vec::new();
         for &taken in &window.samples {
-            if let Some(read) = range(&taken, fresh.at, drift) {
+            if let Ok(read) = range(&taken, fresh.at, drift) {
                 samples.push(taken);
                 earlier.push(read);
             }
@@ -838,7 +867,7 @@ pub(crate) mod verification {
     fn matches_the_model(to: u64, slewed: u64, drift: Drift) {
         let taken = far(0);
         let now = later(taken.at, to, slewed);
-        assert_eq!(taken.range(now, drift).ok(), range(&taken, now, drift));
+        assert_eq!(taken.range(now, drift), range(&taken, now, drift));
     }
 
     macro_rules! range_harnesses {
@@ -974,6 +1003,70 @@ pub(crate) mod verification {
             assert!(reading.earliest <= reading.latest);
             assert_eq!(floor.earliest, reading.earliest);
         }
+    }
+
+    // The drift is given, since measuring one from two free samples takes past
+    // nine minutes.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_window_of_one_faults_as_the_model_does() {
+        let newest = far(0);
+        let drift = Drift {
+            measured: kani::any::<bool>().then_some((FASTEST_PPB + 1, FASTEST_PPB + 1)),
+            allowance: MAX_DRIFT_PPB,
+            baseline: 0,
+        };
+        let pending = a_leap();
+        let now = later(newest.at, 64_000_000_000, 64_000_000_000);
+        let window = Window {
+            older: VecDeque::new(),
+            newest,
+            drift,
+            leaps: Leaps {
+                pending,
+                passed: None,
+            },
+        };
+        let read = window.read(now);
+        assert_eq!(read, model::read(&[newest], drift, pending, now));
+        kani::cover!(read.is_ok());
+        kani::cover!(matches!(read, Err(ClockFault::Unsynchronized)));
+        kani::cover!(matches!(read, Err(ClockFault::Jumped { .. })));
+        kani::cover!(matches!(read, Err(ClockFault::Drifted)));
+    }
+
+    // Two symbolic samples take past nine minutes; only their offsets' gap
+    // is free here, for the fault of ranges that don't meet.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_window_whose_ranges_may_not_meet_faults_as_the_model_does() {
+        let moment = Moment {
+            wall: 0,
+            monotonic: 0,
+            unslewed: 0,
+            uncertainty: 0,
+            suspended_at_most: 0,
+            suspended_at_least: 0,
+        };
+        let taken = |offset| Taken {
+            sample: Sample { offset, bound: 1 },
+            at: moment,
+        };
+        let older = taken(kani::any::<i8>().into());
+        let window = Window {
+            older: [older].into_iter().collect(),
+            newest: taken(0),
+            drift: Drift::UNMEASURED,
+            leaps: Leaps {
+                pending: None,
+                passed: None,
+            },
+        };
+        let samples = [older, taken(0)];
+        let read = window.read(moment);
+        assert_eq!(read, model::read(&samples, Drift::UNMEASURED, None, moment));
+        kani::cover!(read.is_ok());
+        kani::cover!(matches!(read, Err(ClockFault::Drifted)));
     }
 
     fn end() -> i128 {
@@ -2726,7 +2819,7 @@ mod histories {
 
     use proptest::{collection::vec, prelude::*, test_runner::RngSeed};
 
-    use super::model::{Floored, Held, breaks, drift_of, hold, meet, range, spanning, take};
+    use super::model::{Floored, Held, drift_of, hold, read, take};
     use super::*;
     use crate::ManualTime;
 
@@ -2791,26 +2884,11 @@ mod histories {
         vec(event, 1..60)
     }
 
-    // `Now.lean` and `Floor.lean` in proofs/BoundedClock.
-    fn read(window: &Held, floor: &mut Floored, now: Moment) -> Option<Reading> {
+    // `now` in proofs/BoundedClock/Fault.lean.
+    fn answer(window: &Held, floor: &mut Floored, now: Moment) -> Result<Reading, ClockFault> {
         let drift = drift_of(&window.samples);
-        let (newest, older) = window.samples.split_last()?;
-        let newest = range(newest, now, drift)?;
-        if breaks(drift) {
-            return None;
-        }
-        let mut ranges: Vec<_> = older
-            .iter()
-            .filter_map(|taken| range(taken, now, drift))
-            .collect();
-        ranges.push(newest);
-        let (low, high) = meet(&ranges)?;
-        let reading = spanning(low, high)?;
-        let pending = window.leaps.0;
-        if pending.is_some_and(|leap| reading.latest.0 >= leap.month_end - SECOND) {
-            return None;
-        }
-        hold(floor, reading).ok()
+        let raw = read(&window.samples, drift, window.leaps.0, now)?;
+        hold(floor, raw)
     }
 
     // Kani runs out of memory on `take`, so this stands in for a harness.
@@ -2978,9 +3056,9 @@ mod histories {
                     }
                     Event::Read => {
                         let now = time.moment();
-                        let reading = sampled.now().ok();
-                        prop_assert!(reading.is_none_or(|r| r.width() / 2 <= MAX_BOUND));
-                        prop_assert_eq!(reading, read(&model, &mut floor, now));
+                        let reading = sampled.now();
+                        prop_assert!(reading.map_or(true, |r| r.width() / 2 <= MAX_BOUND));
+                        prop_assert_eq!(reading, answer(&model, &mut floor, now));
                     }
                 }
                 agree(&sampled, &model);

@@ -12,7 +12,17 @@ otherwise each end clamped into `u64`, `0` below (E9) and `u64::MAX` above
 (E8). Actual time is a `Nanos` (A9), so neither clamp moves an end past it.
 -/
 
-namespace BoundedClock.Now
+namespace BoundedClock
+
+/-- `ClockFault`, with `Jumped`'s and `Regressed`'s `by`. -/
+inductive ClockFault where
+  | jumped (step : Int)
+  | drifted
+  | unsynchronized
+  | regressed (short : Nat)
+  deriving DecidableEq
+
+namespace Now
 
 open Sample Drift Taken Measured Meet
 
@@ -49,6 +59,10 @@ theorem spanning_none_iff {lo hi : Int} :
   unfold spanning
   split <;> simp [*]
 
+theorem clamp_mono {a b : Int} (h : a ≤ b) : clamp a ≤ clamp b := by
+  unfold clamp toU64 u64Max
+  split <;> split <;> omega
+
 /-- E8, E9: where the ranges meet holds actual time, and so does the reading
 `spanning` clamps from it. -/
 theorem spanning_brackets {lo hi τ : Int} {r : Span} (held : lo ≤ τ ∧ τ ≤ hi)
@@ -74,39 +88,77 @@ theorem spanning_wellFormed {lo hi : Int} {r : Span} (le : lo ≤ hi)
 
 def window (older : List Taken) (newest : Taken) : List Taken := older ++ [newest]
 
-/-- `Sampled::now`, over the window `older ++ [newest]` and its drift, `of`
-it: a fault when the measured range breaks the drift limit. `past` is `Leaps::may_be_past`, which only turns a reading into a
-fault. -/
-def now (older : List Taken) (newest : Taken) (m : Moment) (past : Nat → Bool) : Option Span :=
+/-- How far the system clock moved against the monotonic clock between the two
+moments, `wall::widening`'s `step`. -/
+def jump (a m : Moment) : Int := m.wall - a.wall - slewedElapsed a m
+
+/-- Why `Taken::range` faults, when it does. -/
+def rangeFault (t : Taken) (m : Moment) : ClockFault :=
+  if t.moment.suspendedBefore m then .unsynchronized else .jumped (clampI64 (jump t.moment m))
+
+/-- `Window::read`, over the window `older ++ [newest]` and its drift, `of` it,
+with the fault it returns. `past` is `Leaps::may_be_past`. -/
+def reading (older : List Taken) (newest : Taken) (m : Moment) (past : Nat → Bool) :
+    Except ClockFault Span :=
   let g := of (window older newest)
-  (range newest m g).bind fun _ =>
-    if breaksLimit (window older newest) then none
-    else (meet ((window older newest).filterMap (range · m g))).bind fun p =>
-      (spanning p.1 p.2).bind fun r => if past r.latest then none else some r
+  match range newest m g with
+  | none => .error (rangeFault newest m)
+  | some _ =>
+    if breaksLimit (window older newest) then .error .drifted
+    else match meet ((window older newest).filterMap (range · m g)) with
+      | none => .error .drifted
+      | some p =>
+        match spanning p.1 p.2 with
+        | none => .error .unsynchronized
+        | some r => if past r.latest then .error .unsynchronized else .ok r
+
+/-- What `reading` gives, when it gives a reading: what the guarantees that ask
+nothing of faults are about. -/
+def now (older : List Taken) (newest : Taken) (m : Moment) (past : Nat → Bool) : Option Span :=
+  (reading older newest m past).toOption
 
 example : now [⟨⟨100, 50⟩, ⟨1000, 500, 0, 500, 0, 0⟩⟩] ⟨⟨100, 7⟩, ⟨1000, 500, 2, 500, 0, 0⟩⟩
     ⟨11000, 10500, 3, 10500, 0, 0⟩ (fun _ => false) = some ⟨11082, 11118⟩ := by decide
 
+theorem now_some {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
+    {r : Span} (h : now older newest m past = some r) :
+    breaksLimit (window older newest) = false ∧ past r.latest = false ∧
+      ∃ p, meet ((window older newest).filterMap (range · m (of (window older newest)))) = some p ∧
+        spanning p.1 p.2 = some r := by
+  unfold now reading at h
+  dsimp only at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  rename_i within
+  split at h
+  · cases h
+  rename_i p met
+  split at h
+  · cases h
+  rename_i r' spanned
+  split at h
+  · cases h
+  rename_i ahead
+  cases h
+  exact ⟨by simpa using within, by simpa using ahead, p, met, spanned⟩
+
 theorem now_spans {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
     {r : Span} (h : now older newest m past = some r) :
     ∃ p, meet ((window older newest).filterMap (range · m (of (window older newest)))) = some p ∧
-      spanning p.1 p.2 = some r := by
-  simp only [now, Option.bind_eq_some_iff] at h
-  obtain ⟨_, _, h⟩ := h
-  split at h
-  · cases h
-  simp only [Option.bind_eq_some_iff] at h
-  obtain ⟨p, hp, r', hr, hpast⟩ := h
-  split at hpast
-  · cases hpast
-  · cases hpast
-    exact ⟨p, hp, hr⟩
+      spanning p.1 p.2 = some r :=
+  (now_some h).2.2
 
 /-- A window past the drift limit gives no reading. -/
 theorem now_faults_past_limit {older : List Taken} {newest : Taken} {m : Moment}
     {past : Nat → Bool} (h : breaksLimit (window older newest) = true) :
     now older newest m past = none := by
-  simp [now, h]
+  cases got : now older newest m past with
+  | none => rfl
+  | some r =>
+    rw [(now_some got).1] at h
+    cases h
 
 /-- G1 for `Sampled::now`. -/
 theorem now_wellFormed {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
@@ -162,4 +214,6 @@ theorem now_brackets_measured {older : List Taken} {newest : Taken} {m : Moment}
   exact range_contains_measured rd.a6 rd.seen hq hd held steady rd.counted ⟨rd.nanos, nanos.2⟩
     ⟨rd.valid, valid⟩ inRange hp
 
-end BoundedClock.Now
+end Now
+
+end BoundedClock

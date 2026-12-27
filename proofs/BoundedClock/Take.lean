@@ -206,6 +206,48 @@ theorem mem_raws_read {w : Window} {m : Moment} {p : Nat} {es : List Event} {x :
   simp only [raws]
   split <;> rename_i h <;> simp [h]
 
+theorem raws_append (w : Window) (pre post : List Event) :
+    raws w (pre ++ post) = raws w pre ++ raws (run w pre) post := by
+  induction pre generalizing w with
+  | nil => rfl
+  | cons e rest ih =>
+    cases e with
+    | sync _ _ s => exact ih (take w s).1
+    | read m p =>
+      simp only [List.cons_append, raws]
+      split <;> simp [ih w, run, Take.step]
+
+/-- A raw reading of a history is one of its reads, with the raw readings
+before it. -/
+theorem raws_split {es : List Event} {w : Window} {l₁ l₂ : List Floor.Read} {x : Floor.Read}
+    (h : raws w es = l₁ ++ x :: l₂) :
+    ∃ pre m post, es = pre ++ .read m x.2 :: post ∧ raws w pre = l₁ ∧
+      (run w pre).read m = some x.1 := by
+  induction es generalizing w l₁ with
+  | nil => simp [raws] at h
+  | cons e rest ih =>
+    cases e with
+    | sync start stored s =>
+      obtain ⟨pre, m, post, rfl, before, got⟩ := ih (w := (take w s).1) h
+      exact ⟨.sync start stored s :: pre, m, post, rfl, before, got⟩
+    | read m p =>
+      cases got : w.read m with
+      | none =>
+        simp only [raws, got] at h
+        obtain ⟨pre, m', post, rfl, before, got'⟩ := ih h
+        exact ⟨.read m p :: pre, m', post, rfl, by simp only [raws, got, before], got'⟩
+      | some r =>
+        simp only [raws, got] at h
+        cases l₁ with
+        | nil =>
+          cases h
+          exact ⟨[], m, rest, rfl, rfl, got⟩
+        | cons y l₁ =>
+          rw [List.cons_append] at h
+          injection h with head tail
+          obtain ⟨pre, m', post, rfl, before, got'⟩ := ih tail
+          exact ⟨.read m p :: pre, m', post, rfl, by simp only [raws, got, before, head], got'⟩
+
 theorem raws_instants {es : List Event} {w : Window} {x : Floor.Read} (h : x ∈ raws w es) :
     ∃ m, Event.read m x.2 ∈ es := by
   induction es generalizing w with

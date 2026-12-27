@@ -258,7 +258,7 @@ mod verification {
 
     fn model(answer: &Answer, stamped: Moment) -> Option<Sample> {
         let at = answer.at;
-        let widen = widening(at, stamped)?;
+        let widen = widening(at, stamped).ok()?;
         let elapsed = (i128::from(stamped.unslewed) - i128::from(at.unslewed)).max(0);
         let moved = i128::from(stamped.wall) - i128::from(at.wall);
         let offset = i128::from(answer.sample.offset) + elapsed - moved;

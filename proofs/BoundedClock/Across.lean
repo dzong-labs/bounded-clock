@@ -266,18 +266,8 @@ theorem short_of_the_last_second {deleted : Bool} {monthEnd : Nat} {unleapt : Na
 /-- `Sampled::now` returns no reading `past` rejects. -/
 theorem now_not_past {older : List Taken.Taken} {newest : Taken.Taken} {m : Taken.Moment}
     {past : Nat → Bool} {r : Span} (h : Now.now older newest m past = some r) :
-    past r.latest = false := by
-  simp only [Now.now, Option.bind_eq_some_iff] at h
-  obtain ⟨_, _, h⟩ := h
-  split at h
-  · cases h
-  simp only [Option.bind_eq_some_iff] at h
-  obtain ⟨_, _, _, _, h⟩ := h
-  split at h
-  · cases h
-  · rename_i short
-    cases h
-    simpa using short
+    past r.latest = false :=
+  (Now.now_some h).2.1
 
 section
 open Sample Drift Taken Measured Meet Now Select Vote Bracket

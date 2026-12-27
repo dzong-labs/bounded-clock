@@ -109,4 +109,32 @@ theorem meet_none_iff {ps : List (Int × Int)} (nonempty : ps ≠ []) :
     | none => rfl
     | some m => exact absurd ⟨m.1, meet_within hmeet⟩ hno
 
+/-- Each end of the fold is some range's. -/
+theorem fold_attained (x : Int × Int) (xs : List (Int × Int)) :
+    (∃ a ∈ x :: xs, (xs.foldl narrow x).1 = a.1) ∧
+      (∃ b ∈ x :: xs, (xs.foldl narrow x).2 = b.2) :=
+  fold_ends (L := fun y => ∃ a ∈ x :: xs, y = a.1) (H := fun y => ∃ b ∈ x :: xs, y = b.2) xs x
+    ⟨⟨x, List.mem_cons_self, rfl⟩, ⟨x, List.mem_cons_self, rfl⟩⟩
+    fun q hq => ⟨⟨q, List.mem_cons_of_mem _ hq, rfl⟩, ⟨q, List.mem_cons_of_mem _ hq, rfl⟩⟩
+
+/-- Where ranges meet starts at one's low end and ends at one's high end, and
+lies within all of them. -/
+theorem meet_some {ps : List (Int × Int)} {m : Int × Int} (h : meet ps = some m) :
+    (∃ a ∈ ps, m.1 = a.1) ∧ (∃ b ∈ ps, m.2 = b.2) ∧ (∀ x ∈ ps, x.1 ≤ m.1 ∧ m.2 ≤ x.2) ∧
+      m.1 ≤ m.2 := by
+  have le := meet_le h
+  cases ps with
+  | nil => cases h
+  | cons x xs =>
+    simp only [meet] at h
+    split at h
+    · cases h
+      have attained := fold_attained x xs
+      have ⟨⟨lo, up⟩, within⟩ := fold_within xs x
+      refine ⟨attained.1, attained.2, fun y hy => ?_, le⟩
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact ⟨lo, up⟩
+      · exact within y hy
+    · cases h
+
 end BoundedClock.Meet
