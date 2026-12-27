@@ -8,7 +8,7 @@ created: 2026-12-25
 
 # NTP is the only clock
 
-`NtpClock` is the only clock that reads actual time. The crate reads neither the kernel's error bound nor chrony. This supersedes [chrony or NTP says when a step is measured](chrony-or-ntp-says-when-a-step-is-measured.md) and [a cross-check serves the narrower of two clocks](a-cross-check-serves-the-narrower-of-two-clocks.md). [The spec](../specs/clock.md) says what the clock does.
+`NtpClock` is the only clock that reads actual time. The crate reads neither the kernel's error bound nor chrony. This replaces two earlier decisions, now only in the history: [chrony or NTP says when a step is measured](https://github.com/dzong-labs/bounded-clock/blob/6b089f800173fbb7a0b783efb5194b4b14e28912/docs/decisions/chrony-or-ntp-says-when-a-step-is-measured.md) and [a cross-check serves the narrower of two clocks](https://github.com/dzong-labs/bounded-clock/blob/6b089f800173fbb7a0b783efb5194b4b14e28912/docs/decisions/a-cross-check-serves-the-narrower-of-two-clocks.md). [The spec](../specs/clock.md) says what the clock does.
 
 ## The decision
 

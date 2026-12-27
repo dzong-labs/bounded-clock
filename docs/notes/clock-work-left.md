@@ -1,7 +1,7 @@
 ---
 title: Clock work left
 type: note
-summary: The clock in docs/specs/clock.md is built; what remains is deferred until a host with a reference clock or a server that prefers AES-128-GCM-SIV, or waits until the crate is on main.
+summary: The clock in docs/specs/clock.md is built; what remains is deferred until a host with a reference clock or a server that prefers AES-128-GCM-SIV. The cost of a reading under contention on Linux is still to be measured.
 status: evolving
 ---
 
@@ -9,7 +9,7 @@ status: evolving
 
 ## Where it stands
 
-The clock that [[clock]] specifies is built, the port and the clocks. What follows is outside the spec: work deferred, and checks that run once the crate is on main.
+The clock that [[clock]] specifies is built, the port and the clocks. What follows is outside the spec: work deferred, and one measurement.
 
 ## Deferred
 
@@ -27,9 +27,8 @@ The clock that [[clock]] specifies is built, the port and the clocks. What follo
 
   Other Rust NTS crates were no better reviewed than ours, or too young. So `nts.rs` stays, its parsers fuzzed instead. ntp-proto may still serve as a test oracle, its server checking that our client interoperates.
 
-## Once on main
+## To measure
 
-- Dispatch the `Clock platforms` workflow once: NTS from the public servers, on Linux. It then runs weekly.
 - Run `cargo bench` on Linux for `ntp_now` at 32 threads. `NtpClock` reads its window under a lock, and the cost under contention hasn't been measured.
 
 ## Checking Linux on Windows
