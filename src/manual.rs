@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use crate::{Clock, ClockFault, Nanos, Reading};
+use crate::{Clock, ClockFault, Reading};
 use tokio::sync::watch;
 
 #[derive(Debug)]
@@ -29,11 +29,11 @@ impl Clock for ManualClock {
         *self.state.borrow()
     }
 
-    fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
+    fn wait(&self, reading: Reading) -> impl Future<Output = Result<(), ClockFault>> + Send {
         let mut state = self.state.subscribe();
         async move {
             let done = |now: &Result<Reading, ClockFault>| match now {
-                Ok(now) => now.earliest > until,
+                Ok(now) => now.earliest > reading.latest,
                 Err(_) => true,
             };
             state

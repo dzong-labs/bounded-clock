@@ -75,11 +75,15 @@ fn ntp_status() -> Option<ClockStatus> {
 }
 
 #[divan::bench]
-fn ntp_wait_until_a_passed_time(bencher: divan::Bencher) {
+fn ntp_wait_on_a_passed_reading(bencher: divan::Bencher) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build();
+    let passed = Reading {
+        earliest: Nanos(0),
+        latest: Nanos(0),
+    };
     if let (Ok(runtime), Some(clock)) = (runtime, ntp()) {
-        bencher.bench_local(|| runtime.block_on(clock.wait(Nanos(0))));
+        bencher.bench_local(|| runtime.block_on(clock.wait(passed)));
     }
 }

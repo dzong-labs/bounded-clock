@@ -2,15 +2,17 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/dzong-labs/bounded-clock/badge)](https://scorecard.dev/viewer/?uri=github.com/dzong-labs/bounded-clock)
 
-A clock whose readings bound actual time. `now()` returns a `Reading { earliest, latest }` in nanoseconds since the Unix epoch: actual time is at or past `earliest` and not past `latest`. `wait(until)` resolves once the clock's `earliest` time is past `until`, so actual time is certainly past it.
+A clock whose readings bound actual time. `now()` returns a `Reading { earliest, latest }` in nanoseconds since the Unix epoch: actual time is at or past `earliest` and not past `latest`. `wait(reading)` resolves once the clock's `earliest` time is past `reading.latest`, so actual time is certainly past it.
 
 ```rust
 let reading = clock.now()?;      // a ClockFault when the clock can't be trusted
 stamp(reading.latest);           // no clock that reads actual time has passed this yet
-clock.wait(reading.latest).await?;
+clock.wait(reading).await?;
 // Any reading taken from now on, on any machine whose clock reads actual time,
 // has a later `latest`.
 ```
+
+`NtpClock`'s `wait` needs a tokio runtime with timers enabled, and panics without one ([#112](https://github.com/dzong-labs/bounded-clock/issues/112)).
 
 ## Clocks
 

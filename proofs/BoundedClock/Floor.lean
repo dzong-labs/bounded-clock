@@ -263,16 +263,16 @@ theorem honest_meets {τ : Nat → Nat} {es : List Read} (honest : Honest τ 0 e
 one, every later reading of the other has `latest` past the moment. -/
 theorem honest_commit_wait {τ : Nat → Nat} {es₁ es₂ : List Read} {w : Guarantees.Wait} {c : Call}
     (h₁ : Honest τ 0 es₁) (h₂ : Honest τ 0 es₂) (hw : (clockOf es₁).waits w)
-    (hc : (clockOf es₂).calls c) (after : w.res ≤ c.inv) : w.moment < c.reading.latest := by
+    (hc : (clockOf es₂).calls c) (after : w.res ≤ c.inv) : w.reading.latest < c.reading.latest := by
   have resolved := waits_resolved (k := clockOf es₁) hw
   exact commit_wait (waited_on (honest_served h₁ resolved.1).2 resolved)
     (honest_served h₂ hc).2.bracketed after
 
 /-- G8 on the floor's clock, however wrong its raw readings: once a wait
-resolves, every later reading has its moment passed. -/
+resolves, every later reading is past what it waited on. -/
 theorem waited_stays_passed {es : List Read} {w : Guarantees.Wait} {c : Call}
     (locked : Locked es) (hw : (clockOf es).waits w) (hc : (clockOf es).calls c)
-    (after : w.res ≤ c.inv) : w.moment < c.reading.earliest :=
+    (after : w.res ≤ c.inv) : w.reading.latest < c.reading.earliest :=
   (waits_resolved (k := clockOf es) hw).stays_passed (keeps_earliest locked) hc after
 
 end BoundedClock.Floor

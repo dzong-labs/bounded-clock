@@ -15,7 +15,7 @@ These symbols carry over to the Lean statements.
 - `τ : Instant → ℤ` is actual time in nanoseconds since the Unix epoch, on the clock's declared timescale (A1). A smeared timescale is non-decreasing. UTC is non-decreasing except at a leap second (E25, E26). Two distinct instants can share a nanosecond.
 - `Nanos` ranges over `[NANOS_MIN, NANOS_MAX]`.
 - A call `c` to `now` has an invocation instant `inv c` and a return instant `ret c`, with `inv c ≤ ret c`. If it returns `Ok r`, `r` is the reading of `c`.
-- A call `w` to `wait u` starts at `inv w` and resolves at `res w`, the instant the future returns `Ready` to its poller.
+- A call `w` to `wait r`, on a reading `r`, starts at `inv w` and resolves at `res w`, the instant the future returns `Ready` to its poller.
 - Moment `x` has *passed* at instant `t` iff `τ t > x`. It has *not yet arrived* iff `τ t < x`. At `τ t = x` it is neither.
 - `width r = r.latest − r.earliest`.
 - A *clock* is one constructed `Clock` value in one process. A restart ends it.
@@ -23,43 +23,41 @@ These symbols carry over to the Lean statements.
 
 ## Guarantees
 
-G11, commit-wait, is the guarantee the clock exists for: a cluster of machines orders its events by their stamps. The rest either support it or serve the other uses.
+G11, commit-wait, is the guarantee the clock exists for: a cluster of machines orders its events by their stamps. The rest support it.
 
-G1. **Well-formed.** If `now` returns `Ok r`, then `r.earliest ≤ r.latest`. Rests on no assumption. Uses: all.
+G1. **Well-formed.** If `now` returns `Ok r`, then `r.earliest ≤ r.latest`. Rests on no assumption.
 
-G2. **Bracket.** If call `c` returns `Ok r`, then `r.earliest ≤ τ t ≤ r.latest` for some instant `t` with `inv c ≤ t ≤ ret c`. The caller doesn't learn which instant. Rests on A1–A9 and A11. Because of the floor of G7, they must have held at every reading since the clock was built, not only at `c`: an `earliest` that was wrong, but short of every later `latest`, is given again with nothing to show it (E47). Uses: all.
+G2. **Bracket.** If call `c` returns `Ok r`, then `r.earliest ≤ τ t ≤ r.latest` for some instant `t` with `inv c ≤ t ≤ ret c`. The caller doesn't learn which instant. Rests on A1–A9 and A11. Because of the floor of G7, they must have held at every reading since the clock was built, not only at `c`: an `earliest` that was wrong, but short of every later `latest`, is given again with nothing to show it (E47).
 
-G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`. An inserted UTC leap second breaks that monotonicity; there G3 follows from G2 and A7, since the clock gives no reading across the repeated second (E25). Rests on A1–A9 and A11. Uses: 2, 3, 5.
+G3. **Verdicts.** For call `c` with `Ok r` and moment `x`: if `r.earliest > x`, then `x` has passed at every `t ≥ ret c`. If `r.latest < x`, then `x` had not yet arrived at any `t ≤ inv c`. Otherwise the clock asserts nothing about `x`. Follows from G2 and the monotonicity of `τ`. An inserted UTC leap second breaks that monotonicity; there G3 follows from G2 and A7, since the clock gives no reading across the repeated second (E25). Rests on A1–A9 and A11.
 
-G4. **Wait soundness.** If `wait u` resolves `Ok` at `res w`, then `τ (res w) > u`. The inequality is strict. Rests on A1–A9 and A11. Uses: 1, 2, 5.
+G4. **Wait soundness.** If `wait r` resolves `Ok` at `res w`, then `τ (res w) > r.latest`. The inequality is strict. Rests on A1–A9 and A11.
 
-G5. **Wait progress.** Suppose `wait u` is pending, `u < NANOS_MAX`, and from instant `t₀` on every `now` call would return `Ok` with width at most `W`. Then the wait resolves by the first instant `t` with `τ t > u + W`, plus the scheduling slack `σ` of A10. If `r.earliest > u` already holds for the first reading the wait takes, the wait resolves `Ok` on its first poll without sleeping. Rests on A1–A11. Uses: 1, 2, 5.
+G5. **Wait progress.** Let `r` be a reading this clock gave, and suppose every `now` call a `wait r` makes returns `Ok`. The wait resolves by the time actual time is past `r.latest` plus the width of the reading it last slept on, plus `σ` of A10. If its first reading is already past `r.latest`, it resolves `Ok` on its first poll without sleeping. Rests on A1–A11.
 
-G6. **Wait faults.** If `wait u` resolves `Err`, the clock faulted at some instant in `[inv w, res w]`. A wait that reads a fault resolves `Err` at once; the caller decides whether to wait again. Rests on no assumption. Uses: 1, 2.
+G6. **Wait faults.** If `wait r` resolves `Err`, the clock faulted at some instant in `[inv w, res w]`. A wait that reads a fault resolves `Err` at once; the caller decides whether to wait again. Rests on no assumption.
 
-G7. **Monotone earliest per clock.** For calls `c₁`, `c₂` on the same clock with `ret c₁ ≤ inv c₂`, both `Ok`, `r₂.earliest ≥ r₁.earliest`, whatever actual time does between them. The clock enforces it by never returning an `earliest` below the highest it has returned, its floor, and faulting `Regressed` when a reading's `latest` is short of it (E45, E46). Nothing resets the floor, at a leap second included. Rests on no assumption. Uses: 2, 3, 5.
+G7. **Monotone earliest per clock.** For calls `c₁`, `c₂` on the same clock with `ret c₁ ≤ inv c₂`, both `Ok`, `r₂.earliest ≥ r₁.earliest`, whatever actual time does between them. The clock enforces it by never returning an `earliest` below the highest it has returned, its floor, and faulting `Regressed` when a reading's `latest` is short of it (E45, E46). Nothing resets the floor, at a leap second included. Rests on no assumption.
 
-G8. **Passed stays passed per clock.** If `wait u` on a clock resolves `Ok`, every later `Ok` reading on that clock, from a call with `inv c ≥ res w`, has `r.earliest > u`. Follows from G7 and the wait resolving only on a reading of that clock whose `earliest` is past `u`. Rests on no assumption. Uses: 2, 5.
+G8. **Passed stays passed per clock.** If `wait r` on a clock resolves `Ok`, every later `Ok` reading on that clock, from a call with `inv c ≥ res w`, has `earliest > r.latest`. Follows from G7 and the wait resolving only on a reading of that clock whose `earliest` is past `r.latest`. Rests on no assumption.
 
-G9. **Cross-machine consistency.** For honest clocks on any machines, calls `c₁`, `c₂` with `ret c₁ ≤ inv c₂`, both `Ok`: `r₁.earliest ≤ r₂.latest`. No later honest reading anywhere calls a moment not yet arrived after an earlier one called it passed. Follows from G2 on both clocks and A1. Uses: 2, 3, 4.
+G9. **Cross-machine consistency.** For honest clocks on any machines, calls `c₁`, `c₂` with `ret c₁ ≤ inv c₂`, both `Ok`: `r₁.earliest ≤ r₂.latest`. No later honest reading anywhere calls a moment not yet arrived after an earlier one called it passed. Follows from G2 on both clocks and A1.
 
-G10. **Ordering.** For honest clocks on any machines, calls `c₁`, `c₂`, both `Ok`: if `r₁.latest < r₂.earliest`, then the instant `c₁` measured precedes the one `c₂` measured, so `inv c₁ < ret c₂`. The calls themselves may overlap, since each reading brackets only one instant of its call. Follows from G2 and A1. Uses: 4.
+G10. **Ordering.** For honest clocks on any machines, calls `c₁`, `c₂`, both `Ok`: if `r₁.latest < r₂.earliest`, then the instant `c₁` measured precedes the one `c₂` measured, so `inv c₁ < ret c₂`. The calls themselves may overlap, since each reading brackets only one instant of its call. Follows from G2 and A1.
 
-G11. **Commit-wait.** Let `s` be any `Nanos`. If `wait s` on an honest clock resolves `Ok` at `res w`, then every `Ok` reading from a call `c` on any honest clock with `inv c ≥ res w` has `r.latest > s`. With `s` taken as the `latest` of the writer's reading, every write that starts after the acknowledgement stamps later. Follows from G2, G4 and A1. Uses: 1, 5.
+G11. **Commit-wait.** Let `r` be any reading. If `wait r` on an honest clock resolves `Ok` at `res w`, then every `Ok` reading `r′` from a call `c` on any honest clock with `inv c ≥ res w` has `r′.latest > r.latest`. With `r` the writer's reading and `r.latest` its stamp, every write that starts after the acknowledgement stamps later. Follows from G2, G4 and A1.
 
-G12. **Lease exclusion.** Let the holder's call `c_h` return `Ok r_h` with `r_h.latest < x`. Let the grantor's call `c_g` return `Ok r_g` with `r_g.earliest > x`, or let the grantor's `wait x` resolve `Ok`. Then every instant `a ≤ inv c_h` precedes every instant `b ≥ ret c_g` (or `b ≥ res w`). Holder and grantor may be on different honest machines. Follows from G2, G4 and A1. Uses: 2.
+G13. **Fault on detection.** If, at a call, the clock has detected a violation of a detectable assumption that it cannot absorb by widening, `now` returns `Err` and no pending `wait` resolves `Ok` from that state. Detectable violations are marked in the assumptions. They are not hypotheses of G2 or G4, because the clock faults instead. Rests on no assumption.
 
-G13. **Fault on detection.** If, at a call, the clock has detected a violation of a detectable assumption that it cannot absorb by widening, `now` returns `Err` and no pending `wait` resolves `Ok` from that state. Detectable violations are marked in the assumptions. They are not hypotheses of G2 or G4, because the clock faults instead. Rests on no assumption. Uses: all.
+G14. **No reading before sync.** No clock gives an `Ok` reading before a sync that meets the quorum rule of A2. A clock syncs when it's built, so none exists unsynced. Rests on no assumption.
 
-G14. **No reading before sync.** No clock gives an `Ok` reading before a sync that meets the quorum rule of A2. A clock syncs when it's built, so none exists unsynced. Rests on no assumption. Uses: all, after restarts.
-
-G15. **Width cap.** Every `Ok` reading has `(latest − earliest) / 2 ≤ 1 s`, rounded down (`MAX_BOUND`). A reading that would be wider is an `Err`. Rests on no assumption. Uses: 6.
+G15. **Width cap.** Every `Ok` reading has `(latest − earliest) / 2 ≤ 1 s`, rounded down (`MAX_BOUND`). A reading that would be wider is an `Err`. Rests on no assumption.
 
 ## Assumptions
 
 Each assumption is either *trusted* (the clock cannot see it fail; a failure can break a guarantee silently) or *detectable* (the clock can see some failures and must fault or widen, per G13). Two concern the system clock: A6, for a pause, and A8, for the NTP era. No reading takes actual time from it. No assumption bounds network delay or its asymmetry.
 
-A1. **Declared timescale.** Each clock declares its timescale, and its guarantees hold against it. *UTC*: Unix time as NTP and NTS deliver it. An inserted leap repeats a second, a deleted one skips a second, and servers announce a leap with the leap indicator. *Smeared*: UTC with each leap spread over a published window, such as 24 hours linear from noon to noon, so time never repeats or skips. Near a leap the two differ by up to a second. A source on a different timescale from its clock is faulty near a leap. Clocks whose readings are compared (G9–G12) share one timescale. Trusted.
+A1. **Declared timescale.** Each clock declares its timescale, and its guarantees hold against it. *UTC*: Unix time as NTP and NTS deliver it. An inserted leap repeats a second, a deleted one skips a second, and servers announce a leap with the leap indicator. *Smeared*: UTC with each leap spread over a published window, such as 24 hours linear from noon to noon, so time never repeats or skips. Near a leap the two differ by up to a second. A source on a different timescale from its clock is faulty near a leap. Clocks whose readings are compared (G9–G11) share one timescale. Trusted.
 
 A2. **Quorum of correct sources.** In every sync the clock uses, at least three sources answer, and at most `f` of the `n` that answered are faulty, with `2f < n`: the correct sources are a majority. A source is correct iff every timestamp it sends lies within its declared root distance of `τ` at the instant it was taken. The count is detectable: with one or two answers the sync fails with `TooFewAnswers`, and with none as E11 says. The majority is trusted, and detectable in part: if no point is covered by more than half the source intervals, the correct sources are not a majority, and the sync fails with `Disagree`. Sources reporting leap indicator 3, stratum 0 or 16, or a kiss code are excluded before counting.
 
@@ -72,7 +70,7 @@ A5. **Drift bound.** The source `m : Instant → ℤ` that the clock ages its sa
 A6. **Suspends, steps and pauses.** The clock ages a sample on the unslewed source of A5, and compares the system clock with the monotonic source, `TimeSource::monotonic`, only to notice time that source missed. It never takes actual time from the system clock, so it needs no time service on the host, and needs nothing of one but what this assumption says. The monotonic source is slewed as the system clock is, `CLOCK_BOOTTIME` on Linux, so a slew doesn't show as a move between them.
    - *Suspends.* The platform counts a suspend only as well as it estimates the time slept. Detectable: a suspend changes `TimeSource::monotonic` less `TimeSource::awake`, `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC` on Linux, which nothing else changes, and no sample is read across a change ([suspends](specs/clock.md#suspends)). Trusted: a suspend adds to that difference more than twice the longest time a moment's reads of the two clocks are held apart. One that adds less, or nothing, isn't told, and readings can miss actual time by the time slept without a fault (E56). Off Linux no suspend is told apart from a pause.
    - *Steps.* Whoever steps the system clock moves it against the monotonic source. Detectable: the clock widens its readings by the move up to a limit, and faults `Jumped` past it; a move during a sync widens that sync's sample, or fails the sync. It can't tell a step from a pause, so it treats both alike, and a step costs width or a fault, never a wrong reading, unless it hides a pause.
-   - *Pauses.* A pause is time no monotonic source counts, as when a virtual machine is paused or migrated. Trusted: where one falls between a sample and a reading, by the reading the system clock has moved ahead of the monotonic source by at least the actual time passed, pause included, less the unslewed time counted and the drift allowance, which is what a bound grows by over that span (`Drift::grown` of its unslewed time). The same is trusted between a request and the moment the sync stores its sample, where the allowance is the drift limit. Then the move shows and is widened for, or faults. An exchange's T4 is counted on the unslewed source, so a pause during the exchange leaves it short by no more than the pause, which the widening covers. Two things break this, both known limitations, and `latest` can then fall short of actual time without a fault. The system clock misses the pause too, as a guest's does until its host, or a time service, steps it right; one that slews it right moves the monotonic source with it, so the pause never shows (E58). Or the system clock is moved back over the same span (E39). Where a time service corrects the monotonic source's frequency, so that it counts actual time, the difference between the two sources is the unslewed clock's own shortfall, so a step back can hide a pause even within the allowance. A `latest` too small breaks G2 for uses 1, 2 and 3.
+   - *Pauses.* A pause is time no monotonic source counts, as when a virtual machine is paused or migrated. Trusted: where one falls between a sample and a reading, by the reading the system clock has moved ahead of the monotonic source by at least the actual time passed, pause included, less the unslewed time counted and the drift allowance, which is what a bound grows by over that span (`Drift::grown` of its unslewed time). The same is trusted between a request and the moment the sync stores its sample, where the allowance is the drift limit. Then the move shows and is widened for, or faults. An exchange's T4 is counted on the unslewed source, so a pause during the exchange leaves it short by no more than the pause, which the widening covers. Two things break this, both known limitations, and `latest` can then fall short of actual time without a fault. The system clock misses the pause too, as a guest's does until its host, or a time service, steps it right; one that slews it right moves the monotonic source with it, so the pause never shows (E58). Or the system clock is moved back over the same span (E39). Where a time service corrects the monotonic source's frequency, so that it counts actual time, the difference between the two sources is the unslewed clock's own shortfall, so a step back can hide a pause even within the allowance. A `latest` too small breaks G2.
 
 A7. **Leap knowledge.** On UTC, the clock learns of a leap from the leap indicator of the servers it syncs with, on the last day of the month. A leap can occur at any month end and can be an insertion or a deletion. For a leap to be handled, a clock must have synced with servers announcing it before its readings or actual time reach the month's last second. Trusted. A clock that hasn't doesn't fault: its readings across the leap can be a second off, a wait on it can resolve early, and an `earliest` it gave from them lasts as in E47 (E28, E48).
 
@@ -80,7 +78,7 @@ A8. **Era anchor.** When a request is sent, the system clock is within 2³¹ s, 
 
 A9. **Range.** `NANOS_MIN ≤ τ t ≤ NANOS_MAX` at every instant the clock is used. Trusted.
 
-A10. **Scheduling.** The process runs, and the executor polls a woken future within slack `σ`. Trusted. Used only for progress (G5).
+A10. **Scheduling.** The process runs, so a wait goes on reading the clock as actual time advances, and the executor polls a woken future within slack `σ`. `σ` covers all a pass of a wait takes, in actual time, beyond its sleep's length: the `now` calls, the poll, the timer's overrun and a second a leap deletes, for a sleep of at most a reading's width and 1 ns, with the host not suspended. Trusted. Used only for progress (G5).
 
 A11. **Steady rate.** The clock measures its drift allowance from its window, which assumes two things of the unslewed source's rate beyond A5. *Steady across the window*: between the window's samples, `m` runs at one rate `ν` against actual time. For the instants `a`, `b` at which any two samples were taken, `(τ b − τ a) − (m b − m a) = ν · (m b − m a)`. A steady line needn't pass through whole nanoseconds, so here `τ` is read more finely than `ℤ`, as the Lean statement reads it in units of `1/q` ns. *Within the floor during a read*: the `baseline` is the unslewed span from the window's oldest sample to its newest. Over that much unslewed time past the newest sample, the rate stays within 20 ppm (`FLOOR_PPB`) of `ν`. For a read at unslewed time `e` past the newest sample, let `e′ = min(e, baseline)` and let `d` be the actual time that passes while `m` counts `e′`. Then `|(d − e′) − ν · e′| ≤ 20 ppm · e′`. Past the baseline, A5 alone bounds the rate. A window that can't measure has no baseline, and A5 alone covers it.
 
@@ -99,14 +97,13 @@ A violation can make a reading miss actual time without a fault (E40). A rate th
 | G9 | A1–A9 and A11 on both clocks, one timescale |
 | G10 | A1–A9 and A11 on both clocks, one timescale |
 | G11 | A1–A9 and A11 on both clocks, one timescale |
-| G12 | A1–A9 and A11 on both clocks, one timescale |
 | G13 | none |
 | G14 | none |
 | G15 | none |
 
 ## Edge cases
 
-E1. **Wait at the moment itself.** `τ t = u` exactly. `wait u` must not resolve `Ok`. Tests G4's strictness. A non-strict G4 breaks G11: a later stamp could equal `s`.
+E1. **Wait at the moment itself.** `τ t = r.latest` exactly. `wait r` must not resolve `Ok`. Tests G4's strictness. A non-strict G4 breaks G11: a later stamp could equal `r.latest`.
 
 E2. **Zero-width reading.** `r.earliest = r.latest = x`. G1 allows it. Moment `x` is neither passed nor not yet arrived; `x − 1` has passed; `x + 1` has not arrived. Tests G1, G3.
 
@@ -114,11 +111,11 @@ E3. **Reading edge equals the moment.** `r.earliest = x`: `x` has not certainly 
 
 E4. **Touching readings.** `r₁.latest = r₂.earliest`. G10 does not apply: the measured instants may share a nanosecond or come in either order. Tests G10's strictness.
 
-E5. **Wait for a moment already passed.** `wait u` where the first reading has `r.earliest > u`. Resolves `Ok` on first poll. Tests G5.
+E5. **Wait for a moment already passed.** `wait r` where the first reading has `earliest > r.latest`. Resolves `Ok` on first poll. Tests G5.
 
-E6. **Wait for `NANOS_MAX`.** No reading can have `earliest > NANOS_MAX`. The wait never resolves `Ok`; it pends or resolves `Err`. Tests G4, and G5's hypothesis `u < NANOS_MAX`.
+E6. **Wait on a reading that ends at `NANOS_MAX`.** No reading can have `earliest > NANOS_MAX`. The wait never resolves `Ok`; it pends or resolves `Err`. Tests G4. G5 says nothing here, since actual time never passes `NANOS_MAX` (A9).
 
-E7. **Wait for `NANOS_MIN` or a pre-epoch moment before first sync.** No reading exists, so it does not resolve `Ok` until a sync completes. Tests G14.
+E7. **Wait on a reading made before the first sync**, such as one that ends at `NANOS_MIN` or before the epoch. No clock gives a reading before a sync, so the wait does not resolve `Ok` until one completes. Tests G14.
 
 E8. **Upper overflow.** The sync's upper bound plus inflated elapsed time exceeds `NANOS_MAX`. `latest` saturates to `NANOS_MAX`. It must not wrap. Tests G1, G2.
 
@@ -146,9 +143,9 @@ E19. **Unsynchronized source.** Leap indicator 3, stratum 0 or 16, or a kiss cod
 
 E20. **System clock stepped during `now`.** Forward or back. A step within the jump limit widens the reading and one past it faults `Jumped`; neither moves it off actual time. Tests G2, G13.
 
-E21. **System clock stepped during `wait`.** A forward step must not resolve the wait early. A step past the jump limit ends it with `Jumped` if it reads before the next sync. A smaller one doesn't delay it past G5's bound, `W` being the width with the step in it. Tests G4, G5, G13.
+E21. **System clock stepped during `wait`.** A forward step must not resolve the wait early. A step past the jump limit ends it with `Jumped` if it reads before the next sync. A smaller one doesn't delay it past G5's bound, the width of the reading it last slept on having the step in it. Tests G4, G5, G13.
 
-E22. **Suspend across a wait's target.** The machine suspends before `u` and resumes after. The wait ends with the fault if it reads before the clock has measured again; if the clock has, it resolves `Ok` once `earliest` is past `u`. Tests G4, G13.
+E22. **Suspend during a wait.** The machine suspends during a wait's sleep and resumes. The wait ends with the fault if it reads before the clock has measured again; if the clock has, it resolves `Ok` once `earliest` is past `r.latest`. G5 doesn't cover it, since the sleep may not count the time suspended (A10). Tests G4, G13.
 
 E23. **Reading right after resume.** The clock faults `Unsynchronized` until its next sync. Tests G2, G13.
 
@@ -170,15 +167,13 @@ E32. **Overlapping calls on one clock.** Two threads call `now` concurrently. G7
 
 E33. **Stamp taken from `earliest`.** A writer stamps with `earliest` and waits on it. A later writer's `latest` can then fall below the stamp's reading's `latest`, and its own stamp `earliest` can fall below the first stamp. G11 is stated for `latest`. Tests G11.
 
-E34. **Holder paused after reading.** The holder reads `latest < x`, is suspended, and acts after `x`. G12 covers only instants up to `inv c_h`. The overlap is outside the guarantee. Tests G12's scope.
-
 E35. **Drift exactly at `ρ`.** The bound is closed. Readings remain sound. Tests G2 under A5.
 
 E36. **Transient fault during a wait.** The clock faults once, then recovers. The wait resolves `Err` at the fault; it never resolves `Ok` from a reading taken in fault. Tests G6, G13.
 
 E37. **Leap second, smeared.** Readings bracket smeared `τ` straight through the window, without a fault. Tests G2, and G11 across the window.
 
-E38. **Mixed timescales across machines.** A UTC clock and a smeared clock compare readings near a leap. G9–G12 don't apply. Tests A1's shared-timescale condition.
+E38. **Mixed timescales across machines.** A UTC clock and a smeared clock compare readings near a leap. G9–G11 don't apply. Tests A1's shared-timescale condition.
 
 E39. **Pause hidden by the system clock moving back.** The clocks miss a pause, and over the same span the system clock moves back by more than the drift allowance leaves. A 5 ms pause followed by a 5 ms step back leaves `latest` 4,999,000 ns short of actual time. Over 1,000 s the unslewed clock counts 500 ms short, the whole allowance; a 5 ms pause with a 5 ms step back then leaves `latest` about 4,999,000 ns short, though the step is within the allowance. Neither faults. A known limitation of A6. Tests G2 under A6.
 
@@ -223,4 +218,3 @@ E60. **A pause during a sync.** A server stamps its reply, and 50 ms then pass t
 - No conversion between timescales. Readings from clocks on different timescales can't be compared near a leap.
 - The clock never sets the system clock, and never takes actual time from it. It reads it only to notice a jump (A6).
 - Nothing holds when a trusted assumption fails undetected: more than `f` consistent liars, an uncounted pause, a suspend too short to show, drift outside `ρ`, cores that disagree about the time, and a rate that wanders past the floor. An `earliest` already given stays in later readings after the failure ends (E47).
-- Snapshot safety covers only writes that start after the moment has passed. Writes in flight before that are the store's concern, handled by commit-wait.

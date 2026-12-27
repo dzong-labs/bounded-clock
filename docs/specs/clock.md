@@ -1,7 +1,7 @@
 ---
 title: The clock
 type: specification
-summary: "A clock reading brackets actual time between an earliest and a latest nanosecond; a wait resolves once the clock's earliest time has passed a given time."
+summary: "A clock reading brackets actual time between an earliest and a latest nanosecond; a wait on a reading resolves once the clock's earliest time has passed its latest."
 status: evolving
 ---
 
@@ -14,16 +14,16 @@ A clock never knows actual time, only a reading that brackets it. Times are `Nan
 `Clock`, re-exported from the crate root, has two methods:
 
 - `now()` returns a `Reading { earliest, latest }`, or a `ClockFault` when the clock can't be trusted. Actual time is at or past `earliest` and not past `latest`. `Reading::width()` is `latest − earliest`. On `NtpClock`, [`earliest` never steps back](#the-floor).
-- `wait(until)` resolves once the clock's `earliest` time is past `until`, so actual time is certainly past it, or with the fault that stopped the wait.
+- `wait(reading)` resolves once the clock's `earliest` time is past `reading.latest`, so actual time is certainly past it, or with the fault that stopped the wait. On `NtpClock` it needs a tokio runtime with timers enabled and panics without one ([#112](https://github.com/dzong-labs/bounded-clock/issues/112)), an accepted exception to the rule that the library never panics.
 
-A caller that orders events across machines stamps each with a reading's `latest` and waits on the stamp before it reports the event done:
+A caller that orders events across machines stamps each with a reading's `latest` and waits on the reading before it reports the event done:
 
 1. Take `reading = now()`.
 2. Stamp the event with `reading.latest`.
-3. `wait(reading.latest)`.
+3. `wait(reading)`.
 4. Report the event done.
 
-Actual time is not yet past the stamp when it is taken, and is past it once the wait resolves. An event that starts after another is reported done therefore takes a later stamp, from any clock whose reading contains actual time. `wait` reads the clock itself rather than sleeping a reading's width, so work done between steps 1 and 3 counts toward the wait.
+Actual time is not yet past the stamp when it is taken, and is past it once the wait resolves. An event that starts after another is reported done therefore takes a later stamp, from any clock whose reading contains actual time. `wait` reads the clock itself rather than sleeping a reading's width, so work done between steps 1 and 3 counts toward the wait. It ends by the time actual time is past `reading.latest` by the width of the reading it last slept on, plus the slack `σ` of A10, G5 in [assume-guarantee](../assume-guarantee.md). A caller that waits past another writer's stamp builds a `Reading` whose `latest` is the stamp. That bound is for a reading this clock gave, not one a caller built.
 
 Stamps need not be unique. Two events stamped with the same time overlapped.
 
@@ -166,7 +166,7 @@ The other two are for tests:
 Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Each of these has `CLOCK_BOOTTIME`, added in 2.6.39, and `CLOCK_MONOTONIC_RAW`, added in 2.6.28. Other platforms are for development. The clock needs no time service on the host.
 
 - The host reaches at least three servers from independent operators: outbound UDP 123 for queries and TCP 4460 for NTS key exchange.
-- Internet servers give bounds of tens of milliseconds, and the bound grows by up to 32 ms between syncs until the window has measured its drift, so a wait on a fresh reading's `latest` takes tens of milliseconds.
+- Internet servers give bounds of tens of milliseconds, and the bound grows by up to 32 ms between syncs until the window has measured its drift, so a wait on a fresh reading takes tens of milliseconds.
 - Amazon Time Sync at `169.254.169.123` smears leap seconds, so it isn't mixed with the servers above.
 
 ## Required tests
@@ -174,7 +174,7 @@ Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library
 A clock whose reading misses actual time reverses the order of stamps without an error. Its tests therefore cover a clock that is wrong, stepped, paused or lied to, as well as one in good order. Each class below is required.
 
 1. **Readings.** Every reading has `earliest` at or before `latest`, contains actual time, and saturates rather than wraps at both ends of `u64`. A bound past 1 s faults.
-2. **Waits.** `wait` resolves only once `earliest` is past `until`, takes another sleep when the bound grows during one, returns at once when `until` is already past, and ends with a fault the clock reports.
+2. **Waits.** `wait` resolves only once `earliest` is past the waited reading's `latest`, takes another sleep when the bound grows during one, returns at once when that is already past, ends within the width of the reading it last slept on, and ends with a fault the clock reports.
 3. **Real-time order.** Across simulated nodes whose clocks err anywhere within their bounds, an event that starts after another is done gets a later stamp.
 4. **Steps and pauses.** A step within the allowance widens the reading, a larger one faults, a suspend faults until it is measured, and a thread descheduled between clock reads widens the reading rather than faulting.
 5. **Drift and the window.** A sample's bound grows by the allowance over the time since it was taken, measured from the window within its baseline and the drift limit past it, or the drift limit when the window can't measure. A rate that wanders within the floor keeps actual time in every reading; a sudden change gives `Drifted`. The window reads where its samples meet, holds eight, and restarts on a sample that disagrees. A failed resync keeps the window.
@@ -184,7 +184,7 @@ A clock whose reading misses actual time reverses the order of stamps without an
 9. **Agreement.** The interval a majority covers is kept, a liar whose range overlaps the rest widens it rather than moves it, falsetickers up to the tolerance are dropped, and more fail the sync, as do fewer than three answers.
 10. **The synchronizer.** Parallel queries, Kiss-o'-Death, re-resolution, the leap indicator, and the refresher's interval and backoff.
 11. **NTS.** Key exchange, cookies, and refusal of a forged or altered reply.
-12. **Test clocks.** `DevClock` counts one past its last reading, never waits, and starts after a given time. `ManualClock` holds a wait until it is set past `until`, and a fault ends it.
+12. **Test clocks.** `DevClock` counts one past its last reading, never waits, and starts after a given time. `ManualClock` holds a wait until it is set past the reading's `latest`, and a fault ends it.
 13. **Platforms.** A workflow, run weekly and by hand, syncs the clock over NTS from the public servers, on Linux.
 14. **Fuzzing.** `cargo-fuzz` targets, and a property test in CI, assert the NTP reply parser and the NTS parsers never panic on arbitrary input.
 15. **Mutation testing.** `cargo mutants` leaves no surviving mutant in the clock arithmetic.
@@ -212,11 +212,12 @@ The cases each class covers, at minimum.
 
 #### Waits
 
-1. `wait` until a time equal to `earliest` sleeps at least 1 ns.
-2. `wait` until a time already passed resolves without sleeping.
-3. With a test clock whose bound grows during a sleep, `wait` sleeps again and resolves only once `earliest` is past `until`.
-4. After `wait(reading.latest)` resolves, `now().earliest` is past it, for each clock.
+1. A wait on a reading whose `latest` equals `earliest` now sleeps at least 1 ns.
+2. A wait on a reading already passed resolves without sleeping.
+3. With a test clock whose bound grows during a sleep, `wait` sleeps again and resolves only once `earliest` is past the reading's `latest`.
+4. After `wait(reading)` resolves, `now().earliest` is past `reading.latest`, for each clock.
 5. A fault set while a wait sleeps ends the wait with that fault.
+6. A wait ends within the width of the reading it last slept on, plus the timer's rounding, when a sync narrows or widens the bound during a sleep, and for scripted readings of any width.
 
 #### Real-time order
 
@@ -315,9 +316,9 @@ The cases each class covers, at minimum.
 #### Test clocks
 
 1. `DevClock` reads 1, then 2. Started after 41, it reads 42.
-2. `DevClock`'s `wait` until 9 moves its next reading to 10, and a later `wait` until 3 doesn't move it back.
+2. `DevClock`'s wait on a reading ending at 9 moves its next reading to 10, and a later one on a reading ending at 3 doesn't move it back.
 3. `DevClock` stops at `u64::MAX` rather than overflowing, whether counted or waited there.
-4. `ManualClock` holds a wait while `earliest` is at or before `until`, and releases it once `earliest` passes.
+4. `ManualClock` holds a wait while `earliest` is at or before the waited reading's `latest`, and releases it once `earliest` passes.
 5. A fault set on `ManualClock` ends a wait and every reading until it is set again.
 
 #### Platforms

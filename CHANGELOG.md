@@ -11,6 +11,7 @@ Each release lists what changed for people who build on bounded-clock. Security 
 
 ### Changed
 
+- Breaking: `Clock::wait` takes the `Reading` it waits out, not a `Nanos`, and resolves once `earliest` is past its `latest`: replace `clock.wait(reading.latest)` with `clock.wait(reading)`. To wait past another writer's stamp, build a `Reading` whose `latest` is the stamp. A `Clock` of your own changes its signature too.
 - Breaking: `NtpClock::sync` is renamed `NtpClock::prime` and `NtpClock::sync_with` is `NtpClock::prime_with`. The old names are gone.
 - `refresher` times each refresh from the end of the one before, not from when it was due, so a period is 64 s and the time the refresh took, slightly longer than before.
 - Breaking: `ClockFault` gains `Regressed { by }` and `FaultCounts` gains `regressed`. `NtpClock` never gives an `earliest` below one it has given: a reading that ends short of it faults `Regressed`, and the clock stays faulted until its own `earliest` has caught up. A `match` on `ClockFault` needs the new arm. Readings can be narrower than before, since `earliest` is raised and `latest` isn't.

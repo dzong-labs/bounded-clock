@@ -38,7 +38,9 @@ pub(crate) fn span(earliest: u64, latest: u64) -> Reading {
 pub trait Clock {
     fn now(&self) -> Result<Reading, ClockFault>;
 
-    fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send;
+    /// On `NtpClock` it needs a tokio runtime with timers enabled, and panics
+    /// without one.
+    fn wait(&self, reading: Reading) -> impl Future<Output = Result<(), ClockFault>> + Send;
 }
 
 #[cfg(test)]

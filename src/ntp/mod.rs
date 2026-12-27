@@ -21,8 +21,7 @@ use self::{
 #[cfg(test)]
 use crate::wall::Sample;
 use crate::{
-    Clock, ClockError, ClockFault, ClockStatus, Moment, Nanos, OsTime, Reading, Servers,
-    TimeSource,
+    Clock, ClockError, ClockFault, ClockStatus, Moment, OsTime, Reading, Servers, TimeSource,
     nts::Association,
     refresher,
     servers::Server,
@@ -130,8 +129,8 @@ impl<T: TimeSource> Clock for NtpClock<T> {
         self.faults.record(self.sampled.now())
     }
 
-    fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
-        wall::wait(self, until)
+    fn wait(&self, reading: Reading) -> impl Future<Output = Result<(), ClockFault>> + Send {
+        wall::wait(self, reading)
     }
 }
 
@@ -657,7 +656,7 @@ mod tests {
                     scripted(&reads, || {
                         let sample = Sample { offset: 0, bound };
                         let clock = NtpClock::holding(Servers::none(), sample, OsTime);
-                        let mut earliest = Nanos(0);
+                        let mut earliest = crate::Nanos(0);
                         for at in passed {
                             let reading = clock.now()?;
                             let actual = NOW + at + 300;
@@ -713,7 +712,7 @@ mod across_a_leap {
     use super::fixtures::{MONTH_END, agreed};
     use super::packet::Answer;
     use super::*;
-    use crate::{ManualTime, wall::SECOND};
+    use crate::{ManualTime, Nanos, wall::SECOND};
 
     const MS: u64 = 1_000_000;
 

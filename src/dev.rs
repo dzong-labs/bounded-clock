@@ -32,8 +32,8 @@ impl Clock for DevClock {
         })
     }
 
-    fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
-        self.last.fetch_max(until.0, Ordering::Relaxed);
+    fn wait(&self, reading: Reading) -> impl Future<Output = Result<(), ClockFault>> + Send {
+        self.last.fetch_max(reading.latest.0, Ordering::Relaxed);
         future::ready(Ok(()))
     }
 }
