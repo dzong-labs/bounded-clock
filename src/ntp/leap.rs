@@ -423,6 +423,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::seeded())]
+
         #[test]
         fn a_leap_is_noted_as_the_model_does(
             day in 0..FITS_BEFORE,

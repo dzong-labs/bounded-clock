@@ -1178,6 +1178,7 @@ mod tests {
         time::host::{Source, scripted},
     };
     use proptest::prelude::*;
+    use std::sync::{Arc, OnceLock, Weak};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1185,6 +1186,10 @@ mod tests {
 
     fn sample(offset: i64, bound: u64) -> Sample {
         Sample { offset, bound }
+    }
+
+    fn holds(reading: Reading, actual: u64) -> bool {
+        (reading.earliest.0..=reading.latest.0).contains(&actual)
     }
 
     #[test]
@@ -1280,9 +1285,12 @@ mod tests {
         assert!(regressed(sampled.now()));
         time.advance(Duration::from_millis(499));
         assert!(regressed(sampled.now()));
+        let given = sampled.state.lock().floor.earliest;
         time.advance(Duration::from_millis(3));
         let now = sampled.now()?;
-        assert!(now.earliest <= now.latest, "{now:?}");
+        // The window restarted on a sample half a second behind.
+        assert!(holds(now, time.wall() - 500 * MS), "{now:?}");
+        assert!(now.earliest >= given, "{now:?} {given:?}");
         Ok(())
     }
 
@@ -1292,23 +1300,23 @@ mod tests {
         let floor = sampled.state.lock().floor;
         assert!(regressed(sampled.peek()));
         time.advance(Duration::from_millis(499));
-        assert!(sampled.peek().is_ok());
+        assert!(holds(sampled.peek()?, time.wall() - 500 * MS));
         time.advance(Duration::from_secs(1));
-        assert!(sampled.peek().is_ok());
+        assert!(holds(sampled.peek()?, time.wall() - 500 * MS));
         assert_eq!(sampled.state.lock().floor, floor);
         Ok(())
     }
 
-    struct Stalling {
+    #[derive(Default)]
+    struct Probing {
         time: crate::ManualTime,
-        reads_left: std::sync::atomic::AtomicUsize,
-        stalled: std::sync::mpsc::Sender<()>,
-        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+        sampled: OnceLock<Weak<Sampled<Arc<Probing>>>>,
+        locked: Mutex<Vec<bool>>,
     }
 
-    impl TimeSource for Stalling {
+    impl TimeSource for Probing {
         fn awake(&self) -> u64 {
-            0
+            self.time.awake()
         }
 
         fn wall(&self) -> u64 {
@@ -1316,45 +1324,31 @@ mod tests {
         }
 
         fn monotonic(&self) -> u64 {
-            use std::sync::atomic::Ordering::SeqCst;
-            let read = self.time.monotonic();
-            let left = self
-                .reads_left
-                .try_update(SeqCst, SeqCst, |left| left.checked_sub(1));
-            // The second read of a moment ends it, so the moment is sampled.
-            if left == Ok(1) && self.stalled.send(()).is_ok() {
-                let _ = self.resume.lock().recv();
-            }
-            read
+            self.time.monotonic()
         }
 
         fn unslewed(&self) -> u64 {
             self.time.unslewed()
         }
+
+        fn moment(&self) -> Moment {
+            if let Some(sampled) = self.sampled.get().and_then(Weak::upgrade) {
+                let locked = sampled.state.try_lock().is_none();
+                self.locked.lock().push(locked);
+            }
+            self.time.moment()
+        }
     }
 
     #[test]
     fn a_reading_takes_its_moment_under_the_lock() -> TestResult {
-        let (stalled, stalls) = std::sync::mpsc::channel();
-        let (resume, resumed) = std::sync::mpsc::channel();
-        let time = std::sync::Arc::new(Stalling {
-            time: crate::ManualTime::new(5_000 * MS),
-            reads_left: 0.into(),
-            stalled,
-            resume: Mutex::new(resumed),
-        });
-        let sampled = Sampled::new(sample(0, MS), time.clone());
-        time.reads_left
-            .store(2, std::sync::atomic::Ordering::SeqCst);
-        let locked = std::thread::scope(|scope| {
-            let reader = scope.spawn(|| sampled.now());
-            stalls.recv_timeout(Duration::from_secs(5))?;
-            let locked = sampled.state.try_lock().is_none();
-            resume.send(())?;
-            reader.join().map_err(|_| "the reader panicked")??;
-            TestResult::Ok(locked)
-        })?;
-        assert!(locked);
+        let time = Arc::new(Probing::default());
+        let sampled = Arc::new(Sampled::new(sample(0, MS), time.clone()));
+        time.sampled
+            .set(Arc::downgrade(&sampled))
+            .map_err(|_| "set once")?;
+        sampled.now()?;
+        assert_eq!(*time.locked.lock(), [true]);
         Ok(())
     }
 
@@ -1561,6 +1555,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::seeded())]
+
         #[test]
         fn a_wait_resolves_as_the_model_does(
             until in prop_oneof![0..8u64, any::<u64>(), u64::MAX - 7..=u64::MAX],
@@ -1993,8 +1989,7 @@ mod tests {
         }
 
         fn holds(&self, millis: u64) -> TestResult<bool> {
-            let now = self.sampled.now()?;
-            Ok((now.earliest.0..=now.latest.0).contains(&(millis * MS)))
+            Ok(holds(self.sampled.now()?, millis * MS))
         }
 
         fn unsynchronized(&self) -> bool {
@@ -2014,7 +2009,7 @@ mod tests {
     #[test]
     fn a_window_wont_read_once_actual_time_may_be_past_a_leap_second() -> TestResult {
         let leaping = Leaping::before(leap(6_001 * MS + 1, INSERT)?);
-        assert!(leaping.sampled.now().is_ok());
+        assert!(leaping.holds(5_000)?);
         let leaping = Leaping::before(leap(6_001 * MS, INSERT)?);
         assert!(leaping.unsynchronized());
         for millis in [0, 1, 1] {
@@ -2022,7 +2017,7 @@ mod tests {
             assert!(leaping.unsynchronized());
         }
         leaping.take_after(1_000, 0, 1, None)?;
-        assert!(leaping.sampled.now().is_ok());
+        assert!(leaping.holds(6_002)?);
         Ok(())
     }
 
@@ -2085,7 +2080,7 @@ mod tests {
     fn a_sync_certainly_past_a_leap_that_never_came_keeps_the_window() -> TestResult {
         let leaping = Leaping::before(leap(6_000 * MS, INSERT)?);
         leaping.take_after(1_500, 0, 1, None)?;
-        assert!(leaping.sampled.now().is_ok());
+        assert!(leaping.holds(6_500)?);
         assert_eq!(leaping.sampled.state.lock().window.older.len(), 1);
         Ok(())
     }
@@ -2096,7 +2091,7 @@ mod tests {
         step: i64,
         offset: i64,
         bound: u64,
-    ) -> TestResult<(Floor, Floor)> {
+    ) -> TestResult<(Result<(), ClockFault>, Floor, Floor)> {
         let leaping = Leaping::before(leap(month_end * MS, kinds)?);
         let mut held = Floor::default();
         held.hold(Reading {
@@ -2106,21 +2101,22 @@ mod tests {
         leaping.sampled.state.lock().floor = held;
         leaping.time.step(step * MS as i64);
         let stored = leaping.take_after(1_500, offset, bound, None);
-        assert!(matches!(stored, Ok(()) | REFUSED), "{stored:?}");
         let floor = leaping.sampled.state.lock().floor;
-        Ok((held, floor))
+        Ok((stored, held, floor))
     }
 
     #[test]
     fn no_sync_at_a_leap_resets_the_floor() -> TestResult {
-        for (kinds, month_end, step, offset, bound) in [
-            (INSERT, 6_000, 0, -1_000, 1),
-            (INSERT, 5_400, -1_000, 0, 1),
-            (INSERT, 6_000, 0, -500, 600),
-            (INSERT, 6_000, 0, 0, 1),
-            (DELETE, 7_000, 0, 1_000, 1),
+        // A sync is refused while its latest may reach the leap's last second.
+        for (kinds, month_end, step, offset, bound, expected) in [
+            (INSERT, 6_000, 0, -1_000, 1, REFUSED),
+            (INSERT, 5_400, -1_000, 0, 1, Ok(())),
+            (INSERT, 6_000, 0, -500, 600, REFUSED),
+            (INSERT, 6_000, 0, 0, 1, Ok(())),
+            (DELETE, 7_000, 0, 1_000, 1, Ok(())),
         ] {
-            let (held, floor) = floor_after(kinds, month_end, step, offset, bound)?;
+            let (stored, held, floor) = floor_after(kinds, month_end, step, offset, bound)?;
+            assert_eq!(stored, expected, "{kinds:?} {month_end} {offset} {bound}");
             assert_eq!(floor, held, "{kinds:?} {month_end} {offset} {bound}");
         }
         Ok(())
@@ -2203,7 +2199,7 @@ mod tests {
         leaping.take_after(2_500, -1_000, 1, Some(inserted))?;
         leaping.take_after(200, -1_000, 1, Some(inserted))?;
         leaping.time.advance(Duration::from_millis(1_000));
-        assert!(leaping.sampled.now().is_ok());
+        assert!(leaping.holds(7_700)?);
         leaping.take_after(0, -1_000, 1, Some(leap(9_000 * MS, INSERT)?))?;
         leaping.time.advance(Duration::from_millis(2_500));
         assert!(leaping.unsynchronized());
@@ -2242,7 +2238,8 @@ mod tests {
         assert_eq!(sampled.now(), Err(ClockFault::Drifted));
         time.advance(Duration::from_secs(1));
         assert_eq!(sampled.add(ahead), Err(ClockFault::Drifted));
-        assert!(sampled.now().is_ok());
+        let now = sampled.now()?;
+        assert!(holds(now, time.wall() + 1_000 * MS), "{now:?}");
         Ok(())
     }
 
@@ -2261,10 +2258,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig {
-            rng_seed: proptest::test_runner::RngSeed::Fixed(20_261_008),
-            ..ProptestConfig::default()
-        })]
+        #![proptest_config(crate::seeded())]
 
         // G15 and E10.
         #[test]
@@ -2303,7 +2297,7 @@ mod tests {
 mod simulation {
     use std::{num::TryFromIntError, sync::Arc};
 
-    use proptest::{collection::vec, prelude::*, test_runner::RngSeed};
+    use proptest::{collection::vec, prelude::*};
 
     use super::*;
     use crate::ManualTime;
@@ -2314,9 +2308,8 @@ mod simulation {
 
     fn config() -> ProptestConfig {
         ProptestConfig {
-            rng_seed: RngSeed::Fixed(20_261_008),
             max_shrink_iters: 64,
-            ..ProptestConfig::default()
+            ..crate::seeded()
         }
     }
 
@@ -2354,6 +2347,68 @@ mod simulation {
 
         fn offset(&self, now: i128) -> Result<i64, TryFromIntError> {
             i64::try_from(now - i128::from(self.time.wall()))
+        }
+    }
+
+    struct Since {
+        bound: u64,
+        unslewed: u64,
+        stepped: i64,
+        highest: Nanos,
+    }
+
+    impl Since {
+        fn new(bound: u64, node: &Node) -> Self {
+            Self {
+                bound,
+                unslewed: node.time.unslewed(),
+                stepped: 0,
+                highest: Nanos(0),
+            }
+        }
+
+        fn synced(&mut self, bound: u64, node: &Node) {
+            *self = Self {
+                highest: self.highest,
+                ..Self::new(bound, node)
+            };
+        }
+
+        fn elapsed(&self, node: &Node) -> u64 {
+            node.time.unslewed() - self.unslewed
+        }
+
+        fn allowed(&self, node: &Node) -> u64 {
+            let drift = (self.elapsed(node) * MAX_DRIFT_PPB).div_ceil(1_000_000_000);
+            self.bound + drift + 1 + self.stepped.unsigned_abs()
+        }
+
+        fn judge(
+            &mut self,
+            node: &Node,
+            read: Result<Reading, ClockFault>,
+        ) -> Result<(), TestCaseError> {
+            let stepped = self.stepped.unsigned_abs();
+            let jumps = MAX_STEP + 2 * (self.elapsed(node) * 500 / 1_000_000);
+            if let Err(ClockFault::Jumped { by }) = read {
+                prop_assert!(stepped > jumps);
+                prop_assert_eq!(by, self.stepped);
+                return Ok(());
+            }
+            prop_assert!(stepped <= jumps, "{read:?}");
+            match read {
+                Ok(reading) => {
+                    let highest = self.highest;
+                    prop_assert!(reading.earliest >= highest, "{reading:?} {highest:?}");
+                    self.highest = reading.earliest;
+                }
+                Err(ClockFault::Unsynchronized) => {
+                    let allowed = self.allowed(node);
+                    prop_assert!(allowed > MAX_BOUND, "{allowed} is within a second");
+                }
+                Err(_) => {}
+            }
+            Ok(())
         }
     }
 
@@ -2401,9 +2456,7 @@ mod simulation {
         ) {
             let mut now = START;
             let node = Node::new(now, offset, bound, error, drift)?;
-            let mut stepped = 0i64;
-            let mut newest = (bound, node.time.unslewed());
-            let mut highest = Nanos(0);
+            let mut since = Since::new(bound, &node);
             for event in events {
                 match event {
                     Event::Pass(ms) => {
@@ -2412,36 +2465,24 @@ mod simulation {
                     }
                     Event::Step(by) => {
                         node.time.step(by);
-                        stepped += by;
+                        since.stepped += by;
                     }
                     Event::Resync(error, bound) => {
                         let fresh = sample(node.offset(now)?, bound, error);
                         prop_assert_eq!(node.clock.add(fresh), Ok(()));
-                        stepped = 0;
-                        newest = (bound, node.time.unslewed());
+                        since.synced(bound, &node);
                     }
                 }
-                let elapsed = node.time.unslewed() - newest.1;
-                let allowed = newest.0 + (elapsed * MAX_DRIFT_PPB).div_ceil(1_000_000_000) + 1 + stepped.unsigned_abs();
-                let jumps = MAX_STEP + 2 * (elapsed * 500 / 1_000_000);
-                match node.clock.now() {
+                let read = node.clock.now();
+                since.judge(&node, read)?;
+                match read {
                     Ok(reading) => {
-                        prop_assert!(stepped.unsigned_abs() <= jumps);
-                        let width = reading.width();
+                        let (width, allowed) = (reading.width(), since.allowed(&node));
                         prop_assert!(width <= 2 * allowed, "{width} > 2 * {allowed}");
                         let (earliest, latest) = (reading.earliest.0, reading.latest.0);
                         prop_assert!(i128::from(earliest) <= now && now <= i128::from(latest));
-                        prop_assert!(reading.earliest >= highest, "{reading:?} {highest:?}");
-                        highest = reading.earliest;
                     }
-                    Err(ClockFault::Jumped { by }) => {
-                        prop_assert!(stepped.unsigned_abs() > jumps);
-                        prop_assert_eq!(by, stepped);
-                    }
-                    Err(ClockFault::Unsynchronized) => {
-                        prop_assert!(stepped.unsigned_abs() <= jumps);
-                        prop_assert!(allowed > MAX_BOUND, "{allowed} is within a second");
-                    }
+                    Err(ClockFault::Jumped { .. } | ClockFault::Unsynchronized) => {}
                     Err(other) => prop_assert!(false, "{other:?}"),
                 }
             }
@@ -2466,7 +2507,13 @@ mod simulation {
             // A pause is actual time the clock didn't count, which can put
             // the measured range past the drift limit.
             let mut uncounted = false;
-            let mut highest = Nanos(0);
+            let mut since = Since::new(bound, &node);
+            let mut taken = vec![(node.time.wall(), node.time.unslewed(), 0)];
+            let mut pauses = 0;
+            // The floor keeps an `earliest` given while the window spanned a
+            // pause.
+            let mut held = 0;
+            let mut regressed = false;
             for event in events {
                 match event {
                     Lapse::Pass(ms) => {
@@ -2475,27 +2522,68 @@ mod simulation {
                     }
                     Lapse::Pause(by) => {
                         uncounted |= by > 0;
+                        pauses += by;
                         node.time.step(by);
+                        since.stepped += by;
                         now += i128::from(by);
                     }
                     // A step back can hide a pause, past A6.
-                    Lapse::Step(by) => node.time.step(if paused { by.abs() } else { by }),
+                    Lapse::Step(by) => {
+                        let by = if paused { by.abs() } else { by };
+                        node.time.step(by);
+                        since.stepped += by;
+                    }
                     Lapse::Resync(error, bound) => {
                         let fresh = sample(node.offset(now)?, bound, error);
                         let added = node.clock.add(fresh);
                         prop_assert!(added == Ok(()) || uncounted && added == Err(ClockFault::Drifted), "{added:?}");
+                        since.synced(bound, &node);
+                        taken.push((node.time.wall(), node.time.unslewed(), pauses));
                     }
                 }
-                match node.clock.now() {
+                let read = node.clock.now();
+                since.judge(&node, read)?;
+                let window = node
+                    .clock
+                    .state
+                    .lock()
+                    .window
+                    .samples()
+                    .map(|kept| {
+                        let at = (kept.at.wall, kept.at.unslewed);
+                        taken.iter().rfind(|sample| (sample.0, sample.1) == at).copied()
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| TestCaseError::fail("an unknown sample"))?;
+                // A11 excludes a pause between two of the window's samples.
+                // Then A5 alone limits the miss: the drift limit since the
+                // oldest of them.
+                let (_, oldest, before) = window.first().copied().unwrap_or_default();
+                let unsteady = window.iter().any(|&(_, _, paused)| paused != before);
+                let miss = if unsteady {
+                    super::drift(Duration::from_nanos(node.time.unslewed() - oldest))
+                } else {
+                    0
+                };
+                match read {
                     Ok(reading) => {
-                        let (earliest, latest) = (reading.earliest.0, reading.latest.0);
-                        prop_assert!(i128::from(earliest) <= now && now <= i128::from(latest));
-                        prop_assert!(reading.earliest >= highest, "{reading:?} {highest:?}");
-                        highest = reading.earliest;
+                        let (earliest, latest) = (i128::from(reading.earliest.0), i128::from(reading.latest.0));
+                        let highest = (now + i128::from(miss)).max(held);
+                        prop_assert!(earliest <= highest && now - i128::from(miss) <= latest, "{now} not within {miss} of {reading:?}");
+                        if unsteady {
+                            held = held.max(earliest);
+                        }
+                        regressed = false;
                     }
                     Err(ClockFault::Jumped { .. } | ClockFault::Unsynchronized) => {}
                     Err(ClockFault::Drifted) => prop_assert!(uncounted),
-                    Err(other @ ClockFault::Regressed { .. }) => prop_assert!(false, "{other:?}"),
+                    // Only a floor ahead of what a reading can end at starts a
+                    // regression.
+                    Err(fault @ ClockFault::Regressed { .. }) => {
+                        let floor = i128::from(since.highest.0);
+                        prop_assert!(regressed || floor > now - i128::from(miss), "{fault}: {floor} {now} {miss}");
+                        regressed = true;
+                    }
                 }
             }
         }
@@ -2624,9 +2712,9 @@ mod simulation {
                 node.rate += (wander * 1_250.0) as i64;
                 for _ in 0..=outage {
                     node.pass(poll / 2)?;
-                    prop_assert!(node.contains_actual_time().unwrap_or(true));
+                    prop_assert_eq!(node.contains_actual_time(), Ok(true));
                     node.pass(poll / 2)?;
-                    prop_assert!(node.contains_actual_time().unwrap_or(true));
+                    prop_assert_eq!(node.contains_actual_time(), Ok(true));
                 }
                 prop_assert_eq!(node.resync(node.offset()?, error), Ok(()));
                 prop_assert_eq!(node.contains_actual_time(), Ok(true));
@@ -2817,7 +2905,7 @@ mod simulation {
 mod histories {
     use std::{sync::Arc, time::Duration};
 
-    use proptest::{collection::vec, prelude::*, test_runner::RngSeed};
+    use proptest::{collection::vec, prelude::*};
 
     use super::model::{Floored, Held, drift_of, hold, read, take};
     use super::*;
@@ -2829,9 +2917,8 @@ mod histories {
     fn config() -> ProptestConfig {
         ProptestConfig {
             cases: 2_000,
-            rng_seed: RngSeed::Fixed(20_261_008),
             max_shrink_iters: 256,
-            ..ProptestConfig::default()
+            ..crate::seeded()
         }
     }
 

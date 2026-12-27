@@ -519,15 +519,20 @@ mod tests {
     #[test]
     fn a_request_that_cant_be_built_ends_the_asking() {
         let simulation = Simulation::new();
+        let mut built = 0;
         let failed = simulation.ask_with(
             &[ANSWERS, ANSWERS],
-            || Err(NtsError::NoCookieLeft.into()),
+            || {
+                built += 1;
+                Err(NtsError::NoCookieLeft.into())
+            },
             |_| Some(Ok(0)),
         );
         assert!(matches!(
             failed,
             Err(ClockError::Nts(NtsError::NoCookieLeft))
         ));
+        assert_eq!(built, 1);
     }
 
     #[test]

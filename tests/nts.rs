@@ -47,6 +47,7 @@ struct State {
     spent: Vec<Vec<u8>>,
     exchanges: usize,
     requests: usize,
+    stalls: usize,
     behaviors: VecDeque<Behavior>,
 }
 
@@ -229,6 +230,7 @@ impl KeyExchange {
                 self.connection.writer().write_all(rest)?;
                 self.connection.send_close_notify();
                 arrivals.push((STALL, Ok(self.output()?)));
+                self.state.lock().stalls += 1;
                 return Ok(arrivals);
             }
             self.connection.writer().write_all(&response)?;
@@ -237,6 +239,7 @@ impl KeyExchange {
         let output = self.output()?;
         let stall = self.exchange == Exchange::StallsTls && !self.stalled && !output.is_empty();
         self.stalled |= stall;
+        self.state.lock().stalls += usize::from(stall);
         arrivals.extend(sent(output, stall.then_some(1)));
         Ok(arrivals)
     }
@@ -506,10 +509,10 @@ fn a_key_exchange_gives_cookies_and_an_authenticated_sync() -> TestResult {
     ];
     let certificate = certified.cert.der().to_vec();
     // The default network is the host's. Real time passes on it, so this waits
-    // longer than the default second.
+    // far longer than the default second.
     let unconnectable = "127.0.0.1:0".parse()?;
     let servers = listed(&all(&nts), &certificate, Some(unconnectable), None)?
-        .answering_within(Duration::from_secs(4));
+        .answering_within(Duration::from_secs(10));
     let clock = primed(servers)?;
     assert_eq!(clock.now()?, around(START));
     for server in &nts {
@@ -545,6 +548,9 @@ fn an_altered_or_wrongly_sealed_reply_is_refused() -> TestResult {
             vec!["d.test".to_owned()],
             "{behavior:?}"
         );
+        let state = nts[3].state();
+        let seen = (state.exchanges, state.requests, state.spent.len());
+        assert_eq!(seen, (1, 1, 1), "{behavior:?}");
     }
     Ok(())
 }
@@ -568,6 +574,7 @@ fn a_nak_without_our_identifier_is_ignored() -> TestResult {
     clock.resync()?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
     clock.resync()?;
+    assert!(clock.last_sync().unanswered.is_empty());
     assert_eq!(nts[3].state().exchanges, 1);
     Ok(())
 }
@@ -595,28 +602,33 @@ fn four_exchanging(
     Ok((servers, certified.cert.der().to_vec()))
 }
 
-#[test]
-fn a_key_exchange_that_stalls_gives_up_at_its_deadline() -> TestResult {
-    let (nts, certificate) = four_exchanging(&[], Exchange::Stalls)?;
+fn a_key_exchange_goes_unanswered(
+    exchange: Exchange,
+    keys_issued: usize,
+    stalls: usize,
+) -> TestResult {
+    let (nts, certificate) = four_exchanging(&[], exchange)?;
     let clock = primed(servers(&all(&nts), &certificate)?)?;
     assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
+    let state = nts[3].state();
+    let seen = (state.exchanges, state.stalls, state.requests);
+    assert_eq!(seen, (keys_issued, stalls, 0));
     Ok(())
+}
+
+#[test]
+fn a_key_exchange_that_stalls_gives_up_at_its_deadline() -> TestResult {
+    a_key_exchange_goes_unanswered(Exchange::Stalls, 1, 1)
 }
 
 #[test]
 fn a_key_exchange_that_stalls_its_tls_handshake_gives_up_at_its_deadline() -> TestResult {
-    let (nts, certificate) = four_exchanging(&[], Exchange::StallsTls)?;
-    let clock = primed(servers(&all(&nts), &certificate)?)?;
-    assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
-    Ok(())
+    a_key_exchange_goes_unanswered(Exchange::StallsTls, 0, 1)
 }
 
 #[test]
 fn a_key_exchange_that_floods_is_refused() -> TestResult {
-    let (nts, certificate) = four_exchanging(&[], Exchange::Flood)?;
-    let clock = primed(servers(&all(&nts), &certificate)?)?;
-    assert_eq!(clock.last_sync().unanswered, vec!["d.test".to_owned()]);
-    Ok(())
+    a_key_exchange_goes_unanswered(Exchange::Flood, 1, 0)
 }
 
 #[test]

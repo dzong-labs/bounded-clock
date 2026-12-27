@@ -193,8 +193,8 @@ Classes 3 and 4 drive the clocks through `ManualTime`.
 
 Tests are deterministic: a test reads none of the machine's clocks, never sleeps and doesn't depend on timing, but drives the clocks through `ManualTime` or scripted reads, and the servers through `Network`. The test against public servers is apart. These don't keep the rule:
 
-- Something has to test the real network: an NTP sync over IPv6 and an NTS sync over IPv4 run on localhost sockets, each query's deadline 4 s while the key exchange keeps its 5 s, and a test in `src/net.rs` connects over localhost to read back the timeouts set on a socket, without waiting.
-- One `ManualTime` test races two threads, the property tests are unseeded, and TLS checks certificates against the system clock.
+- Something has to test the real network: an NTP sync over IPv6 and an NTS sync over IPv4 run on localhost sockets, each query's deadline 10 s while the key exchange keeps its 5 s, and a test in `src/net.rs` connects over localhost to read back the timeouts set on a socket, without waiting.
+- One `ManualTime` test races two threads until a hundred of its moments have overlapped an advance, and TLS checks certificates against the system clock.
 
 ### Cases
 
