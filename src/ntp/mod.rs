@@ -97,12 +97,15 @@ impl<T: TimeSource> NtpClock<T> {
     }
 
     pub fn status(&self) -> ClockStatus {
+        let reading = self.sampled.peek();
         ClockStatus {
-            since_sample: Some(self.sampled.since_newest()),
+            width: reading.ok().map(Reading::width),
+            fault: reading.err(),
+            faults: self.faults.counts(),
+            since_sample: self.sampled.since_newest(),
             failed_syncs: self.failed_syncs.load(Ordering::Relaxed),
-            last_sync: Some(self.last_sync()),
-            drift: Some(self.sampled.drift()),
-            ..ClockStatus::of(self.sampled.peek(), self.faults.counts())
+            last_sync: self.last_sync(),
+            drift: self.sampled.drift(),
         }
     }
 

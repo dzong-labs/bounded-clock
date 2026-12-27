@@ -3,9 +3,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{ClockFault, Reading};
-
-use crate::{Drift, SyncReport};
+use crate::{ClockFault, Drift, SyncReport};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FaultCounts {
@@ -20,24 +18,10 @@ pub struct ClockStatus {
     pub width: Option<u64>,
     pub fault: Option<ClockFault>,
     pub faults: FaultCounts,
-    pub since_sample: Option<Duration>,
+    pub since_sample: Duration,
     pub failed_syncs: u64,
-    pub last_sync: Option<SyncReport>,
-    pub drift: Option<Drift>,
-}
-
-impl ClockStatus {
-    pub(crate) fn of(reading: Result<Reading, ClockFault>, faults: FaultCounts) -> Self {
-        Self {
-            width: reading.ok().map(Reading::width),
-            fault: reading.err(),
-            faults,
-            since_sample: None,
-            failed_syncs: 0,
-            last_sync: None,
-            drift: None,
-        }
-    }
+    pub last_sync: SyncReport,
+    pub drift: Drift,
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +59,6 @@ impl Faults {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::span;
 
     #[test]
     fn each_fault_is_counted_by_its_kind() {
@@ -95,18 +78,6 @@ mod tests {
                 unsynchronized: 1,
                 regressed: 1,
             }
-        );
-    }
-
-    #[test]
-    fn a_status_gives_the_width_or_the_fault() {
-        let counts = FaultCounts::default();
-        let status = ClockStatus::of(Ok(span(10, 25)), counts);
-        assert_eq!((status.width, status.fault), (Some(15), None));
-        let status = ClockStatus::of(Err(ClockFault::Drifted), counts);
-        assert_eq!(
-            (status.width, status.fault),
-            (None, Some(ClockFault::Drifted))
         );
     }
 }

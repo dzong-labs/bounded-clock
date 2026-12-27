@@ -38,9 +38,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 fn status(status: &ClockStatus) -> String {
     let faults = &status.faults;
     let mut parts = Vec::new();
-    if let Some(since) = status.since_sample {
-        parts.push(format!("sample {:.1} s ago", since.as_secs_f64()));
-    }
+    parts.push(format!(
+        "sample {:.1} s ago",
+        status.since_sample.as_secs_f64()
+    ));
     parts.push(format!(
         "faults {} (jumped {}, drifted {}, unsynchronized {}, regressed {})",
         faults.jumped + faults.drifted + faults.unsynchronized + faults.regressed,
@@ -50,38 +51,36 @@ fn status(status: &ClockStatus) -> String {
         faults.regressed
     ));
     parts.push(format!("failed syncs {}", status.failed_syncs));
-    if let Some(drift) = status.drift {
-        let ppm = |ppb: i64| ppb as f64 / 1_000.0;
-        let allowance = ppm(drift.allowance as i64);
-        parts.push(match drift.measured {
-            Some((low, high)) => format!(
-                "drift {:.1}..{:.1} ppm over {:.0} s (allowance {allowance:.1} ppm)",
-                ppm(low),
-                ppm(high),
-                drift.baseline as f64 / 1e9
-            ),
-            None => format!("drift unmeasured (allowance {allowance:.0} ppm)"),
-        });
-    }
-    if let Some(sync) = &status.last_sync {
-        let mut listed = |name: &str, servers: &[String]| {
-            if !servers.is_empty() {
-                parts.push(format!("{name} {}", servers.join(", ")));
-            }
-        };
-        listed("falsetickers", &sync.falsetickers);
-        listed("unanswered", &sync.unanswered);
-        listed("denied", &sync.denied);
-        listed("overridden", &sync.overridden);
-        let kissed: Vec<String> = sync
-            .kissed
-            .iter()
-            .map(|(server, code)| format!("{server} {}", String::from_utf8_lossy(code)))
-            .collect();
-        listed("kissed", &kissed);
-        if !sync.leaps.is_empty() {
-            parts.push(format!("leap second {:?}", sync.leaps));
+    let drift = &status.drift;
+    let ppm = |ppb: i64| ppb as f64 / 1_000.0;
+    let allowance = ppm(drift.allowance as i64);
+    parts.push(match drift.measured {
+        Some((low, high)) => format!(
+            "drift {:.1}..{:.1} ppm over {:.0} s (allowance {allowance:.1} ppm)",
+            ppm(low),
+            ppm(high),
+            drift.baseline as f64 / 1e9
+        ),
+        None => format!("drift unmeasured (allowance {allowance:.0} ppm)"),
+    });
+    let sync = &status.last_sync;
+    let mut listed = |name: &str, servers: &[String]| {
+        if !servers.is_empty() {
+            parts.push(format!("{name} {}", servers.join(", ")));
         }
+    };
+    listed("falsetickers", &sync.falsetickers);
+    listed("unanswered", &sync.unanswered);
+    listed("denied", &sync.denied);
+    listed("overridden", &sync.overridden);
+    let kissed: Vec<String> = sync
+        .kissed
+        .iter()
+        .map(|(server, code)| format!("{server} {}", String::from_utf8_lossy(code)))
+        .collect();
+    listed("kissed", &kissed);
+    if !sync.leaps.is_empty() {
+        parts.push(format!("leap second {:?}", sync.leaps));
     }
     parts.join(" · ")
 }
