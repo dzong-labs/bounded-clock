@@ -4,7 +4,7 @@ bounded-clock is one Rust library crate. A service links it, picks a clock, and 
 
 ## The port
 
-`Clock` is the one interface a caller depends on: `now()` gives a `Reading { earliest, latest }` or a `ClockFault`, and `wait(until)` resolves once actual time is certainly past `until`. Every clock implements it, so a service can run on `NtpClock` in production and on `DevClock` or `ManualClock` in its own tests.
+`Clock` is the one interface a caller depends on: `now()` gives a `Reading { earliest, latest }` or a `ClockFault`, and `wait(reading)` resolves once actual time is certainly past `reading.latest`. Every clock implements it, so a service can run on `NtpClock` in production and on `DevClock` or `ManualClock` in its own tests.
 
 ## Clocks and where their bounds come from
 

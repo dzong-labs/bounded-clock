@@ -449,7 +449,7 @@ theorem commit_wait_across {deleted : Bool} {monthEnd : Nat} {unleapt : Nat → 
     (sorted₂ : es₂.Pairwise fun a b => a.2 ≤ b.2)
     (sided₂ : ∀ e ∈ es₂, Sided deleted monthEnd unleapt e)
     (hw : (Floor.clockOf es₁).waits w) (hc : (Floor.clockOf es₂).calls c) (after : w.res ≤ c.inv) :
-    w.moment < c.reading.latest :=
+    w.reading.latest < c.reading.latest :=
   Floor.honest_commit_wait (honest_of_sided steady sorted₁ sided₁ fun _ _ => Nat.zero_le _)
     (honest_of_sided steady sorted₂ sided₂ fun _ _ => Nat.zero_le _) hw hc after
 

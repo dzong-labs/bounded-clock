@@ -176,7 +176,8 @@ pub(crate) fn until_past(earliest: Nanos, until: Nanos) -> Duration {
     Duration::from_nanos(until.0.saturating_sub(earliest.0).saturating_add(1))
 }
 
-pub(crate) async fn wait(clock: &(impl Clock + Sync), until: Nanos) -> Result<(), ClockFault> {
+pub(crate) async fn wait(clock: &(impl Clock + Sync), reading: Reading) -> Result<(), ClockFault> {
+    let until = reading.latest;
     loop {
         let earliest = clock.now()?.earliest;
         if earliest > until {
@@ -1306,13 +1307,13 @@ mod tests {
             reading.unwrap_or(Err(ClockFault::Unsynchronized))
         }
 
-        fn wait(&self, until: Nanos) -> impl Future<Output = Result<(), ClockFault>> + Send {
-            wait(self, until)
+        fn wait(&self, reading: Reading) -> impl Future<Output = Result<(), ClockFault>> + Send {
+            wait(self, reading)
         }
     }
 
     async fn waited(clock: &Scripted, until: u64) -> TestResult<Result<(), ClockFault>> {
-        let wait = clock.wait(Nanos(until));
+        let wait = clock.wait(span(0, until));
         Ok(tokio::time::timeout(Duration::from_secs(1), wait).await?)
     }
 
@@ -1326,7 +1327,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_wait_until_the_earliest_time_sleeps() -> TestResult {
+    async fn a_wait_on_a_reading_ending_at_earliest_sleeps() -> TestResult {
         let clock = Scripted::new(&[Ok((14, 20)), Ok((15, 20)), Ok((0, 0))]);
         assert_eq!(waited(&clock, 14).await?, Ok(()));
         assert_eq!(clock.left(), 1);
@@ -1334,7 +1335,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_wait_until_a_passed_time_reads_once() -> TestResult {
+    async fn a_wait_on_a_passed_reading_reads_once() -> TestResult {
         let clock = Scripted::new(&[Ok((15, 20)), Ok((0, 0))]);
         assert_eq!(waited(&clock, 14).await?, Ok(()));
         assert_eq!(clock.left(), 1);
@@ -1349,6 +1350,96 @@ mod tests {
         Ok(())
     }
 
+    const START: u64 = 1_800_000_000 * SECOND;
+
+    // Tokio's timer is rounded up to a millisecond.
+    const SLACK: u64 = 2 * MS;
+
+    struct Recorded<F> {
+        read: F,
+        given: Mutex<Vec<Reading>>,
+    }
+
+    impl<F: Fn() -> Result<Reading, ClockFault> + Send + Sync> Clock for Recorded<F> {
+        fn now(&self) -> Result<Reading, ClockFault> {
+            let reading = (self.read)()?;
+            self.given.lock().push(reading);
+            Ok(reading)
+        }
+
+        fn wait(&self, reading: Reading) -> impl Future<Output = Result<(), ClockFault>> + Send {
+            wait(self, reading)
+        }
+    }
+
+    impl<F> Recorded<F> {
+        fn new(read: F) -> Self {
+            Self {
+                read,
+                given: Mutex::default(),
+            }
+        }
+
+        fn in_time(&self, waited: Reading, actual: u64) -> Result<Option<u64>, String> {
+            let given = self.given.lock();
+            let slept = given.iter().rev().nth(1).map(|reading| reading.width());
+            let latest = waited.latest.0;
+            let late = slept.is_some_and(|width| actual > latest + width + SLACK);
+            if actual <= latest || late {
+                return Err(format!("{actual} {waited:?} {slept:?}"));
+            }
+            Ok(slept)
+        }
+    }
+
+    async fn waits_out(first: Sample, older: &[Sample], resync: Sample) -> TestResult<(u64, u64)> {
+        let time = std::sync::Arc::new(crate::ManualTime::new(START));
+        let sampled = std::sync::Arc::new(Sampled::new(first, time.clone()));
+        for &sample in older {
+            sampled.add(sample)?;
+        }
+        let reading = sampled.now()?;
+        let source = sampled.clone();
+        let clock = std::sync::Arc::new(Recorded::new(move || source.now()));
+        let waiting = clock.clone();
+        let task = tokio::spawn(async move { waiting.wait(reading).await });
+        tokio::task::yield_now().await;
+        let ms = Duration::from_millis(1);
+        let pass = async || {
+            time.advance(ms);
+            tokio::time::advance(ms).await;
+            tokio::task::yield_now().await;
+        };
+        pass().await;
+        sampled.add(resync)?;
+        while !task.is_finished() {
+            assert!(time.wall() < START + 10 * SECOND, "never resolved");
+            pass().await;
+        }
+        task.await??;
+        let slept = clock.in_time(reading, time.wall())?;
+        Ok((reading.width(), slept.ok_or("it never slept")?))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_in_time_when_a_sync_narrows_the_bound_during_a_sleep() -> TestResult {
+        let wide = sample(-(SECOND as i64), SECOND);
+        let (waited_on, slept) = waits_out(wide, &[], sample(0, 0)).await?;
+        assert_eq!((waited_on, slept), (2 * SECOND, 2 * SECOND));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_in_time_when_a_sync_widens_the_bound_during_a_sleep() -> TestResult {
+        // The last resync drops the narrow sample from the window.
+        let wide = sample(0, 50 * MS);
+        let older = [wide; WINDOW - 1];
+        let (waited_on, slept) = waits_out(sample(0, MS), &older, wide).await?;
+        assert_eq!(waited_on, 2 * MS);
+        assert!(slept > 50 * MS, "{slept}");
+        Ok(())
+    }
+
     // Readings lie this close to `until`, so every sleep is short.
     fn read() -> impl Strategy<Value = Result<i64, ClockFault>> {
         prop_oneof![
@@ -1356,6 +1447,24 @@ mod tests {
             1 => Just(Err(ClockFault::Drifted)),
             1 => Just(Err(ClockFault::Unsynchronized)),
         ]
+    }
+
+    fn drawn(
+        errors: VecDeque<(u64, u64)>,
+        actual: impl Fn() -> u64 + Send + Sync,
+    ) -> impl Fn() -> Result<Reading, ClockFault> + Send + Sync {
+        let errors = Mutex::new(errors);
+        move || {
+            let mut errors = errors.lock();
+            let drawn = if errors.len() > 1 {
+                errors.pop_front()
+            } else {
+                errors.front().copied()
+            };
+            let (before, after) = drawn.unwrap_or_default();
+            let actual = actual();
+            Ok(span(actual - before, actual + after))
+        }
     }
 
     proptest! {
@@ -1385,6 +1494,31 @@ mod tests {
                 }
                 None => prop_assert!(outcome.is_err()),
             }
+        }
+
+        #[test]
+        fn a_wait_ends_within_the_width_it_last_slept_on(
+            errors in proptest::collection::vec((0..50 * MS, 0..50 * MS), 1..8),
+            late in 0..100 * MS,
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()?;
+            runtime.block_on(async {
+                let began = tokio::time::Instant::now();
+                let actual = move || START + saturate(began.elapsed().as_nanos());
+                let clock = Recorded::new(drawn(errors.into_iter().collect(), actual));
+                let reading = (clock.read)()?;
+                tokio::time::advance(Duration::from_nanos(late)).await;
+                let asked = actual();
+                clock.wait(reading).await?;
+                let slept = clock.in_time(reading, actual()).map_err(TestCaseError::fail)?;
+                if slept.is_none() {
+                    prop_assert_eq!(actual(), asked);
+                }
+                Ok(())
+            })?;
         }
     }
 

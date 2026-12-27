@@ -4,7 +4,7 @@ import BoundedClock.Bracket
 /-!
 # The guarantees over a clock's history
 
-G1 to G4, G7 to G12, G14 and G15 for an `NtpClock` built by one sync and then
+G1 to G5, G7 to G11, G14 and G15 for an `NtpClock` built by one sync and then
 syncing and reading in any order, with and without a UTC leap. G14 and G15 rest
 on no assumption.
 
@@ -1428,6 +1428,12 @@ structure Primed {α : Type} (heed : List α → List α)
   perm : es.Perm (edges (ranges (answers.filterMap id)))
   order : Ordered h.all
 
+theorem Honest.order {τ : Nat → Nat} {h : History} {w : Window} (a : Honest τ h w) :
+    Ordered h.all := by
+  cases a with
+  | smooth _ _ _ ran _ => exact ran.order
+  | leap _ _ ran _ _ => exact ran.order
+
 /-- G14, on no assumption: a clock that gives a reading was built by a sync
 with a quorum, and took the reading's moment, during the call, no earlier than
 that sync stored its sample. E31: a restart's clock has a history of its own,
@@ -1441,7 +1447,7 @@ theorem ntp_synced_before_reading {α : Type} {heed : List α → List α}
   obtain ⟨m, read⟩ := raws_instants (List.mem_of_getElem? hi)
   exact ⟨p, (List.pairwise_cons.mp primed.order.pairwise).1 _ read, inv, ret⟩
 
-/-- E7: nor does a wait resolve before that sync, whatever its moment. -/
+/-- E7: nor does a wait resolve before that sync, whatever it waits on. -/
 theorem ntp_synced_before_wait {α : Type} {heed : List α → List α}
     {answers : List (Option (Sample.Sample × Option α))} {es : List Edge}
     {h : History} {w : Window} {wt : Guarantees.Wait} (primed : Primed heed answers es h w) (waited : (h.clock w).waits wt) :
@@ -1469,7 +1475,7 @@ theorem ntp_not_yet {τ : Nat → Nat} {h : History} {w : Window} {c : Call} {x 
 
 /-- G4. -/
 theorem ntp_waited {τ : Nat → Nat} {h : History} {w : Window} {wt : Guarantees.Wait}
-    (a : Honest τ h w) (waited : (h.clock w).waits wt) : PassedFrom τ wt.moment wt.res :=
+    (a : Honest τ h w) (waited : (h.clock w).waits wt) : PassedFrom τ wt.reading.latest wt.res :=
   have resolved := waits_resolved (k := h.clock w) waited
   waited_on (honest_calls a resolved.1).2.1 resolved
 
@@ -1481,9 +1487,40 @@ theorem ntp_keeps_earliest {h : History} {w : Window} (order : Ordered h.all) :
 /-- G8, on no assumption but the order of the lock. -/
 theorem ntp_passed_stays_passed {h : History} {w : Window} {wt : Guarantees.Wait} {c : Call}
     (order : Ordered h.all) (waited : (h.clock w).waits wt) (served : (h.clock w).calls c)
-    (after : wt.res ≤ c.inv) : wt.moment < c.reading.earliest :=
+    (after : wt.res ≤ c.inv) : wt.reading.latest < c.reading.earliest :=
   Floor.waited_stays_passed (raws_locked (List.pairwise_cons.mp order.pairwise).2) waited served
     after
+
+/-- G5: a wait on a reading `r` this clock gave. `calls n` is what the clock
+answers on the loop's `n`th pass. `timer` is A10's `σ`, asked only of sleeps
+no longer than `r`'s width, which G7 shows are all it makes. Across a deleted
+leap second, a sleep's `σ` counts the second actual time skips. -/
+theorem ntp_wait_progress {F : Type} {τ : Nat → Nat} {h : History} {w : Window} {given : Call}
+    {σ : Nat} {calls : Nat → Polled F} (a : Honest τ h w) (gave : (h.clock w).calls given)
+    (below : given.reading.latest < nanosMax)
+    (served : ∀ n e, (calls n).result = .ok e → (h.clock w).calls ⟨(calls n).inv, (calls n).ret, e⟩)
+    (later : ∀ n, given.ret ≤ (calls n).inv)
+    (timer : ∀ n ns, sleeps given.reading (calls n).result = some ns →
+      ns ≤ given.reading.latest - given.reading.earliest + 1 →
+      τ (calls (n + 1)).ret ≤ τ (calls n).inv + ns + σ)
+    (passing : ∃ n, given.reading.latest + 2 * maxBound + 1 < τ (calls n).inv) :
+    ∃ n, wait given.reading ((List.range (n + 1)).map calls) = some (calls n) ∧
+      (n = 0 ∨ ∃ m e, n = m + 1 ∧ (calls m).result = .ok e ∧
+        e.earliest ≤ given.reading.latest ∧
+        τ (calls n).ret ≤ given.reading.latest + (e.latest - e.earliest) + 1 + σ) := by
+  refine wait_progress (V := 2 * maxBound + 1) below (fun n e ok => ?_) (fun n ns slept => ?_)
+    (passing.imp fun _ h => by omega)
+  · have read := served n e ok
+    obtain ⟨t, inv, _, held, until_⟩ := (honest_calls a read).2.2
+    have capped : (e.latest - e.earliest) / 2 ≤ maxBound := ntp_capped read
+    exact ⟨until_ _ inv, by omega⟩
+  · refine timer n ns slept ?_
+    obtain ⟨e, ok, _⟩ := sleeps_isSome.mp (by rw [slept]; rfl : (sleeps _ _).isSome)
+    have floor : given.reading.earliest ≤ e.earliest :=
+      ntp_keeps_earliest a.order _ _ gave (served n e ok) (later n)
+    have wellFormed : given.reading.earliest ≤ given.reading.latest := ntp_well_formed gave
+    have := sleeps_past below (ok ▸ slept)
+    omega
 
 /-- G9, across any two clocks on one timescale. -/
 theorem ntp_consistent {τ : Nat → Nat} {h₁ h₂ : History} {w₁ w₂ : Window} {c₁ c₂ : Call}
@@ -1502,23 +1539,8 @@ theorem ntp_ordered {τ : Nat → Nat} {h₁ h₂ : History} {w₁ w₂ : Window
 /-- G11. -/
 theorem ntp_commit_wait {τ : Nat → Nat} {h₁ h₂ : History} {w₁ w₂ : Window} {wt : Guarantees.Wait}
     {c : Call} (a₁ : Honest τ h₁ w₁) (a₂ : Honest τ h₂ w₂) (waited : (h₁.clock w₁).waits wt)
-    (served : (h₂.clock w₂).calls c) (after : wt.res ≤ c.inv) : wt.moment < c.reading.latest :=
+    (served : (h₂.clock w₂).calls c) (after : wt.res ≤ c.inv) : wt.reading.latest < c.reading.latest :=
   commit_wait (ntp_waited a₁ waited) (ntp_bracketed a₂ served) after
-
-/-- G12, the grantor having read `earliest` past `x`. -/
-theorem ntp_lease_by_reading {τ : Nat → Nat} {h₁ h₂ : History} {w₁ w₂ : Window}
-    {holder grantor : Call} {x : Nat} (a₁ : Honest τ h₁ w₁) (a₂ : Honest τ h₂ w₂)
-    (s₁ : (h₁.clock w₁).calls holder) (s₂ : (h₂.clock w₂).calls grantor)
-    (held : holder.reading.latest < x) (granted : x < grantor.reading.earliest) :
-    holder.inv < grantor.ret :=
-  lease_exclusive (ntp_bracketed a₁ s₁) held (ntp_passed a₂ s₂ granted)
-
-/-- G12, the grantor having waited `x` out. -/
-theorem ntp_lease_by_wait {τ : Nat → Nat} {h₁ h₂ : History} {w₁ w₂ : Window} {holder : Call}
-    {wt : Guarantees.Wait} (a₁ : Honest τ h₁ w₁) (a₂ : Honest τ h₂ w₂)
-    (s₁ : (h₁.clock w₁).calls holder) (waited : (h₂.clock w₂).waits wt)
-    (held : holder.reading.latest < wt.moment) : holder.inv < wt.res :=
-  lease_exclusive (ntp_bracketed a₁ s₁) held (ntp_waited a₂ waited)
 
 /-! ## The hypotheses can be met
 
@@ -1946,6 +1968,179 @@ theorem smooth_is_primed :
 
 /- It reads before the leap and after it. -/
 example : (raws pending leaping.events).length = 2 := by decide
+
+/-! ### A wait that sleeps
+
+The clock of `smooth` read twice, three seconds apart: each theorem above on a
+history has its hypotheses met together here, waits included, and `σ` is the
+three seconds. -/
+
+def p₁ : Nat := seconds 2678311
+
+def p₂ : Nat := seconds 2678314
+
+def waiting : History :=
+  ⟨seconds 2678310, seconds 2678310, build none, [.read (moment p₁) p₁, .read (moment p₂) p₂]⟩
+
+def stamped : Span := ⟨2678310999498794, 2678311000501206⟩
+
+def later : Span := ⟨2678313997998041, 2678314002001959⟩
+
+def call₁ : Call := ⟨p₁, p₁, stamped⟩
+
+def call₂ : Call := ⟨p₂, p₂, later⟩
+
+def waited : Guarantees.Wait := ⟨stamped, p₂, call₂⟩
+
+/-- A first pass that reads `stamped` at `p₁`, then every pass `e` at `q`. -/
+def passes (e : Span) (q : Nat) (n : Nat) : Polled Unit :=
+  if n = 0 then ⟨p₁, p₁, .ok stamped⟩ else ⟨q, q, .ok e⟩
+
+theorem waiting_is_honest : Honest time waiting first := by
+  have ran : Ran time 1 instant instant waiting first := by
+    refine ⟨rfl, ⟨?_, ?_⟩, ?_⟩
+    · simp [waiting, History.all, Event.Before, Event.first, p₁, p₂, seconds]
+    · simp [waiting, History.all, Event.Sane]
+    · exact ⟨assumed (first_samples _ (by decide)) (by decide) (by decide),
+        assumed (first_samples _ (by decide)) (by decide) (by decide), trivial⟩
+  refine .smooth (by decide) steady_time (fun i => by unfold time u64Max; omega) ran ?_
+  intro e he
+  simp only [waiting, History.all, List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl | rfl
+  · have a := answers (shift := fun _ => 0) (k := 2678310) (back := 0) (s := build none) (by decide)
+      (.inl rfl) rfl rfl
+    exact ⟨⟨Unit, _, a⟩, by simp [build, kept, instant, moment, at', time, seconds],
+      by simp [Held, build, kept, instant, moment, at', seconds]⟩
+  · trivial
+  · trivial
+
+theorem waiting_serves : (waiting.clock first).calls call₁ ∧ (waiting.clock first).calls call₂ :=
+  ⟨⟨0, stamped, p₁, by decide, Nat.le_refl _, Nat.le_refl _, by decide⟩,
+    ⟨1, later, p₂, by decide, Nat.le_refl _, Nat.le_refl _, by decide⟩⟩
+
+theorem waiting_waits : (waiting.clock first).waits waited := by
+  refine ⟨p₁, [passes later p₂ 0, passes later p₂ 1], fun c hc => ?_, rfl⟩
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+  rcases hc with rfl | rfl
+  · refine ⟨Nat.le_refl _, Nat.le_refl _, by decide, fun r h => ?_⟩
+    cases h
+    exact waiting_serves.1
+  · refine ⟨by decide, Nat.le_refl _, Nat.le_refl _, fun r h => ?_⟩
+    cases h
+    exact waiting_serves.2
+
+theorem waiting_is_primed :
+    Primed (α := Unit) id (List.replicate 3 (some (⟨0, 955⟩, none)))
+        [⟨-955, false⟩, ⟨-955, false⟩, ⟨-955, false⟩, ⟨955, true⟩, ⟨955, true⟩, ⟨955, true⟩]
+        waiting first := by
+  refine ⟨by rfl, rfl, fun a ha => ?_, smooth_is_primed.1.sorted, smooth_is_primed.1.perm, ?_⟩
+  · exact smooth_is_primed.1.valid a ha
+  · exact ⟨by simp [waiting, History.all, Event.Before, Event.first, p₁, p₂, seconds],
+      by simp [waiting, History.all, Event.Sane]⟩
+
+/-- `ntp_wait_progress` on a wait that sleeps once, then finds `latest` passed. -/
+theorem waiting_progress :
+    sleeps (F := Unit) stamped (passes later p₂ 0).result = some 1002413 ∧
+    ∃ n, wait stamped ((List.range (n + 1)).map (passes later p₂)) = some (passes later p₂ n) ∧
+      (n = 0 ∨ ∃ m e, n = m + 1 ∧ (passes later p₂ m).result = .ok e ∧
+        e.earliest ≤ stamped.latest ∧
+        time (passes later p₂ n).ret ≤
+          stamped.latest + (e.latest - e.earliest) + 1 + seconds 3) := by
+  refine ⟨by decide, ntp_wait_progress (given := call₁) waiting_is_honest waiting_serves.1
+    (by decide) (fun n e h => ?_) (fun n => ?_) (fun n ns h _ => ?_) ⟨1, by decide⟩⟩
+  · cases n <;> cases h
+    · exact waiting_serves.1
+    · exact waiting_serves.2
+  · cases n
+    · exact Nat.le_refl _
+    · show p₁ ≤ p₂
+      decide
+  · cases n with
+    | zero =>
+      have t₁ : time p₁ = p₁ := time_seconds (by decide)
+      have t₂ : time p₂ = p₂ := time_seconds (by decide)
+      have apart : p₂ = p₁ + seconds 3 := by decide
+      show time p₂ ≤ time p₁ + ns + seconds 3
+      omega
+    | succ n =>
+      have done : sleeps (F := Unit) call₁.reading (.ok later) = none := by decide
+      exact absurd (done.symm.trans h) (by simp)
+
+example : WellFormed call₁ := ntp_well_formed waiting_serves.1
+example : call₁.reading.Capped := ntp_capped waiting_serves.1
+example := ntp_synced_before_reading waiting_is_primed waiting_serves.1
+example := ntp_synced_before_wait waiting_is_primed waiting_waits
+example : Bracketed time call₁ := ntp_bracketed waiting_is_honest waiting_serves.1
+example : PassedFrom time 0 call₁.ret :=
+  ntp_passed waiting_is_honest waiting_serves.1 (by decide)
+example : ∀ t, t ≤ call₁.inv → time t < stamped.latest + 1 :=
+  ntp_not_yet waiting_is_honest waiting_serves.1 (Nat.lt_succ_self _)
+example : PassedFrom time stamped.latest waited.res := ntp_waited waiting_is_honest waiting_waits
+example : KeepsEarliest (waiting.clock first) := ntp_keeps_earliest waiting_is_primed.order
+example : stamped.latest < call₂.reading.earliest :=
+  ntp_passed_stays_passed waiting_is_primed.order waiting_waits waiting_serves.2 (Nat.le_refl _)
+example : call₁.reading.earliest ≤ call₂.reading.latest :=
+  ntp_consistent waiting_is_honest waiting_is_honest waiting_serves.1 waiting_serves.2 (by decide)
+example : call₁.inv < call₂.ret :=
+  ntp_ordered waiting_is_honest waiting_is_honest waiting_serves.1 waiting_serves.2 (by decide)
+example : stamped.latest < call₂.reading.latest :=
+  ntp_commit_wait waiting_is_honest waiting_is_honest waiting_waits waiting_serves.2 (Nat.le_refl _)
+
+/-! ### Across the leap
+
+The same wait on `leaping`: it sleeps on a reading from before the inserted
+second and finds `latest` passed on one from after it. `σ` is loose, 190 s, as
+the history reads nothing between. -/
+
+def p₃ : Nat := seconds 2678501
+
+def after : Span := ⟨2678499999498794, 2678500000501206⟩
+
+theorem leaping_serves :
+    (leaping.clock pending).calls call₁ ∧ (leaping.clock pending).calls ⟨p₃, p₃, after⟩ :=
+  ⟨⟨0, stamped, p₁, by decide, Nat.le_refl _, Nat.le_refl _, by decide⟩,
+    ⟨1, after, p₃, by decide, Nat.le_refl _, Nat.le_refl _, by decide⟩⟩
+
+theorem leaping_waits : (leaping.clock pending).waits ⟨stamped, p₃, ⟨p₃, p₃, after⟩⟩ := by
+  refine ⟨p₁, [passes after p₃ 0, passes after p₃ 1], fun c hc => ?_, rfl⟩
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+  rcases hc with rfl | rfl
+  · refine ⟨Nat.le_refl _, Nat.le_refl _, by decide, fun r h => ?_⟩
+    cases h
+    exact leaping_serves.1
+  · refine ⟨by decide, Nat.le_refl _, Nat.le_refl _, fun r h => ?_⟩
+    cases h
+    exact leaping_serves.2
+
+theorem leaping_progress :
+    sleeps (F := Unit) stamped (passes after p₃ 0).result = some 1002413 ∧
+    ∃ n, wait stamped ((List.range (n + 1)).map (passes after p₃)) = some (passes after p₃ n) ∧
+      (n = 0 ∨ ∃ m e, n = m + 1 ∧ (passes after p₃ m).result = .ok e ∧
+        e.earliest ≤ stamped.latest ∧
+        jump.actual time (passes after p₃ n).ret ≤
+          stamped.latest + (e.latest - e.earliest) + 1 + seconds 190) := by
+  refine ⟨by decide, ntp_wait_progress (given := call₁) leaping_is_honest leaping_serves.1
+    (by decide) (fun n e h => ?_) (fun n => ?_) (fun n ns h _ => ?_) ⟨1, by decide⟩⟩
+  · cases n <;> cases h
+    · exact leaping_serves.1
+    · exact leaping_serves.2
+  · cases n
+    · exact Nat.le_refl _
+    · show p₁ ≤ p₃
+      decide
+  · cases n with
+    | zero =>
+      have apart : jump.actual time p₃ ≤ jump.actual time p₁ + seconds 190 := by decide
+      show jump.actual time p₃ ≤ jump.actual time p₁ + ns + seconds 190
+      omega
+    | succ n =>
+      have done : sleeps (F := Unit) call₁.reading (.ok after) = none := by decide
+      exact absurd (done.symm.trans h) (by simp)
+
+example : PassedFrom (jump.actual time) stamped.latest p₃ :=
+  ntp_waited leaping_is_honest leaping_waits
+example : stamped.latest < after.latest :=
+  ntp_commit_wait leaping_is_honest leaping_is_honest leaping_waits leaping_serves.2 (Nat.le_refl _)
 
 end Example
 

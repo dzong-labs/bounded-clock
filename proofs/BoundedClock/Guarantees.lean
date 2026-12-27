@@ -26,7 +26,7 @@ structure Call where
   reading : Span
 
 structure Wait where
-  moment : Nat
+  reading : Span
   res : Nat
   on : Call
 
@@ -42,9 +42,9 @@ def Bracketed (τ : Nat → Nat) (c : Call) : Prop :=
   ∃ t, c.inv ≤ t ∧ t ≤ c.ret ∧ c.reading.Brackets (τ t)
 
 /-- How `wall::wait` resolves: on a reading of its own clock, taken before it
-resolves, whose `earliest` is past the moment. -/
+resolves, whose `earliest` is past `latest` of the reading waited on. -/
 def Wait.Resolved (k : Clock) (w : Wait) : Prop :=
-  k.calls w.on ∧ w.on.ret ≤ w.res ∧ w.moment < w.on.reading.earliest
+  k.calls w.on ∧ w.on.ret ≤ w.res ∧ w.reading.latest < w.on.reading.earliest
 
 /-- What a model of the code must prove: G1 and G2 for every call, and every
 wait resolved as `wall::wait` resolves. -/
@@ -105,32 +105,33 @@ theorem not_yet {τ : Nat → Nat} {c : Call} {x : Nat} (h : Unreached τ c)
   have := until_ t (by omega)
   omega
 
-/-- G4: a wait resolves only once its moment has passed, strictly. -/
+/-- G4: a wait resolves only once `latest` of its reading has passed,
+strictly. -/
 theorem waited_on {τ : Nat → Nat} {k : Clock} {w : Wait} (stays : Stays τ w.on)
-    (resolved : w.Resolved k) : PassedFrom τ w.moment w.res := by
+    (resolved : w.Resolved k) : PassedFrom τ w.reading.latest w.res := by
   obtain ⟨_, ret, past⟩ := resolved
   intro t ht
   exact passed stays past t (by omega)
 
 /-- G4 where actual time never goes back. -/
 theorem waited {τ : Nat → Nat} {k : Clock} {w : Wait} (hτ : Steady τ) (hk : Meets τ k)
-    (hw : k.waits w) : PassedFrom τ w.moment w.res :=
+    (hw : k.waits w) : PassedFrom τ w.reading.latest w.res :=
   have resolved := hk.2 w hw
   waited_on (Stays.of_steady hτ (hk.1 _ resolved.1).2) resolved
 
 /-- G8 for one wait, resting on G7 but not on G1 or G2. -/
 theorem Wait.Resolved.stays_passed {k : Clock} {w : Wait} {c : Call}
     (hw : w.Resolved k) (h7 : KeepsEarliest k) (hc : k.calls c) (after : w.res ≤ c.inv) :
-    w.moment < c.reading.earliest := by
+    w.reading.latest < c.reading.earliest := by
   obtain ⟨on, resolved, past⟩ := hw
   have := h7 _ _ on hc (by omega)
   omega
 
 /-- G8: once a wait resolves on a clock that keeps G7, every later reading
-on that clock has its moment passed. -/
+on that clock is past what was waited on. -/
 theorem passed_stays_passed {τ : Nat → Nat} {k : Clock} {w : Wait} {c : Call}
     (hk : Meets τ k) (h7 : KeepsEarliest k) (hw : k.waits w)
-    (hc : k.calls c) (after : w.res ≤ c.inv) : w.moment < c.reading.earliest :=
+    (hc : k.calls c) (after : w.res ≤ c.inv) : w.reading.latest < c.reading.earliest :=
   (hk.2 w hw).stays_passed h7 hc after
 
 /-- G9: a later reading, on any clock on the same timescale, never puts
@@ -179,17 +180,5 @@ theorem behind {τ : Nat → Nat} {s t₀ : Nat} {c : Call}
     (p : PassedFrom τ s t₀) (after : t₀ ≤ c.inv) (short : c.reading.latest < s) :
     ¬ Bracketed τ c :=
   fun h => by have := commit_wait p h after; omega
-
-/-- G12: a holder that read `latest < x` called before the moment from which
-`x` has passed, however the grantor learned that: by a reading (`passed`)
-or a wait (`waited`). Actual time may step back between them, as at a
-leap. -/
-theorem lease_exclusive {τ : Nat → Nat} {holder : Call} {x b₀ : Nat}
-    (hh : Bracketed τ holder) (held : holder.reading.latest < x) (granted : PassedFrom τ x b₀) :
-    holder.inv < b₀ := by
-  obtain ⟨t, ht, _, _, hl⟩ := hh
-  refine Nat.lt_of_not_le fun le => ?_
-  have := granted t (by omega)
-  omega
 
 end BoundedClock.Guarantees

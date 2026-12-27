@@ -114,9 +114,9 @@ fn a_dev_clock_counts_one_past_the_last_reading() {
 #[tokio::test]
 async fn a_dev_clock_wait_moves_the_counter_past_the_time() -> TestResult {
     let clock = DevClock::default();
-    clock.wait(Nanos(9)).await?;
+    clock.wait(at(5, 9)).await?;
     assert_eq!(clock.now(), Ok(at(10, 10)));
-    clock.wait(Nanos(3)).await?;
+    clock.wait(at(1, 3)).await?;
     assert_eq!(clock.now(), Ok(at(11, 11)));
     Ok(())
 }
@@ -129,7 +129,7 @@ fn poll<T>(wait: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
 fn a_manual_clock_holds_a_wait_until_earliest_passes() {
     let clock = ManualClock::new(at(5, 9));
     assert_eq!(clock.now(), Ok(at(5, 9)));
-    let wait = clock.wait(Nanos(9));
+    let wait = clock.wait(at(5, 9));
     tokio::pin!(wait);
     assert!(poll(wait.as_mut()).is_pending());
     clock.set(at(9, 13));
@@ -142,7 +142,7 @@ fn a_manual_clock_holds_a_wait_until_earliest_passes() {
 #[test]
 fn a_manual_fault_ends_a_wait_and_every_reading() {
     let clock = ManualClock::new(at(5, 9));
-    let wait = clock.wait(Nanos(9));
+    let wait = clock.wait(at(5, 9));
     tokio::pin!(wait);
     assert!(poll(wait.as_mut()).is_pending());
     clock.fault(ClockFault::Drifted);
@@ -239,7 +239,7 @@ fn a_resync_that_disagrees_is_a_drift_until_one_that_agrees() -> TestResult {
 async fn an_ntp_clock_waits_until_earliest_passes() -> TestResult {
     let (time, clock) = driven(1)?;
     let stamped = clock.now()?;
-    let wait = clock.wait(stamped.latest);
+    let wait = clock.wait(stamped);
     tokio::pin!(wait);
     assert!(timeout(Duration::ZERO, &mut wait).await.is_err());
     time.advance(Duration::from_nanos(stamped.width()) + Duration::from_millis(1));
@@ -307,7 +307,7 @@ fn a_status_reports_a_regressed_clock_without_counting_or_latching_it() -> TestR
 #[tokio::test(start_paused = true)]
 async fn a_wait_on_a_regressed_clock_ends_with_the_fault() -> TestResult {
     let (_, clock, before) = resynced_half_a_second_behind()?;
-    let waited = timeout(Duration::from_secs(1), clock.wait(before.latest)).await?;
+    let waited = timeout(Duration::from_secs(1), clock.wait(before)).await?;
     assert!(
         matches!(waited, Err(ClockFault::Regressed { .. })),
         "{waited:?}"
@@ -376,7 +376,7 @@ async fn a_long_outage_refuses_waits_instead_of_hanging_them() -> TestResult {
     let stamped = clock.now()?;
     time.advance(Duration::from_secs(35 * 60));
     assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
-    let wait = timeout(Duration::from_secs(1), clock.wait(stamped.latest)).await;
+    let wait = timeout(Duration::from_secs(1), clock.wait(stamped)).await;
     assert_eq!(wait?, Err(ClockFault::Unsynchronized));
     assert!(matches!(clock.resync(), Err(ClockError::Io(_))));
     assert_eq!(clock.now(), Err(ClockFault::Unsynchronized));
@@ -387,7 +387,7 @@ async fn a_long_outage_refuses_waits_instead_of_hanging_them() -> TestResult {
 async fn a_wait_across_a_suspend_faults_only_if_it_reads_before_a_sync() -> TestResult {
     for synced in [false, true] {
         let (time, clock) = driven(2)?;
-        let wait = clock.wait(clock.now()?.latest);
+        let wait = clock.wait(clock.now()?);
         tokio::pin!(wait);
         assert!(timeout(Duration::ZERO, &mut wait).await.is_err());
         time.suspend(Duration::from_secs(60));
@@ -778,9 +778,9 @@ fn a_dev_clock_stops_at_the_end_of_time() {
 }
 
 #[tokio::test]
-async fn a_dev_clock_wait_until_the_end_of_time_stops_it_there() -> TestResult {
+async fn a_dev_clock_wait_to_nanos_max_stops_it_there() -> TestResult {
     let clock = DevClock::default();
-    clock.wait(Nanos(u64::MAX)).await?;
+    clock.wait(at(u64::MAX, u64::MAX)).await?;
     assert_eq!(clock.now(), Ok(at(u64::MAX, u64::MAX)));
     Ok(())
 }
