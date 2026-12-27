@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use super::packet::Answer;
 use crate::{
     Moment, Nanos, Reading,
-    wall::{LeapSecond, SECOND, Sample, Taken},
+    wall::{self, LeapSecond, SECOND, Sample, Taken},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -45,13 +47,22 @@ fn median(mut ends: Vec<Nanos>) -> Nanos {
     ends.get(middle).copied().unwrap_or_default()
 }
 
-// The replies' aged ends would carry a leap between as if there were none. The
-// second covers what the unslewed clock doesn't count between the requests.
+// The replies' aged ends would carry a leap between as if there were none. A
+// lower end is late by any actual time the unslewed clock didn't count: its
+// drift, and a pause, which the jump check lets through only within what it
+// widens by (the widest, as requests can share an unslewed reading with
+// a pause between them). The second is margin beyond both.
 pub(super) fn spanned(answers: &[(Answer, Sample)], stamped: Moment) -> Reading {
     let first = answers.iter().map(|(answer, _)| answer.at.unslewed).min();
     let since = stamped
         .unslewed
         .saturating_sub(first.unwrap_or(stamped.unslewed));
+    let widened = answers
+        .iter()
+        .map(|(answer, _)| wall::widening(answer.at, stamped).unwrap_or(u64::MAX))
+        .max()
+        .unwrap_or_default();
+    let uncounted = wall::drift(Duration::from_nanos(since)).saturating_add(widened);
     let sent = answers.iter().map(|&(answer, _)| {
         let at = answer.at;
         Taken {
@@ -69,7 +80,13 @@ pub(super) fn spanned(answers: &[(Answer, Sample)], stamped: Moment) -> Reading 
     });
     let earliest = median(sent.collect());
     Reading {
-        earliest: Nanos(earliest.0.saturating_sub(since).saturating_sub(SECOND)),
+        earliest: Nanos(
+            earliest
+                .0
+                .saturating_sub(since)
+                .saturating_sub(uncounted)
+                .saturating_sub(SECOND),
+        ),
         latest: median(stored.collect()),
     }
 }
@@ -77,7 +94,8 @@ pub(super) fn spanned(answers: &[(Answer, Sample)], stamped: Moment) -> Reading 
 #[cfg(kani)]
 mod verification {
     use super::*;
-    use crate::wall::verification::{U64_MAX, fits, near};
+    use crate::wall::MAX_DRIFT_PPB;
+    use crate::wall::verification::{U64_MAX, fits, near, widening};
 
     // `endOfMonth` in proofs/BoundedClock/Leap.lean, which is proved to be the
     // calendar's next month.
@@ -123,8 +141,8 @@ mod verification {
         assert_eq!(i128::from(end_of_month(nanos)), model(nanos.into()));
     }
 
-    // `spannedBegun` in proofs/BoundedClock/Across.lean, and the median of the
-    // stored ranges' upper ends.
+    // `spannedBegun` in proofs/BoundedClock/Across.lean, over `unseen` in
+    // History.lean.
     #[kani::proof]
     #[kani::unwind(4)]
     #[kani::solver(kissat)]
@@ -134,7 +152,7 @@ mod verification {
             wall: fits(near(edges)),
             monotonic: 0,
             unslewed: fits(near(edges)),
-            uncertainty: 0,
+            uncertainty: fits(near(edges)),
             suspended_at_most: 0,
             suspended_at_least: 0,
         };
@@ -162,10 +180,16 @@ mod verification {
         let first = answers.map(|(answer, _)| answer.at.unslewed);
         let first = first[0].min(first[1]).min(first[2]);
         let since = (i128::from(stamped.unslewed) - i128::from(first)).max(0);
+        let drift =
+            ((since * i128::from(MAX_DRIFT_PPB) + 999_999_999) / 1_000_000_000).min(U64_MAX);
+        let widened = answers
+            .map(|(answer, _)| widening(answer.at, stamped).unwrap_or(U64_MAX))
+            .into_iter()
+            .fold(0, i128::max);
         let reading = spanned(&answers, stamped);
         assert_eq!(
             i128::from(reading.earliest.0),
-            clamp(sent - since - i128::from(SECOND))
+            clamp(sent - since - clamp(drift + widened) - i128::from(SECOND))
         );
         assert_eq!(i128::from(reading.latest.0), stored);
     }
@@ -236,7 +260,7 @@ mod tests {
     use super::*;
     use crate::{
         Nanos,
-        ntp::fixtures::{MONTH_END, moment},
+        ntp::fixtures::{MONTH_END, TestResult, moment},
         wall::Sample,
     };
 
@@ -296,6 +320,49 @@ mod tests {
             Some(Nanos(unix(month_end - 1)))
         );
         assert!(noted(&[Leap::Delete, Leap::Insert], repeated).is_some());
+    }
+
+    // The slow read of the stored moment is what lets the pause through the jump
+    // check.
+    // With the stored moment's system clock read as early as its uncertainty
+    // allows, the pause is twice what the clocks show.
+    #[test]
+    fn a_pause_a_slow_clock_read_lets_through_doesnt_date_a_sync_late() -> TestResult {
+        let sent = moment(MONTH_END - SECOND / 2, 0, 0);
+        let stored = moment(MONTH_END + 3 * SECOND / 2, 0, 2 * SECOND);
+        for pause in [2, 4] {
+            let answer = Answer {
+                sample: Sample {
+                    offset: pause * SECOND.cast_signed(),
+                    bound: 0,
+                },
+                leap: None,
+                at: sent,
+            };
+            let answers = vec![(answer, answer.aged(stored)?); 3];
+            assert!(answers.iter().all(|(_, aged)| aged.bound > SECOND));
+            assert!(spanned(&answers, stored).earliest <= Nanos(sent.wall));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_may_have_begun_earlier_by_what_the_unslewed_clock_may_miss() -> TestResult {
+        let sent = moment(MONTH_END, 0, 0);
+        let stored = moment(MONTH_END + 1_000 * SECOND, 1_000 * SECOND, 0);
+        let answer = Answer {
+            sample: Sample {
+                offset: 0,
+                bound: 0,
+            },
+            leap: None,
+            at: sent,
+        };
+        let answers = vec![(answer, answer.aged(stored)?); 3];
+        let drift = wall::drift(Duration::from_secs(1_000));
+        let earliest = MONTH_END - 1_000 * SECOND - drift - SECOND;
+        assert_eq!(spanned(&answers, stored).earliest, Nanos(earliest));
+        Ok(())
     }
 
     #[test]

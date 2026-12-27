@@ -13,6 +13,8 @@ exclude_re = [
     "fuzz_(answer|ke_response|fields|verify)",
     # Compiled only by cargo kani, which builds with --cfg kani.
     ' verification::',
+    # The models the tests and Kani hold the code to, not the code.
+    ' model::',
     # Compiled only off Linux, and CI runs mutants on Linux.
     "replace since_start -> u64",
     # Record types whose bits don't overlap: | and ^ give the same value.

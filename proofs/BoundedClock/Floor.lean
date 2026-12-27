@@ -143,6 +143,18 @@ def Honest (τ : Nat → Nat) : Nat → List Read → Prop
   | last, (raw, p) :: rest =>
     raw.Brackets (τ p) ∧ last ≤ p ∧ (∀ q, p ≤ q → raw.earliest ≤ τ q) ∧ Honest τ p rest
 
+theorem honest_of {τ : Nat → Nat} {es : List Read} {last : Nat}
+    (sorted : es.Pairwise fun a b => a.2 ≤ b.2)
+    (held : ∀ e ∈ es, e.1.Brackets (τ e.2) ∧ ∀ q, e.2 ≤ q → e.1.earliest ≤ τ q)
+    (first : ∀ e ∈ es, last ≤ e.2) : Honest τ last es := by
+  induction es generalizing last with
+  | nil => exact trivial
+  | cons e rest ih =>
+    obtain ⟨head, tail⟩ := List.pairwise_cons.mp sorted
+    have here := held e List.mem_cons_self
+    exact ⟨here.1, first e List.mem_cons_self, here.2,
+      ih tail (fun x hx => held x (List.mem_cons_of_mem _ hx)) head⟩
+
 /-- The floor is behind actual time from `last` on, and only a raw
 `earliest`, or an earlier floor, raises it. -/
 def Behind (τ : Nat → Nat) (last : Nat) (f : Floor) : Prop := ∀ q, last ≤ q → f.earliest ≤ τ q

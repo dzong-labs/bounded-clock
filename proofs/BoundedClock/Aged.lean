@@ -67,6 +67,26 @@ theorem aged_grows {s r : Sample} {taken stamped : Moment} (h : s.Valid) (ht : t
   simp only [Sample.Valid, drift, driftAt, maxDriftPpb, ρ, elapsed, u64Max] at *
   omega
 
+/-- A5 and A6 over the span `aged` ages a sample across. -/
+private theorem aged_span {taken stamped : Moment} {τ₀ τ₁ : Int} (ht : taken.Valid)
+    (hs : stamped.Valid) (later : taken.unslewed ≤ stamped.unslewed) (a6 : A6 taken stamped τ₀ τ₁)
+    (a5 : A5 (stamped.unslewed - taken.unslewed) a6.counted)
+    (seen : a6.Seen (drift (stamped.unslewed - taken.unslewed))) :
+    elapsed taken stamped = stamped.unslewed - taken.unslewed ∧
+      (a6.counted - elapsed taken stamped ≤ drift (elapsed taken stamped) ∧
+        elapsed taken stamped - a6.counted ≤ drift (elapsed taken stamped)) ∧
+      -drift (elapsed taken stamped) ≤ τ₁ - τ₀ - elapsed taken stamped ∧
+      τ₁ - τ₀ - elapsed taken stamped ≤ drift (elapsed taken stamped) +
+        max (stamped.wall - taken.wall - slewedElapsed taken stamped)
+          (slewedElapsed taken stamped - (stamped.wall - taken.wall)) +
+        (taken.uncertainty + stamped.uncertainty) := by
+  have he : elapsed taken stamped = stamped.unslewed - taken.unslewed := by
+    simp only [elapsed]; omega
+  have within := a5_within (Int.sub_nonneg_of_le later)
+    (by unfold Moment.Valid at ht hs; omega) a5
+  rw [← he] at within seen
+  exact ⟨he, within, ahead_within (G := drift (elapsed taken stamped)) a6 seen within⟩
+
 /-- G2's step through `aged`, for a sample whose lower end a pause may have
 cut short. Under A6 from the request to `stamped`, with its pause seen and A5
 of the time counted, both asked only of a span with no change in the time
@@ -86,13 +106,7 @@ theorem aged_contains_short {s r : Sample} {taken stamped : Moment} {τ₀ τ₁
     (upper : τ₀ - taken.wall ≤ s.offset + s.bound)
     (read : aged s taken stamped = some r) : InRange r (τ₁ - stamped.wall) := by
   obtain ⟨w, _, still, hw, rfl⟩ := aged_of_some ht hs read
-  have he : elapsed taken stamped = stamped.unslewed - taken.unslewed := by
-    simp only [elapsed]; omega
-  have within := a5_within (Int.sub_nonneg_of_le later)
-    (by unfold Moment.Valid at ht hs; omega) (a5 still)
-  have ahead := ahead_within (G := drift (elapsed taken stamped)) a6
-    (by rw [he]; exact seen still) (by rw [he]; omega)
-  rw [← he] at within
+  obtain ⟨he, within, ahead⟩ := aged_span ht hs later a6 (a5 still) (seen still)
   have split := a6.split
   have hu : 0 ≤ taken.uncertainty + stamped.uncertainty := by
     unfold Moment.Valid at ht hs; omega
@@ -101,6 +115,51 @@ theorem aged_contains_short {s r : Sample} {taken stamped : Moment} {τ₀ τ₁
   generalize elapsed taken stamped = e at *
   generalize slewedElapsed taken stamped = c at *
   simp only [Sample.Valid, InRange, clampI64, i64Min, i64Max, u64Max] at *
+  omega
+
+/-- The lower end alone: the sample's lower end may be low by the unslewed time
+it is aged over, less its drift. -/
+theorem aged_lower {s r : Sample} {taken stamped : Moment} {τ : Int} (h : s.Valid)
+    (ht : taken.Valid) (hs : stamped.Valid) (later : taken.unslewed ≤ stamped.unslewed)
+    (fits : i64Min ≤ τ - stamped.wall)
+    (lower : s.offset - s.bound + elapsed taken stamped - drift (elapsed taken stamped) ≤
+      τ - taken.wall)
+    (read : aged s taken stamped = some r) : r.offset - r.bound ≤ τ - stamped.wall := by
+  obtain ⟨w, _, _, hw, rfl⟩ := aged_of_some ht hs read
+  have he : elapsed taken stamped = stamped.unslewed - taken.unslewed := by
+    simp only [elapsed]; omega
+  have hu : 0 ≤ taken.uncertainty + stamped.uncertainty := by
+    unfold Moment.Valid at ht hs; omega
+  have e0 : 0 ≤ elapsed taken stamped := by rw [he]; omega
+  have nonneg : 0 ≤ drift (elapsed taken stamped) := by
+    have := Int.mul_nonneg e0 (show (0 : Int) ≤ maxDriftPpb by decide)
+    unfold drift driftAt u64Max
+    omega
+  generalize drift (elapsed taken stamped) = G at *
+  generalize elapsed taken stamped = el at *
+  generalize slewedElapsed taken stamped = c at *
+  simp only [Sample.Valid, clampI64, i64Min, i64Max, u64Max] at *
+  omega
+
+/-- The upper end alone, on any scale `e` behind actual time. -/
+theorem aged_upper {s r : Sample} {taken stamped : Moment} {τ₀ τ₁ e : Int} (h : s.Valid)
+    (ht : taken.Valid) (hs : stamped.Valid) (later : taken.unslewed ≤ stamped.unslewed)
+    (a6 : A6 taken stamped τ₀ τ₁)
+    (a5 : ¬taken.suspendedBefore stamped → A5 (stamped.unslewed - taken.unslewed) a6.counted)
+    (seen : ¬taken.suspendedBefore stamped → a6.Seen (drift (stamped.unslewed - taken.unslewed)))
+    (fits : τ₁ - e - stamped.wall ≤ i64Max)
+    (upper : τ₀ - e - taken.wall ≤ s.offset + s.bound)
+    (read : aged s taken stamped = some r) : τ₁ - e - stamped.wall ≤ r.offset + r.bound := by
+  obtain ⟨w, _, still, hw, rfl⟩ := aged_of_some ht hs read
+  obtain ⟨he, within, ahead⟩ := aged_span ht hs later a6 (a5 still) (seen still)
+  have split := a6.split
+  have hu : 0 ≤ taken.uncertainty + stamped.uncertainty := by
+    unfold Moment.Valid at ht hs; omega
+  have e0 : 0 ≤ elapsed taken stamped := by rw [he]; omega
+  generalize drift (elapsed taken stamped) = G at *
+  generalize elapsed taken stamped = el at *
+  generalize slewedElapsed taken stamped = c at *
+  simp only [Sample.Valid, clampI64, i64Min, i64Max, u64Max] at *
   omega
 
 /-- G2's step through `aged`: if the sample's range held the actual offset

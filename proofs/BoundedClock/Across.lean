@@ -70,52 +70,38 @@ def next (l : Leaps) (announced : Option Second) (begun : Nat) : Leaps :=
 
 /-- `Leaps::judge`, over `begun` and `ended`, the ends of `spanned`: the leaps
 kept and the one cleared, or an error with the leaps to keep as the sync takes
-no sample. -/
+no sample, those from before it where it cleared one. -/
 def judge (l : Leaps) (announced : Option Second) (begun ended : Nat) :
     Except Leaps (Leaps × Option Second) :=
-  if cleared l begun = none ∧ (next l announced begun).mayBePast ended then
-    .error (next l announced begun)
+  if (next l announced begun).mayBePast ended then
+    .error (if cleared l begun = none then next l announced begun else l)
   else .ok (next l announced begun, cleared l begun)
 
 theorem judge_ok {l l' : Leaps} {announced c : Option Second} {begun ended : Nat}
     (h : judge l announced begun ended = .ok (l', c)) :
-    l' = next l announced begun ∧ c = cleared l begun ∧
-      (c = none → ¬l'.mayBePast ended) := by
+    l' = next l announced begun ∧ c = cleared l begun ∧ ¬l'.mayBePast ended := by
   unfold judge at h
   split at h
   · cases h
   · rename_i taken
     cases h
-    exact ⟨rfl, rfl, fun none may => taken ⟨none, may⟩⟩
+    exact ⟨rfl, rfl, taken⟩
+
+theorem judge_error {l kept : Leaps} {announced : Option Second} {begun ended : Nat}
+    (h : judge l announced begun ended = .error kept) :
+    (cleared l begun = none ∧ kept = next l announced begun) ∨
+      ((cleared l begun).isSome ∧ kept = l) := by
+  unfold judge at h
+  split at h
+  · cases h
+    cases c : cleared l begun <;> simp
+  · cases h
 
 /-- Only a sync begun past a leap clears it. -/
 theorem cleared_passed {l : Leaps} {begun : Nat} {s : Second}
     (h : cleared l begun = some s) : s.monthEnd ≤ begun := by
   unfold cleared at h
   simpa using (Option.filter_eq_some_iff.mp h).2
-
-/-- A pending leap stays pending until a sync clears it, whether or not that
-sync is taken. -/
-theorem stays_pending {l : Leaps} {announced : Option Second} {begun : Nat} {p : Second}
-    (pending : l.pending = some p) (fresh : l.passed ≠ some p.monthEnd)
-    (kept : cleared l begun = none)
-    (month : ∀ a, announced = some a → a.monthEnd = p.monthEnd) :
-    ∃ q, (next l announced begun).pending = some q ∧ q.monthEnd = p.monthEnd := by
-  have keeps : l.pending.filter (fun _ => (cleared l begun).isNone) = some p := by
-    simp [pending, kept]
-  have passed : ((cleared l begun).map (·.monthEnd)).or l.passed = l.passed := by
-    simp [kept]
-  obtain ⟨q, hq, same⟩ : ∃ q, joinedWith announced (some p) = some q ∧ q.monthEnd = p.monthEnd := by
-    cases announced with
-    | none => exact ⟨p, rfl, rfl⟩
-    | some a =>
-      refine ⟨a.joined p, rfl, ?_⟩
-      have := month a rfl
-      unfold Second.joined
-      split <;> exact this
-  refine ⟨q, ?_, same⟩
-  simp only [next, keeps, passed, hq, Option.filter_some]
-  rw [ite_eq_left (by rw [same]; simpa using fresh)]
 
 /-! ## The ends of a sync -/
 
@@ -166,8 +152,9 @@ theorem median_within {s : List (Nat × Bool)} (sorted : s.Pairwise fun a b => a
       subst this
       exact Nat.le_refl _
 
-/-- `spanned`'s lower end: the median of the send-time lower ends, less the
-unslewed time the sync took, `since`, and a second. -/
+/-- `spanned`'s lower end: the median of the send-time lower ends, less
+`since`, and a second. The code's `since` is the unslewed time the sync took,
+its drift, and the widest of the answers' widenings. -/
 def spannedBegun (lows : List Nat) (since : Nat) : Nat := median lows - since - second
 
 /-! ## A1 at a leap -/
@@ -246,12 +233,12 @@ leap: no reply in it can be from after, and every sample in the window is on
 end at `stored` is at or past `unleapt` or actual time then, whichever side of
 the leap it was stamped. -/
 theorem taken_before_the_leap {deleted : Bool} {monthEnd : Nat} {unleapt : Nat → Nat}
-    {l l' : Leaps} {announced : Option Second} {p : Second} {begun ended high stored : Nat}
-    (judged : judge l announced begun ended = .ok (l', none)) (pending : l'.pending = some p)
+    {l l' : Leaps} {announced c : Option Second} {p : Second} {begun ended high stored : Nat}
+    (judged : judge l announced begun ended = .ok (l', c)) (pending : l'.pending = some p)
     (month : p.monthEnd = monthEnd) (honest : high ≤ ended)
     (held : unleapt stored ≤ high ∨ actual deleted monthEnd unleapt stored ≤ high) :
     unleapt stored < leapsAt deleted monthEnd := by
-  have short := (judge_ok judged).2.2 rfl
+  have short := (judge_ok judged).2.2
   have : ended < monthEnd - second :=
     Nat.lt_of_not_le fun le => short ⟨p, pending, by unfold Second.lastSecond; omega⟩
   refine Nat.lt_of_not_le fun after => ?_
@@ -429,14 +416,8 @@ theorem honest_of_sided {deleted : Bool} {monthEnd : Nat} {unleapt : Nat → Nat
     {es : List Floor.Read} (steady : Steady unleapt)
     (sorted : es.Pairwise fun a b => a.2 ≤ b.2) (sided : ∀ e ∈ es, Sided deleted monthEnd unleapt e)
     {last : Nat} (first : ∀ e ∈ es, last ≤ e.2) :
-    Floor.Honest (actual deleted monthEnd unleapt) last es := by
-  induction es generalizing last with
-  | nil => exact trivial
-  | cons e rest ih =>
-    obtain ⟨head, tail⟩ := List.pairwise_cons.mp sorted
-    have here := sided e List.mem_cons_self
-    exact ⟨here.1, first e List.mem_cons_self, here.stays steady,
-      ih tail (fun x hx => sided x (List.mem_cons_of_mem _ hx)) head⟩
+    Floor.Honest (actual deleted monthEnd unleapt) last es :=
+  Floor.honest_of sorted (fun e he => ⟨(sided e he).1, (sided e he).stays steady⟩) first
 
 /-- What every reading a clock serves across the leap keeps, whatever its floor
 raised. -/

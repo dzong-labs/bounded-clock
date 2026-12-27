@@ -29,6 +29,7 @@ def majority (rs : List Range) : Nat := rs.length / 2 + 1
 structure Edge where
   pos : Int
   high : Bool
+  deriving DecidableEq
 
 /-- The order `(i128, Edge)` sorts by: a low edge before a high one at the
 same point, so ranges that touch at a point overlap there (E15). -/
