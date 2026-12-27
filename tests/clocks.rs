@@ -677,18 +677,15 @@ fn a_status_reports_the_clock_without_counting_or_disturbing_it() -> TestResult 
     assert_eq!(status.width, Some(19_990_924));
     assert_eq!(status.fault, None);
     assert_eq!(status.faults, FaultCounts::default());
-    assert_eq!(status.since_sample, Some(Duration::ZERO));
+    assert_eq!(status.since_sample, Duration::ZERO);
     assert_eq!(status.failed_syncs, 0);
-    assert_eq!(status.drift.map(|drift| drift.allowance), Some(500_251));
-    assert!(
-        status
-            .last_sync
-            .is_some_and(|report| report.unanswered.is_empty())
-    );
+    assert_eq!(status.drift.allowance, 500_251);
+    assert!(status.last_sync.unanswered.is_empty());
     time.advance(Duration::from_secs(7));
-    assert_eq!(clock.status().since_sample, Some(Duration::from_secs(7)));
+    assert_eq!(clock.status().since_sample, Duration::from_secs(7));
     time.step(20_000_000);
     let status = clock.status();
+    assert_eq!(status.width, None);
     assert_eq!(status.fault, Some(ClockFault::Jumped { by: 20_000_000 }));
     assert_eq!(status.faults.jumped, 0);
     assert!(clock.now().is_err());
@@ -1166,9 +1163,9 @@ fn a_slew_leaves_the_sample_age_and_the_measured_drift_alone() -> TestResult {
     slewed.clock.resync()?;
     slewed.pass(64 * SECOND, -1_562)?;
     let age = slewed.clock.status().since_sample;
-    assert_eq!(age, Some(Duration::from_secs(64)));
+    assert_eq!(age, Duration::from_secs(64));
     slewed.clock.resync()?;
-    let measured = slewed.clock.status().drift.and_then(|drift| drift.measured);
+    let measured = slewed.clock.status().drift.measured;
     assert!(
         measured.is_some_and(|(low, high)| low <= 0 && 0 <= high),
         "{measured:?}"
@@ -1191,7 +1188,7 @@ fn a_clock_measured_past_the_drift_limit_counts_each_faulting_read() -> TestResu
     let status = slewed.clock.status();
     assert_eq!(status.fault, Some(ClockFault::Drifted));
     assert_eq!(status.faults.drifted, 3);
-    let measured = status.drift.and_then(|drift| drift.measured);
+    let measured = status.drift.measured;
     assert!(
         measured.is_some_and(|(_, high)| high < -500_000),
         "{measured:?}"
