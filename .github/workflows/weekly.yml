@@ -54,7 +54,10 @@ jobs:
         persist-credentials: false
     - uses: ./.github/actions/setup-rust
     - name: Property tests with 100,000 cases each
-      run: cargo test --locked --release --lib
+      # New cases each week; a re-run of the same run repeats them.
+      env:
+        PROPTEST_RNG_SEED: ${{ github.run_id }}
+      run: cargo test --locked --release --lib --test clocks
 
   reproducible:
     runs-on: ubuntu-latest
@@ -85,3 +88,56 @@ jobs:
         cargo +$NIGHTLY llvm-cov --branch --locked --summary-only > coverage.txt
         cat coverage.txt
         { echo '```'; grep -E '^(Filename|TOTAL)' coverage.txt || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  mutants:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ 0, 1 ]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/setup-rust
+    - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      with:
+        tool: cargo-mutants@27.1.0
+    - name: Mutation testing (fails when a mutant survives or times out)
+      run: cargo mutants --workspace -j 3 --shard ${{ matrix.shard }}/2 -- --locked
+    - name: Keep the survivors
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: mutants-survivors-${{ matrix.shard }}
+        path: |
+          mutants.out/missed.txt
+          mutants.out/timeout.txt
+
+  report:
+    needs: [ fuzz, properties, reproducible, branch-coverage, mutants ]
+    # A job past its time limit ends as cancelled, which failure() misses.
+    if: >-
+      !cancelled() && github.event_name == 'schedule' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+    - name: Open an issue, or comment on the open one
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        NEEDS: ${{ toJSON(needs) }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        TITLE: The weekly run failed
+      run: |
+        set -euo pipefail
+        failed=$(jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")' <<< "$NEEDS")
+        body="Failed or timed out: $failed. Run: $RUN_URL"
+        number=$(gh issue list --state open --app github-actions --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
+        if [ -n "$number" ]; then
+          gh issue comment "$number" --body "$body"
+        else
+          gh issue create --title "$TITLE" --label bug --body "$body"
+        fi

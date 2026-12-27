@@ -172,8 +172,9 @@ jobs:
       with:
         tool: cargo-mutants@27.1.0
 
-    # Only the lines a pull request changes, so the existing survivors don't
-    # block it, and only when it changes Rust code or its build settings.
+    # A pull request tests only the lines it changes, for speed, and only when
+    # it changes Rust code or its build settings; the weekly run covers the
+    # whole crate.
     - name: Mutation testing (fails when a mutant of changed code survives)
       if: github.event_name == 'pull_request'
       run: |

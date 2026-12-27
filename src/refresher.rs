@@ -179,6 +179,9 @@ mod tests {
         });
         let task = refresher(clock.clone(), |_| {});
         let refreshes = || *clock.refreshes.lock();
+        task::yield_now().await;
+        // A refresh holds paused time still, so one begun early would hang the sleep.
+        assert_eq!(Arc::strong_count(&clock), 2, "refreshed before a poll");
         time::sleep(POLL).await;
         while refreshes() == 0 {
             task::yield_now().await;

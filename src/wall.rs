@@ -1178,6 +1178,7 @@ mod tests {
         time::host::{Source, scripted},
     };
     use proptest::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock, Weak};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -1365,7 +1366,10 @@ mod tests {
         assert_eq!(since_epoch(UNIX_EPOCH + Duration::from_nanos(700)), 700);
     }
 
-    struct Scripted(Mutex<Vec<Result<Reading, ClockFault>>>);
+    struct Scripted {
+        script: Mutex<Vec<Result<Reading, ClockFault>>>,
+        reads: AtomicUsize,
+    }
 
     impl Scripted {
         fn new(readings: &[Result<(u64, u64), ClockFault>]) -> Self {
@@ -1375,17 +1379,24 @@ mod tests {
                     latest: Nanos(latest),
                 })
             });
-            Self(Mutex::new(readings.collect()))
+            Self {
+                script: Mutex::new(readings.collect()),
+                reads: AtomicUsize::new(0),
+            }
         }
 
         fn left(&self) -> usize {
-            self.0.lock().len()
+            self.script.lock().len()
         }
     }
 
     impl Clock for Scripted {
         fn now(&self) -> Result<Reading, ClockFault> {
-            let mut script = self.0.lock();
+            // More than a second's sleeps: a wait that only spins gets a fault.
+            if self.reads.fetch_add(1, Ordering::SeqCst) >= 10_000 {
+                return Err(ClockFault::Unsynchronized);
+            }
+            let mut script = self.script.lock();
             let reading = if script.len() > 1 {
                 script.pop()
             } else {
@@ -1450,7 +1461,12 @@ mod tests {
     impl<F: Fn() -> Result<Reading, ClockFault> + Send + Sync> Clock for Recorded<F> {
         fn now(&self) -> Result<Reading, ClockFault> {
             let reading = (self.read)()?;
-            self.given.lock().push(reading);
+            let mut given = self.given.lock();
+            // A wait that never resolves ends in a fault.
+            if given.len() >= 1_000 {
+                return Err(ClockFault::Unsynchronized);
+            }
+            given.push(reading);
             Ok(reading)
         }
 
@@ -1499,8 +1515,9 @@ mod tests {
         };
         pass().await;
         sampled.add(resync)?;
+        let began = tokio::time::Instant::now();
         while !task.is_finished() {
-            assert!(time.wall() < START + 10 * SECOND, "never resolved");
+            assert!(began.elapsed() < Duration::from_secs(10), "never resolved");
             pass().await;
         }
         task.await??;
