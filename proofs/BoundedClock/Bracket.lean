@@ -63,6 +63,23 @@ theorem answered_holds {stamped : Taken.Moment} {τ : Int} {s : Sample}
   exact Aged.aged_contains_short valid a.valid.1 a.valid.2 a.later a.a6 a.a5 a.seen a.short a.fits
     lower upper a.aged
 
+/-- `vote`'s sample holds the offset every honest range does, when fewer than
+half the answers are false (A2). -/
+theorem votes_hold {α : Type} {heed : List α → List α} {marked : List ((Sample × Option α) × Bool)}
+    {es : List Edge} {θ : Int} (valid : ∀ a ∈ marked, a.1.1.Valid)
+    (enough : minAnswers ≤ marked.length) (sorted : es.Pairwise Edge.Le)
+    (perm : es.Perm (edges (ranges (marked.map (·.1)))))
+    (a2 : marked.length < 2 * marked.countP (·.2))
+    (honest : ∀ a ∈ marked, a.2 = true → InRange a.1.1 θ) :
+    ∃ v, vote heed (marked.map (·.1)) es = .ok v ∧ InRange v.sample θ := by
+  refine vote_contains valid enough sorted perm ⟨?_, fun a ha hh => ?_⟩
+  · simp only [majority, List.map_map, List.length_map, List.countP_map]
+    have : marked.countP ((·.2) ∘ fun a : (Sample × Option α) × Bool => (range a.1.1, a.2)) =
+        marked.countP (·.2) := rfl
+    omega
+  · obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ha
+    exact covers_range.mpr (honest b hb hh)
+
 /-- A sync's step: when fewer than half its answers are false (A2) and each
 honest one is `Answered`, `vote`'s sample holds the actual offset at the
 moment the sync stores it. -/
@@ -72,15 +89,10 @@ theorem sync_holds {α : Type} {heed : List α → List α} {marked : List ((Sam
     (perm : es.Perm (edges (ranges (marked.map (·.1)))))
     (a2 : marked.length < 2 * marked.countP (·.2))
     (honest : ∀ a ∈ marked, a.2 = true → Nonempty (Answered stamped τ a.1.1)) :
-    ∃ v, vote heed (marked.map (·.1)) es = .ok v ∧ InRange v.sample (τ - stamped.wall) := by
-  refine vote_contains valid enough sorted perm ⟨?_, fun a ha hh => ?_⟩
-  · simp only [majority, List.map_map, List.length_map, List.countP_map]
-    have : marked.countP ((·.2) ∘ fun a : (Sample × Option α) × Bool => (range a.1.1, a.2)) =
-        marked.countP (·.2) := rfl
-    omega
-  · obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ha
-    obtain ⟨answered⟩ := honest b hb hh
-    exact covers_range.mpr (answered_holds answered)
+    ∃ v, vote heed (marked.map (·.1)) es = .ok v ∧ InRange v.sample (τ - stamped.wall) :=
+  votes_hold valid enough sorted perm a2 fun a ha hh =>
+    let ⟨answered⟩ := honest a ha hh
+    answered_holds answered
 
 /-- The stored sample `t` is `vote`'s from a sync at its moment that meets
 `sync_holds`, with actual time `τ` at that moment. -/

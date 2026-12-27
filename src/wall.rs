@@ -395,8 +395,10 @@ impl Leaps {
             .reduce(LeapSecond::joined)
             .filter(|leap| passed != Some(leap.month_end));
         let leaps = Self { pending, passed };
-        if cleared.is_none() && leaps.may_be_past(spanned.latest) {
-            return Err(leaps);
+        if leaps.may_be_past(spanned.latest) {
+            // With no sample taken, a window from before the cleared leap has
+            // only that leap to fault it.
+            return Err(if cleared.is_some() { self } else { leaps });
         }
         Ok((leaps, cleared))
     }
@@ -556,32 +558,23 @@ impl<T: TimeSource> Sampled<T> {
     }
 }
 
-#[cfg(kani)]
-pub(crate) mod verification {
+// Written apart from the code, which Kani and the property tests hold to these.
+#[cfg(any(test, kani))]
+mod model {
     use super::*;
-
-    // As in ntp/packet.rs: free 64-bit inputs, or a symbolic elapsed time,
-    // take the solver past five minutes.
-    pub(crate) fn near<const N: usize>(edges: [i128; N]) -> i128 {
-        let at: usize = kani::any();
-        kani::assume(at < N);
-        edges[at] + i128::from(kani::any::<i8>())
-    }
-
-    pub(crate) fn fits<T: TryFrom<i128>>(value: i128) -> T {
-        let value = T::try_from(value).ok();
-        kani::assume(value.is_some());
-        value.unwrap()
-    }
 
     pub(crate) const U64_MAX: i128 = u64::MAX as i128;
     pub(crate) const JUMP_LIMIT: i128 = MAX_STEP as i128;
+
+    fn saturated(value: i128) -> u64 {
+        u64::try_from(value).unwrap_or(u64::MAX)
+    }
 
     fn drift_at(elapsed: i128, ppb: u64) -> i128 {
         ((elapsed * i128::from(ppb) + 999_999_999) / 1_000_000_000).min(U64_MAX)
     }
 
-    fn grown(drift: Drift, elapsed: i128) -> i128 {
+    pub(super) fn grown(drift: Drift, elapsed: i128) -> i128 {
         let baseline = i128::from(drift.baseline);
         let measured = drift_at(elapsed.min(baseline), drift.allowance);
         let beyond = drift_at((elapsed - baseline).max(0), MAX_DRIFT_PPB);
@@ -604,13 +597,220 @@ pub(crate) mod verification {
         Some((jump.abs().min(U64_MAX) + slack).min(U64_MAX))
     }
 
-    fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
+    pub(super) fn meet(ranges: &[(i128, i128)]) -> Option<(i128, i128)> {
+        let low = ranges.iter().map(|range| range.0).max();
+        let high = ranges.iter().map(|range| range.1).min();
+        low.zip(high).filter(|(low, high)| low <= high)
+    }
+
+    pub(super) fn spanning(low: i128, high: i128) -> Option<Reading> {
+        let clamp = |at: i128| Nanos(saturated(at.max(0)));
+        ((high - low) / 2 <= i128::from(MAX_BOUND)).then(|| Reading {
+            earliest: clamp(low),
+            latest: clamp(high),
+        })
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct Floored {
+        pub(super) earliest: Nanos,
+        pub(super) regressed: bool,
+    }
+
+    // `Floor::hold` in proofs/BoundedClock/Floor.lean.
+    pub(super) fn hold(floor: &mut Floored, raw: Reading) -> Result<Reading, ClockFault> {
+        let reached = if floor.regressed {
+            raw.earliest
+        } else {
+            raw.latest
+        };
+        floor.regressed = reached < floor.earliest;
+        if floor.regressed {
+            return Err(ClockFault::Regressed {
+                by: floor.earliest.0.saturating_sub(raw.earliest.0),
+            });
+        }
+        floor.earliest = raw.earliest.max(floor.earliest);
+        Ok(Reading {
+            earliest: floor.earliest,
+            ..raw
+        })
+    }
+
+    pub(super) fn range(taken: &Taken, now: Moment, drift: Drift) -> Option<(i128, i128)> {
         let widen = widening(taken.at, now)?;
         let elapsed = (i128::from(now.unslewed) - i128::from(taken.at.unslewed)).max(0);
         let center = i128::from(taken.at.wall) + i128::from(taken.sample.offset) + elapsed;
         let bound = i128::from(taken.sample.bound) + grown(drift, elapsed) + widen;
         Some((center - bound, center + bound))
     }
+
+    fn pair(earlier: &Taken, later: &Taken) -> Option<(i128, i128)> {
+        let span = i128::from(later.at.unslewed) - i128::from(earlier.at.unslewed);
+        if span <= 0 {
+            return None;
+        }
+        let offset = |taken: &Taken| {
+            i128::from(taken.at.wall) + i128::from(taken.sample.offset)
+                - i128::from(taken.at.unslewed)
+        };
+        let moved = offset(later) - offset(earlier);
+        let slop = i128::from(earlier.sample.bound)
+            + i128::from(later.sample.bound)
+            + i128::from(earlier.at.uncertainty)
+            + i128::from(later.at.uncertainty);
+        let floor = |nanos: i128| nanos.div_euclid(span);
+        Some((
+            floor(1_000_000_000 * (moved - slop)),
+            -floor(1_000_000_000 * -(moved + slop)),
+        ))
+    }
+
+    pub(super) fn drift_of(samples: &[Taken]) -> Drift {
+        let mut met: Option<(i128, i128)> = None;
+        for (at, later) in samples.iter().enumerate() {
+            for earlier in samples.iter().take(at) {
+                if let Some((low, high)) = pair(earlier, later) {
+                    met = Some(met.map_or((low, high), |(l, h)| (l.max(low), h.min(high))));
+                }
+            }
+        }
+        let Some((low, high)) = met.filter(|&(low, high)| low <= high) else {
+            return Drift::UNMEASURED;
+        };
+        let worst = low.abs().max(high.abs()).min(U64_MAX);
+        let margined = (worst * i128::from(100 + MARGIN_PERCENT)).min(U64_MAX) / 100;
+        let allowance = (margined + i128::from(FLOOR_PPB))
+            .min(U64_MAX)
+            .min(i128::from(MAX_DRIFT_PPB));
+        let unslewed = |taken: Option<&Taken>| taken.map_or(0, |taken| taken.at.unslewed);
+        let baseline = i128::from(unslewed(samples.last())) - i128::from(unslewed(samples.first()));
+        Drift {
+            measured: Some((clamp_i64(low), clamp_i64(high))),
+            allowance: saturated(allowance),
+            baseline: saturated(baseline.max(0)),
+        }
+    }
+
+    // `breaksLimit` in proofs/BoundedClock/Measured.lean.
+    pub(super) fn breaks(drift: Drift) -> bool {
+        drift.measured.is_some_and(|(low, high)| {
+            i128::from(low) * 999_500 > 500 * 1_000_000_000
+                || i128::from(high) * 1_000_500 < -500 * 1_000_000_000
+        })
+    }
+
+    type Judged = (Option<LeapSecond>, Option<u64>, Option<LeapSecond>, bool);
+
+    // `judge` in proofs/BoundedClock/Across.lean.
+    pub(super) fn judge(
+        before: (Option<LeapSecond>, Option<u64>),
+        announced: Option<LeapSecond>,
+        spanned: Reading,
+    ) -> Judged {
+        let (pending, passed) = before;
+        let joined = |a: LeapSecond, b: LeapSecond| LeapSecond {
+            month_end: a.month_end,
+            kinds: if a.month_end != b.month_end || a.kinds == b.kinds {
+                a.kinds
+            } else {
+                Kinds::Either
+            },
+        };
+        let cleared = pending.filter(|leap| spanned.earliest.0 >= leap.month_end);
+        let passed = cleared.map(|leap| leap.month_end).or(passed);
+        let kept = pending.filter(|_| cleared.is_none());
+        let pending = match (announced, kept) {
+            (Some(announced), Some(kept)) => Some(joined(announced, kept)),
+            (announced, kept) => announced.or(kept),
+        }
+        .filter(|leap| passed != Some(leap.month_end));
+        let refused = pending.is_some_and(|leap| spanned.latest.0 >= leap.month_end - SECOND);
+        match refused && cleared.is_some() {
+            true => (before.0, before.1, cleared, refused),
+            false => (pending, passed, cleared, refused),
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Debug)]
+    pub(super) struct Held {
+        pub(super) samples: Vec<Taken>,
+        pub(super) leaps: (Option<LeapSecond>, Option<u64>),
+    }
+
+    // `take` in proofs/BoundedClock/Take.lean.
+    #[cfg(test)]
+    pub(super) fn take(window: &mut Held, synced: Synced) -> Result<(), ClockFault> {
+        let (pending, passed, cleared, refused) = judge(window.leaps, synced.leap, synced.spanned);
+        if refused {
+            window.leaps = (pending, passed);
+            return Err(ClockFault::Unsynchronized);
+        }
+        let fresh = synced.taken;
+        let drift = drift_of(&window.samples);
+        let Some(ours) = range(&fresh, fresh.at, drift) else {
+            return Err(ClockFault::Unsynchronized);
+        };
+        let mut samples = Vec::new();
+        let mut earlier = Vec::new();
+        for &taken in &window.samples {
+            if let Some(read) = range(&taken, fresh.at, drift) {
+                samples.push(taken);
+                earlier.push(read);
+            }
+        }
+        let agrees = |step: i128| {
+            let mut ranges: Vec<_> = earlier.iter().map(|&(l, h)| (l + step, h + step)).collect();
+            ranges.push(ours);
+            meet(&ranges).is_some()
+        };
+        let second = i128::from(SECOND);
+        let as_is = agrees(0);
+        let moved = cleared.is_some_and(|leap| {
+            leap.kinds != Kinds::Deleted && agrees(-second)
+                || leap.kinds != Kinds::Inserted && agrees(second)
+        });
+        if samples.len() == WINDOW {
+            samples.remove(0);
+        }
+        samples.push(fresh);
+        if moved || !as_is && !breaks(drift_of(&samples)) {
+            samples = vec![fresh];
+        }
+        let broken = breaks(drift_of(&samples));
+        *window = Held {
+            samples,
+            leaps: (pending, passed),
+        };
+        if !(as_is || moved) || broken {
+            Err(ClockFault::Drifted)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(kani)]
+pub(crate) mod verification {
+    use super::*;
+
+    // As in ntp/packet.rs: free 64-bit inputs, or a symbolic elapsed time,
+    // take the solver past five minutes.
+    pub(crate) fn near<const N: usize>(edges: [i128; N]) -> i128 {
+        let at: usize = kani::any();
+        kani::assume(at < N);
+        edges[at] + i128::from(kani::any::<i8>())
+    }
+
+    pub(crate) fn fits<T: TryFrom<i128>>(value: i128) -> T {
+        let value = T::try_from(value).ok();
+        kani::assume(value.is_some());
+        value.unwrap()
+    }
+
+    use super::model::{self, Floored, breaks, drift_of, grown, hold, judge, range};
+    pub(crate) use super::model::{JUMP_LIMIT, U64_MAX, widening};
 
     // A moment after `from`, its system clock near an edge of the jump limit.
     pub(crate) fn later(from: Moment, unslewed: u64, slewed: u64) -> Moment {
@@ -665,53 +865,6 @@ pub(crate) mod verification {
         range_over_the_whole_range: u64::MAX, u64::MAX, Drift::UNMEASURED
     );
 
-    fn pair(earlier: &Taken, later: &Taken) -> Option<(i128, i128)> {
-        let span = i128::from(later.at.unslewed) - i128::from(earlier.at.unslewed);
-        if span <= 0 {
-            return None;
-        }
-        let offset = |taken: &Taken| {
-            i128::from(taken.at.wall) + i128::from(taken.sample.offset)
-                - i128::from(taken.at.unslewed)
-        };
-        let moved = offset(later) - offset(earlier);
-        let slop = i128::from(earlier.sample.bound)
-            + i128::from(later.sample.bound)
-            + i128::from(earlier.at.uncertainty)
-            + i128::from(later.at.uncertainty);
-        let floor = |nanos: i128| nanos.div_euclid(span);
-        Some((
-            floor(1_000_000_000 * (moved - slop)),
-            -floor(1_000_000_000 * -(moved + slop)),
-        ))
-    }
-
-    fn drift_of(samples: &[Taken]) -> Drift {
-        let mut met: Option<(i128, i128)> = None;
-        for (at, later) in samples.iter().enumerate() {
-            for earlier in &samples[..at] {
-                if let Some((low, high)) = pair(earlier, later) {
-                    met = Some(met.map_or((low, high), |(l, h)| (l.max(low), h.min(high))));
-                }
-            }
-        }
-        let Some((low, high)) = met.filter(|&(low, high)| low <= high) else {
-            return Drift::UNMEASURED;
-        };
-        let worst = low.abs().max(high.abs()).min(U64_MAX);
-        let margined = (worst * i128::from(100 + MARGIN_PERCENT)).min(U64_MAX) / 100;
-        let allowance = (margined + i128::from(FLOOR_PPB))
-            .min(U64_MAX)
-            .min(i128::from(MAX_DRIFT_PPB));
-        let unslewed = |taken: Option<&Taken>| taken.map_or(0, |taken| taken.at.unslewed);
-        let baseline = i128::from(unslewed(samples.last())) - i128::from(unslewed(samples.first()));
-        Drift {
-            measured: Some((clamp_i64(low), clamp_i64(high))),
-            allowance: fits(allowance),
-            baseline: fits(baseline.max(0)),
-        }
-    }
-
     fn far(unslewed: u64) -> Taken {
         Taken {
             sample: Sample {
@@ -751,12 +904,7 @@ pub(crate) mod verification {
     fn of_matches_the_model(samples: &[Taken]) {
         let drift = Drift::of(samples.iter());
         assert_eq!(drift, drift_of(samples));
-        // 500 ppm of actual time, per unit of unslewed time.
-        let broken = drift.measured.is_some_and(|(low, high)| {
-            i128::from(low) * 999_500 > 500 * 1_000_000_000
-                || i128::from(high) * 1_000_500 < -500 * 1_000_000_000
-        });
-        assert_eq!(drift.breaks_limit(), broken);
+        assert_eq!(drift.breaks_limit(), breaks(drift));
         assert!(drift.allowance <= MAX_DRIFT_PPB);
     }
 
@@ -809,21 +957,16 @@ pub(crate) mod verification {
             earliest: Nanos(earliest),
             latest: Nanos(latest),
         };
-        let reached = if before.regressed { earliest } else { latest };
-        let expected = if reached < before.earliest.0 {
-            Err(ClockFault::Regressed {
-                by: before.earliest.0 - earliest,
-            })
-        } else {
-            Ok(Reading {
-                earliest: Nanos(earliest.max(before.earliest.0)),
-                latest: Nanos(latest),
-            })
+        let mut model = Floored {
+            earliest: before.earliest,
+            regressed: before.regressed,
         };
+        let expected = hold(&mut model, raw);
         let mut floor = before;
         assert_eq!(floor.peek(raw), expected);
         assert_eq!(floor, before);
         assert_eq!(floor.hold(raw), expected);
+        assert_eq!(floor.earliest, model.earliest);
         assert!(floor.earliest >= before.earliest);
         assert_eq!(floor.regressed, expected.is_err());
         if let Ok(reading) = expected {
@@ -848,10 +991,7 @@ pub(crate) mod verification {
         let count: usize = kani::any();
         kani::assume(count <= ranges.len());
         let ranges = &ranges[..count];
-        let low = ranges.iter().map(|range| range.0).max();
-        let high = ranges.iter().map(|range| range.1).min();
-        let model = low.zip(high).filter(|(low, high)| low <= high);
-        assert_eq!(meet(ranges.iter().copied()), model);
+        assert_eq!(meet(ranges.iter().copied()), model::meet(ranges));
     }
 
     #[kani::proof]
@@ -859,13 +999,7 @@ pub(crate) mod verification {
         let max = i128::from(MAX_BOUND);
         let low = near([-U64_MAX, -2 * max, 0, U64_MAX - 2 * max, U64_MAX]);
         let high = low + near([0, 2 * max]);
-        let clamp = |at: i128| fits::<u64>(at.clamp(0, U64_MAX));
-        let model = ((high - low) / 2 <= max).then(|| (clamp(low), clamp(high)));
-        let reading = spanning(low, high).ok();
-        assert_eq!(
-            reading.map(|reading| (reading.earliest.0, reading.latest.0)),
-            model
-        );
+        assert_eq!(spanning(low, high).ok(), model::spanning(low, high));
     }
 
     fn a_leap() -> Option<LeapSecond> {
@@ -897,26 +1031,8 @@ pub(crate) mod verification {
             earliest: near_a_leap(),
             latest: near_a_leap(),
         };
-        let joined = |a: LeapSecond, b: LeapSecond| LeapSecond {
-            month_end: a.month_end,
-            kinds: if a.month_end != b.month_end || a.kinds == b.kinds {
-                a.kinds
-            } else {
-                Kinds::Either
-            },
-        };
-        let cleared = before
-            .pending
-            .filter(|leap| spanned.earliest.0 >= leap.month_end);
-        let passed = cleared.map(|leap| leap.month_end).or(before.passed);
-        let kept = before.pending.filter(|_| cleared.is_none());
-        let pending = match (announced, kept) {
-            (Some(announced), Some(kept)) => Some(joined(announced, kept)),
-            (announced, kept) => announced.or(kept),
-        }
-        .filter(|leap| passed != Some(leap.month_end));
-        let refused = cleared.is_none()
-            && pending.is_some_and(|leap| spanned.latest.0 >= leap.month_end - SECOND);
+        let (pending, passed, cleared, refused) =
+            judge((before.pending, before.passed), announced, spanned);
         match before.judge(announced, spanned) {
             Ok((leaps, was_cleared)) => {
                 assert!(!refused);
@@ -1779,6 +1895,20 @@ mod tests {
         Ok(())
     }
 
+    // The leap cleared stays pending with the sample refused, since the window is
+    // from before it.
+    #[test]
+    fn a_sync_that_may_span_a_leap_takes_nothing_even_as_it_clears_another() -> TestResult {
+        let leaping = Leaping::before(leap(5_000 * MS, INSERT)?);
+        let next = leap(7_000 * MS, INSERT)?;
+        assert_eq!(leaping.take_after(1_500, 0, 1, Some(next)), REFUSED);
+        assert!(leaping.unsynchronized());
+        let leaps = leaping.sampled.state.lock().window.leaps;
+        assert_eq!(leaps.pending, Some(leap(5_000 * MS, INSERT)?));
+        assert_eq!(leaps.passed, None);
+        Ok(())
+    }
+
     #[test]
     fn leaps_join_their_kinds_within_a_month() -> TestResult {
         let either = leap(7_000 * MS, EITHER)?;
@@ -2402,5 +2532,272 @@ mod simulation {
         let later = liar.clock.now()?;
         assert!(later.latest < stamped.latest, "{later:?} {stamped:?}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod histories {
+    use std::{sync::Arc, time::Duration};
+
+    use proptest::{collection::vec, prelude::*, test_runner::RngSeed};
+
+    use super::model::{Floored, Held, breaks, drift_of, hold, meet, range, spanning, take};
+    use super::*;
+    use crate::ManualTime;
+
+    const MS: i64 = 1_000_000;
+    const START: u64 = 1_791_417_600_000_000_000;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 2_000,
+            rng_seed: RngSeed::Fixed(20_261_008),
+            max_shrink_iters: 256,
+            ..ProptestConfig::default()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Event {
+        Pass(u64),
+        Pause(i64),
+        Suspend(u64),
+        Sync {
+            error: i64,
+            bound: u64,
+            width: u64,
+            announced: Option<Vec<Leap>>,
+        },
+        Read,
+    }
+
+    fn kinds() -> impl Strategy<Value = Option<Vec<Leap>>> {
+        proptest::option::weighted(
+            0.4,
+            proptest::sample::subsequence(vec![Leap::Insert, Leap::Delete], 1..=2),
+        )
+    }
+
+    fn events() -> impl Strategy<Value = Vec<Event>> {
+        let sync = || {
+            let error = prop_oneof![
+                6 => -MS..MS,
+                1 => -2_000 * MS..2_000 * MS,
+            ];
+            let bound = prop_oneof![4 => 1..20 * MS, 1 => 600 * MS..2_000 * MS];
+            let width = prop_oneof![0..10 * MS, 0..3_000 * MS];
+            (error, bound, width, kinds()).prop_map(|(error, bound, width, announced)| {
+                Event::Sync {
+                    error,
+                    bound: bound.cast_unsigned(),
+                    width: width.cast_unsigned(),
+                    announced,
+                }
+            })
+        };
+        let event = prop_oneof![
+            3 => (0..3_000 * MS).prop_map(|by| Event::Pass(by.cast_unsigned())),
+            1 => (0..100_000 * MS).prop_map(|by| Event::Pass(by.cast_unsigned())),
+            1 => (-12 * MS..12 * MS).prop_map(Event::Pause),
+            1 => (0..2 * SECOND).prop_map(Event::Suspend),
+            6 => sync(),
+            5 => Just(Event::Read),
+        ];
+        vec(event, 1..60)
+    }
+
+    // `Now.lean` and `Floor.lean` in proofs/BoundedClock.
+    fn read(window: &Held, floor: &mut Floored, now: Moment) -> Option<Reading> {
+        let drift = drift_of(&window.samples);
+        let (newest, older) = window.samples.split_last()?;
+        let newest = range(newest, now, drift)?;
+        if breaks(drift) {
+            return None;
+        }
+        let mut ranges: Vec<_> = older
+            .iter()
+            .filter_map(|taken| range(taken, now, drift))
+            .collect();
+        ranges.push(newest);
+        let (low, high) = meet(&ranges)?;
+        let reading = spanning(low, high)?;
+        let pending = window.leaps.0;
+        if pending.is_some_and(|leap| reading.latest.0 >= leap.month_end - SECOND) {
+            return None;
+        }
+        hold(floor, reading).ok()
+    }
+
+    // Kani runs out of memory on `take`, so this stands in for a harness.
+    #[test]
+    fn take_on_small_windows_goes_as_the_model_does()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const OFFSETS: [i64; 3] = [0, 1_000 * MS, -1_000 * MS];
+        const BOUNDS: [u64; 2] = [1, 600_000_000];
+        const KINDS: [&[Leap]; 4] = [
+            &[],
+            &[Leap::Insert],
+            &[Leap::Delete],
+            &[Leap::Insert, Leap::Delete],
+        ];
+        let polled = |poll: u64, choice: usize| {
+            let at = (poll + 1) * 1_000 * SECOND;
+            Taken {
+                sample: Sample {
+                    offset: OFFSETS.iter().copied().cycle().nth(choice).unwrap_or(0),
+                    bound: BOUNDS.iter().copied().cycle().nth(choice / 3).unwrap_or(1),
+                },
+                at: Moment {
+                    wall: at,
+                    monotonic: at,
+                    unslewed: at,
+                    uncertainty: 0,
+                    suspended_at_most: 0,
+                    suspended_at_least: 0,
+                },
+            }
+        };
+        let leaps: Vec<_> = [10, 11]
+            .into_iter()
+            .flat_map(|month_end| {
+                KINDS.map(|kinds| LeapSecond::of_kinds(month_end * SECOND, kinds))
+            })
+            .collect();
+        let windows = (0..6)
+            .map(|a| vec![polled(0, a)])
+            .chain((0..36).map(|both| vec![polled(0, both % 6), polled(1, both / 6)]));
+        for samples in windows {
+            for fresh in 0..6 {
+                // The last is an invalid moment, which can't be read even
+                // against itself.
+                for (at_most, at_least) in [(0, 0), (1, 1), (0, 1)] {
+                    for spanned in [9, 11] {
+                        for (&pending, &announced) in
+                            leaps.iter().flat_map(|p| leaps.iter().map(move |a| (p, a)))
+                        {
+                            let mut fresh = polled(2, fresh);
+                            fresh.at.suspended_at_most = at_most;
+                            fresh.at.suspended_at_least = at_least;
+                            let synced = Synced {
+                                taken: fresh,
+                                spanned: Reading {
+                                    earliest: Nanos(spanned * SECOND),
+                                    latest: Nanos(spanned * SECOND),
+                                },
+                                leap: announced,
+                            };
+                            let mut older: VecDeque<Taken> = samples.iter().copied().collect();
+                            let newest = older.pop_back().ok_or("a sample")?;
+                            let leaps = Leaps {
+                                pending,
+                                passed: None,
+                            };
+                            let sampled = Sampled {
+                                time: Arc::new(ManualTime::new(START)),
+                                state: Mutex::new(State {
+                                    window: Window::of(older, newest, leaps),
+                                    floor: Floor::default(),
+                                }),
+                            };
+                            let mut model = Held {
+                                samples: samples.clone(),
+                                leaps: (pending, None),
+                            };
+                            assert_eq!(sampled.take(synced), take(&mut model, synced));
+                            agree(&sampled, &model);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn agree(sampled: &Sampled<Arc<ManualTime>>, model: &Held) {
+        let state = sampled.state.lock();
+        let kept: Vec<_> = state.window.samples().map(|t| (t.sample, t.at)).collect();
+        let expected: Vec<_> = model.samples.iter().map(|t| (t.sample, t.at)).collect();
+        assert_eq!(kept, expected);
+        let leaps = (state.window.leaps.pending, state.window.leaps.passed);
+        assert_eq!(leaps, model.leaps);
+        assert_eq!(state.window.drift, drift_of(&model.samples));
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_history_of_syncs_and_readings_goes_as_the_model_does(
+            events in events(),
+            before in 2 * SECOND..200 * SECOND,
+            inserted in any::<bool>(),
+        ) {
+            let time = Arc::new(ManualTime::new(START));
+            let month_end = START + before;
+            let step = if inserted { -1_000 * MS } else { 1_000 * MS };
+            let mut unleapt = START;
+            let actual = |unleapt: u64| {
+                let leaps_at = if inserted { month_end } else { month_end - SECOND };
+                if unleapt < leaps_at {
+                    unleapt
+                } else {
+                    unleapt.wrapping_add_signed(step)
+                }
+            };
+            let taken = |at: Moment, offset: i64, bound: u64| Taken {
+                sample: Sample { offset, bound },
+                at,
+            };
+            let first = taken(time.moment(), 0, MS.cast_unsigned());
+            let synced = Synced {
+                taken: first,
+                spanned: first.spanned(),
+                leap: None,
+            };
+            let sampled = Sampled::taking(synced, time.clone())
+                .map_err(|fault| TestCaseError::fail(fault.to_string()))?;
+            let mut model = Held {
+                samples: vec![first],
+                leaps: (None, None),
+            };
+            let mut floor = Floored::default();
+            for event in events {
+                match event {
+                    Event::Pass(by) => {
+                        time.advance(Duration::from_nanos(by));
+                        unleapt += by;
+                    }
+                    Event::Pause(by) => {
+                        time.step(by);
+                        unleapt = unleapt.saturating_add_signed(by.max(0));
+                    }
+                    Event::Suspend(by) => {
+                        time.suspend(Duration::from_nanos(by));
+                        unleapt += by;
+                    }
+                    Event::Sync { error, bound, width, announced } => {
+                        let at = time.moment();
+                        let now = actual(unleapt);
+                        let offset = now.cast_signed() - at.wall.cast_signed() + error;
+                        let synced = Synced {
+                            taken: taken(at, offset, bound),
+                            spanned: Reading {
+                                earliest: Nanos(now.saturating_sub(width)),
+                                latest: Nanos(now.saturating_add(width)),
+                            },
+                            leap: announced.and_then(|kinds| {
+                                LeapSecond::of_kinds(month_end, &kinds)
+                            }),
+                        };
+                        prop_assert_eq!(sampled.take(synced), take(&mut model, synced));
+                    }
+                    Event::Read => {
+                        let now = time.moment();
+                        prop_assert_eq!(sampled.now().ok(), read(&model, &mut floor, now));
+                    }
+                }
+                agree(&sampled, &model);
+            }
+        }
     }
 }

@@ -15,3 +15,5 @@ import BoundedClock.Bracket
 import BoundedClock.Floor
 import BoundedClock.Leap
 import BoundedClock.Across
+import BoundedClock.Take
+import BoundedClock.History
