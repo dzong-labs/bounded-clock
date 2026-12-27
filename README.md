@@ -23,39 +23,41 @@ Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library
 
 ## Quick start
 
-The crate isn't on crates.io and has no release yet. Depend on the Git repository, at the commit you build against:
+The crate isn't on crates.io. Depend on the [latest release](https://github.com/dzong-labs/bounded-clock/releases/latest) by its Git tag; `Cargo.lock` records the exact commit:
 
 ```toml
 [dependencies]
-bounded-clock = { git = "https://github.com/dzong-labs/bounded-clock", rev = "<commit>" }
+bounded-clock = { git = "https://github.com/dzong-labs/bounded-clock", tag = "v0.1.1" }
 ```
 
-`NtpClock::prime` takes the servers and syncs from them before it returns:
+`NtpClock::prime` takes the servers and syncs from them before it returns. These are in North America; the closer the servers, the tighter the bound:
 
 ```rust
 let servers = Servers::nts([
     "time.cloudflare.com",
-    "nts.netnod.se",
-    "ptbtime1.ptb.de",
-    "nts.time.nl",
+    "virginia.time.system76.com",
+    "ntp1.wiktel.com",
+    "time.txryan.com",
 ])?;
 let clock = NtpClock::prime(servers)?;
 ```
 
-Or clone the repository and run the example, which takes an `NtpClock` over four public NTS servers in North America, and prints a reading and the clock's status every five seconds:
+Or clone the repository and run the example, which takes an `NtpClock` over the same four servers, and prints a reading and the clock's status every five seconds:
 
 ```sh
 git clone https://github.com/dzong-labs/bounded-clock && cd bounded-clock
 cargo run --example watch
 ```
 
-NTS needs outbound UDP 123 and TCP 4460. `cargo run --example watch -- <host>...` names other NTS servers; a sync needs three that answer. The closer they are, the tighter the bound.
+NTS needs outbound UDP 123 and TCP 4460. `cargo run --example watch -- <host>...` names other NTS servers; a sync needs three that answer.
 
 NTS uses rustls with aws-lc-rs as its crypto provider, which needs a C compiler to build. An app whose rustls uses ring adds `default-features = false, features = ["ring"]` to the dependency, so only one provider is compiled in. Without `default-features = false`, both providers are compiled in: bounded-clock uses aws-lc-rs, and the app's own `ClientConfig::builder()` panics unless it installs a default provider. With neither feature, the crate doesn't build.
 
 ## Docs
 
 - [The clock](docs/specs/clock.md): the port, the faults, NTP and NTS, the clocks and the tests each requires.
+- [Guarantees and assumptions](docs/assume-guarantee.md): what the clock promises, and what must hold for it to.
+- [Proofs](proofs/README.md): the guarantees proved in Lean, on a model of the clock that Kani and property tests hold the Rust to.
 - [Clock work left](docs/notes/clock-work-left.md): what is deferred, and what was tried and rejected.
 - [Architecture](ARCHITECTURE.md): the modules, the threads, and the design decisions.
 - [Roadmap](ROADMAP.md): what comes next, and what is not planned.
@@ -84,11 +86,11 @@ NIGHTLY=nightly-2026-10-01 scripts/fuzz.sh 60
 
 ## Upgrading
 
-Before 1.0, any change can break the API, and only the latest code gets fixes. To upgrade:
+Before 1.0, any change can break the API, and only the latest release gets fixes. To upgrade:
 
-1. Read the [commits on `main`](https://github.com/dzong-labs/bounded-clock/commits/main) since yours, and the [release notes](https://github.com/dzong-labs/bounded-clock/releases) if you move to a release.
-2. Change `rev` to the new commit.
-3. Build and run your tests. A change to the API fails the build; a change to what a reading or a fault means is in its commit message, and in [the clock's spec](docs/specs/clock.md).
+1. Read the [release notes](https://github.com/dzong-labs/bounded-clock/releases) of each release since yours.
+2. Change `tag` to the new release's.
+3. Build and run your tests. A change to the API fails the build; a change to what a reading or a fault means is in its pull request, which the release notes link, and in [the clock's spec](docs/specs/clock.md).
 
 ## Security
 
