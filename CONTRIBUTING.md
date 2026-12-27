@@ -25,7 +25,7 @@ CI's `passed` check must succeed. It runs these, and the hooks run most of them 
 - Docs: `cargo doc --no-deps` with warnings denied.
 - Tests: `cargo test`, in the dev and release profiles. They need IPv6 loopback (`::1`).
 - Coverage: line coverage stays at or above 95%, measured with `cargo llvm-cov`.
-- Mutation testing: no mutant of a line the pull request changes survives `cargo mutants`.
+- Mutation testing: no mutant of a line the pull request changes survives `cargo mutants`. The weekly workflow runs it on the whole crate.
 - Dependency audit: `cargo audit --deny warnings`, and again with `--file fuzz/Cargo.lock`, since the fuzz crate keeps its own lockfile.
 - Dependency graph: `cargo deny --locked check bans licenses sources`, under the rules in `deny.toml`.
 - Fuzzing: every target under `fuzz/` for 30 seconds, with `scripts/fuzz.sh`.

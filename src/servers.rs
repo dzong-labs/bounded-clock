@@ -339,7 +339,7 @@ impl fmt::Debug for Servers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         cell::Cell,
         sync::{
@@ -392,6 +392,12 @@ mod tests {
             thread::yield_now();
         }
         lookups.running.lock().is_empty()
+    }
+
+    // Waiting on an answer has no deadline, so a test that does asks this first.
+    pub(crate) fn lookups_answer() -> bool {
+        let lookups = Lookups::new(|_: &str| Ok(Vec::new()));
+        lookups.start("", Duration::ZERO).is_ok() && settled(&lookups)
     }
 
     struct Hanging(bool);
@@ -448,8 +454,8 @@ mod tests {
         ));
         assert_eq!(threads(&hung, "other.test:123"), 1);
         drop(release);
-        assert_eq!(Lookups::wait(&first, "hung.test:123", None)?, [address]);
         assert!(settled(&hung));
+        assert_eq!(Lookups::wait(&first, "hung.test:123", None)?, [address]);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         Ok(())
     }
@@ -477,8 +483,8 @@ mod tests {
         assert!(Arc::ptr_eq(&third, &hung.start(name, now.get())?));
         assert_eq!(threads(&hung, name), 3);
         drop(release);
-        assert_eq!(Lookups::wait(&third, name, None)?, [address]);
         assert!(settled(&hung));
+        assert_eq!(Lookups::wait(&third, name, None)?, [address]);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         Ok(())
     }
@@ -497,11 +503,12 @@ mod tests {
             }
             Ok(vec![SocketAddr::from(([10, 0, 0, 2], 123))])
         });
-        let panicked = resolved(&lookups, "a.test:123", false);
+        let first = lookups.start("a.test:123", Duration::ZERO)?;
+        assert!(settled(&lookups));
+        let panicked = Lookups::wait(&first, "a.test:123", None);
         assert!(
             matches!(panicked, Err(ClockError::Io(failed)) if failed.to_string() == "the resolver stopped without an answer")
         );
-        assert!(settled(&lookups));
         assert_eq!(resolved(&lookups, "a.test:123", false)?.len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         Ok(())

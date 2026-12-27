@@ -610,6 +610,7 @@ mod tests {
 
     #[test]
     fn an_exchange_over_a_suspend_is_no_sample() -> TestResult {
+        assert!(crate::servers::tests::lookups_answer());
         let time = Arc::new(ManualTime::new(NOW));
         let servers = Servers::new(["192.0.2.1:123", "192.0.2.2:123", "192.0.2.3:123"])
             .on_network(Suspending(time.clone()));
