@@ -17,3 +17,4 @@ import BoundedClock.Leap
 import BoundedClock.Across
 import BoundedClock.Take
 import BoundedClock.History
+import BoundedClock.Fault

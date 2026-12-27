@@ -699,6 +699,184 @@ mod tests {
     }
 }
 
+// G13.
+#[cfg(test)]
+mod fault_on_detection {
+    use std::{sync::Arc, time::Duration};
+
+    use proptest::{prelude::*, test_runner::RngSeed};
+
+    use super::*;
+    use crate::{
+        ManualTime, Nanos,
+        ntp::fixtures::NOW,
+        wall::{LeapSecond, SECOND},
+    };
+
+    const MS: u64 = 1_000_000;
+
+    const SAMPLE: Sample = Sample {
+        offset: 0,
+        bound: 2 * MS,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum State {
+        Suspended(u64),
+        Stepped(i64),
+        Drifted(i64),
+        TooWide(u64),
+        PastALeap(u64),
+        Regressed(u64),
+    }
+
+    type Held = Arc<NtpClock<Arc<ManualTime>>>;
+
+    fn states() -> impl Strategy<Value = [State; 6]> {
+        let ms = MS as i64;
+        let either = |range: std::ops::Range<i64>| (range, any::<bool>());
+        (
+            SECOND..3_600 * SECOND,
+            either(11 * ms..1_000 * ms),
+            either(20 * ms..400 * ms),
+            2_000 * SECOND..100_000 * SECOND,
+            11 * SECOND..100 * SECOND,
+            10 * MS..900 * MS,
+        )
+            .prop_map(|(slept, step, off, idle, past, behind)| {
+                let signed = |(by, back): (i64, bool)| if back { -by } else { by };
+                [
+                    State::Suspended(slept),
+                    State::Stepped(signed(step)),
+                    State::Drifted(signed(off)),
+                    State::TooWide(idle),
+                    State::PastALeap(past),
+                    State::Regressed(behind),
+                ]
+            })
+    }
+
+    fn sync(
+        clock: &NtpClock<Arc<ManualTime>>,
+        sample: Sample,
+        leap: Option<LeapSecond>,
+    ) -> Result<(), ClockFault> {
+        let taken = Taken {
+            sample,
+            at: clock.sampled.time().moment(),
+        };
+        clock.sampled.take(Synced {
+            taken,
+            spanned: taken.spanned(),
+            leap,
+        })
+    }
+
+    fn enter(state: State, clock: &Held, time: &ManualTime) -> Result<ClockFault, TestCaseError> {
+        Ok(match state {
+            State::Suspended(slept) => {
+                time.suspend(Duration::from_nanos(slept));
+                ClockFault::Unsynchronized
+            }
+            State::Stepped(by) => {
+                time.step(by);
+                ClockFault::Jumped { by }
+            }
+            State::Drifted(offset) => {
+                time.advance(Duration::from_secs(1));
+                let off = Sample { offset, ..SAMPLE };
+                prop_assert_eq!(sync(clock, off, None), Err(ClockFault::Drifted));
+                ClockFault::Drifted
+            }
+            State::TooWide(idle) => {
+                time.advance(Duration::from_nanos(idle));
+                ClockFault::Unsynchronized
+            }
+            State::PastALeap(past) => {
+                let leap = LeapSecond::of_kinds(NOW + 10 * SECOND, &[Leap::Insert]);
+                prop_assert_eq!(sync(clock, SAMPLE, leap), Ok(()));
+                time.advance(Duration::from_nanos(past));
+                ClockFault::Unsynchronized
+            }
+            State::Regressed(behind) => {
+                let offset = -(behind.cast_signed());
+                let off = Sample { offset, ..SAMPLE };
+                prop_assert_eq!(sync(clock, off, None), Err(ClockFault::Drifted));
+                ClockFault::Regressed { by: behind }
+            }
+        })
+    }
+
+    fn recover(state: State, clock: &Held, time: &ManualTime) -> Result<(), TestCaseError> {
+        match state {
+            State::Suspended(_) | State::TooWide(_) | State::PastALeap(_) => {
+                prop_assert_eq!(sync(clock, SAMPLE, None), Ok(()));
+            }
+            State::Stepped(by) => time.step(-by),
+            // The sample from before the change leaves a full window.
+            State::Drifted(offset) => {
+                for _ in 0..8 {
+                    time.advance(Duration::from_secs(1));
+                    let _ = sync(clock, Sample { offset, ..SAMPLE }, None);
+                }
+            }
+            State::Regressed(behind) => time.advance(Duration::from_nanos(behind + 10 * MS)),
+        }
+        Ok(())
+    }
+
+    async fn faults(state: State) -> Result<(), TestCaseError> {
+        let time = Arc::new(ManualTime::new(NOW));
+        let clock = Arc::new(NtpClock::holding(Servers::none(), SAMPLE, time.clone()));
+        let reading = clock
+            .now()
+            .map_err(|fault| TestCaseError::fail(fault.to_string()))?;
+        let waiting = clock.clone();
+        let pending = tokio::spawn(async move { waiting.wait(reading).await });
+        tokio::task::yield_now().await;
+        prop_assert!(!pending.is_finished());
+
+        let fault = enter(state, &clock, &time)?;
+        prop_assert_eq!(clock.now(), Err(fault), "{:?}", state);
+        prop_assert!(clock.resync().is_err());
+        prop_assert_eq!(clock.now(), Err(fault), "{:?}", state);
+        prop_assert_eq!(clock.status().fault, Some(fault), "{:?}", state);
+        prop_assert_eq!(clock.wait(reading).await, Err(fault), "{:?}", state);
+        let passed = Reading {
+            earliest: Nanos(0),
+            latest: Nanos(0),
+        };
+        prop_assert_eq!(clock.wait(passed).await, Err(fault), "{:?}", state);
+        let resolved = pending
+            .await
+            .map_err(|failed| TestCaseError::fail(failed.to_string()))?;
+        prop_assert_eq!(resolved, Err(fault), "{:?}", state);
+
+        recover(state, &clock, &time)?;
+        prop_assert!(clock.now().is_ok(), "{:?} {:?}", state, clock.now());
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            rng_seed: RngSeed::Fixed(20_261_227),
+            max_shrink_iters: 256,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_clock_in_any_fault_state_gives_no_reading_and_ends_its_waits(states in states()) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()?;
+            for state in states {
+                runtime.block_on(faults(state))?;
+            }
+        }
+    }
+}
+
 // Clocks synced around a leap second by the steps `NtpClock` takes, over
 // answers made to order: each reading holds actual time, `earliest` never
 // steps back, and no later reading of either clock ends short of a moment one

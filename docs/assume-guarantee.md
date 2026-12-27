@@ -47,7 +47,7 @@ G10. **Ordering.** For honest clocks on any machines, calls `c₁`, `c₂`, both
 
 G11. **Commit-wait.** Let `r` be any reading. If `wait r` on an honest clock resolves `Ok` at `res w`, then every `Ok` reading `r′` from a call `c` on any honest clock with `inv c ≥ res w` has `r′.latest > r.latest`. With `r` the writer's reading and `r.latest` its stamp, every write that starts after the acknowledgement stamps later. Follows from G2, G4 and A1.
 
-G13. **Fault on detection.** If, at a call, the clock has detected a violation of a detectable assumption that it cannot absorb by widening, `now` returns `Err` and no pending `wait` resolves `Ok` from that state. Detectable violations are marked in the assumptions. They are not hypotheses of G2 or G4, because the clock faults instead. Rests on no assumption.
+G13. **Fault on detection.** If, at a call, the clock's samples, its floor and the moment read show a violation it can't absorb, `now` returns `Err`, and a wait that reads it resolves `Err`, even if the clock recovers later. The clock absorbs a violation by widening, by leaving out an older sample it can't read, or, at a sync, by restarting from the fresh sample or taking nothing. Detectable violations are marked in the assumptions. They are not hypotheses of G2 or G4, because the clock faults instead. Rests on no assumption.
 
 G14. **No reading before sync.** No clock gives an `Ok` reading before a sync that meets the quorum rule of A2. A clock syncs when it's built, so none exists unsynced. Rests on no assumption.
 
@@ -143,7 +143,7 @@ E19. **Unsynchronized source.** Leap indicator 3, stratum 0 or 16, or a kiss cod
 
 E20. **System clock stepped during `now`.** Forward or back. A step within the jump limit widens the reading and one past it faults `Jumped`; neither moves it off actual time. Tests G2, G13.
 
-E21. **System clock stepped during `wait`.** A forward step must not resolve the wait early. A step past the jump limit ends it with `Jumped` if it reads before the next sync. A smaller one doesn't delay it past G5's bound, the width of the reading it last slept on having the step in it. Tests G4, G5, G13.
+E21. **System clock stepped during `wait`.** A forward step must not resolve the wait early. A step past the jump limit ends it with `Jumped` if it reads before the next sync and before a step back undoes it. A smaller one doesn't delay it past G5's bound, the width of the reading it last slept on having the step in it. Tests G4, G5, G13.
 
 E22. **Suspend during a wait.** The machine suspends during a wait's sleep and resumes. The wait ends with the fault if it reads before the clock has measured again; if the clock has, it resolves `Ok` once `earliest` is past `r.latest`. G5 doesn't cover it, since the sleep may not count the time suspended (A10). Tests G4, G13.
 
