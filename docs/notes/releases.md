@@ -21,6 +21,8 @@ No release is built on a developer's machine. The maintainer tags a commit on `m
    git push origin v0.1.0
    ```
 
+   Push only the tag, and let the workflow create the release. GitHub's "Create a new release" page publishes at once, with no package, and the workflow then refuses the tag. A published release is immutable: nothing can be added to it, and deleting it doesn't free its tag name. `v0.1.0` was lost this way, so the first signed release is 0.1.1.
+
 3. The release workflow runs on the tag. When it finishes, a draft release holds the package and its `SHA256SUMS`, with notes GitHub generated from the merged pull requests.
 4. Edit the draft's notes for people who build on the crate: what changed, and how to move code across any breaking change. Then publish it.
 
