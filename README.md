@@ -80,15 +80,15 @@ Four fuzz targets under `fuzz/` cover the parsers that read hostile input: the N
 NIGHTLY=nightly-2026-10-01 scripts/fuzz.sh 60
 ```
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change and what a pull request needs. [GOVERNANCE.md](GOVERNANCE.md) says how decisions are made, who holds which role, and how the project continues without its maintainer. [ACCESSIBILITY.md](ACCESSIBILITY.md) says what bounded-clock commits to for people using assistive technology, and how to report a barrier. [CHANGELOG.md](CHANGELOG.md) lists what changed.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change and what a pull request needs. [GOVERNANCE.md](GOVERNANCE.md) says how decisions are made, who holds which role, and how the project continues without its maintainer. [ACCESSIBILITY.md](ACCESSIBILITY.md) says what bounded-clock commits to for people using assistive technology, and how to report a barrier. The release notes on [GitHub Releases](https://github.com/dzong-labs/bounded-clock/releases) list what changed.
 
 ## Upgrading
 
 Before 1.0, any change can break the API, and only the latest code gets fixes. To upgrade:
 
-1. Read what [CHANGELOG.md](CHANGELOG.md) gained since your commit.
+1. Read the [commits on `main`](https://github.com/dzong-labs/bounded-clock/commits/main) since yours, and the [release notes](https://github.com/dzong-labs/bounded-clock/releases) if you move to a release.
 2. Change `rev` to the new commit.
-3. Build and run your tests. A change to the API fails the build; a change to what a reading or a fault means is in the changelog, and in [the clock's spec](docs/specs/clock.md).
+3. Build and run your tests. A change to the API fails the build; a change to what a reading or a fault means is in its commit message, and in [the clock's spec](docs/specs/clock.md).
 
 ## Security
 
