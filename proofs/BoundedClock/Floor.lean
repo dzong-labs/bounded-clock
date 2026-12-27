@@ -81,6 +81,14 @@ theorem peek_wellFormed {f : Floor} {raw r : Span} (wf : raw.earliest ≤ raw.la
   dsimp only
   split at hn <;> omega
 
+/-- G15: the floor only raises `earliest`, so it widens nothing. -/
+theorem peek_capped {f : Floor} {raw r : Span} (capped : raw.Capped)
+    (h : peek f raw = .ok r) : r.Capped := by
+  obtain ⟨_, rfl⟩ := peek_ok h
+  unfold Span.Capped at *
+  dsimp only
+  omega
+
 /-- An unfaulted floor no later than actual time never faults a raw reading
 that holds it, and what it serves holds it too. -/
 theorem peek_brackets {f : Floor} {raw : Span} {t : Nat} (held : raw.Brackets t)

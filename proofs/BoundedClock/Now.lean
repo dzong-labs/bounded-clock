@@ -16,8 +16,6 @@ namespace BoundedClock.Now
 
 open Sample Drift Taken Measured Meet
 
-def maxBound : Int := 1000000000
-
 /-- `u64::try_from(at.max(0)).unwrap_or(u64::MAX)`. -/
 def clamp (x : Int) : Nat := (toU64 (max 0 x)).toNat
 
@@ -30,6 +28,26 @@ example : spanning (u64Max - 3) (u64Max + 7) =
     some ⟨18446744073709551612, 18446744073709551615⟩ := by decide
 example : spanning 0 2000000001 = some ⟨0, 2000000001⟩ := by decide
 example : spanning 0 2000000002 = none := by decide
+
+/-- G15: `spanning` gives no reading wider than the cap. Clamping only
+narrows one. -/
+theorem spanning_capped {lo hi : Int} {r : Span} (h : spanning lo hi = some r) : r.Capped := by
+  unfold spanning at h
+  split at h
+  · cases h
+  · rename_i narrow
+    cases h
+    unfold maxBound Ntp.half at narrow
+    unfold Span.Capped maxBound clamp toU64 u64Max
+    dsimp only
+    split at narrow <;> split <;> split <;> omega
+
+/-- E10: a reading is refused exactly when where the ranges meet, before any
+clamp, is wider than the cap. -/
+theorem spanning_none_iff {lo hi : Int} :
+    spanning lo hi = none ↔ maxBound < Ntp.half (hi - lo) := by
+  unfold spanning
+  split <;> simp [*]
 
 /-- E8, E9: where the ranges meet holds actual time, and so does the reading
 `spanning` clamps from it. -/
@@ -95,6 +113,12 @@ theorem now_wellFormed {older : List Taken} {newest : Taken} {m : Moment} {past 
     {r : Span} (h : now older newest m past = some r) : r.earliest ≤ r.latest := by
   obtain ⟨p, hp, hr⟩ := now_spans h
   exact spanning_wellFormed (meet_le hp) hr
+
+/-- G15 for `Sampled::now`. -/
+theorem now_capped {older : List Taken} {newest : Taken} {m : Moment} {past : Nat → Bool}
+    {r : Span} (h : now older newest m past = some r) : r.Capped := by
+  obtain ⟨_, _, hr⟩ := now_spans h
+  exact spanning_capped hr
 
 /-- When every range of the window that doesn't fault holds actual time,
 the reading does. -/

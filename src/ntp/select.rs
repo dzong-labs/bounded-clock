@@ -222,6 +222,21 @@ mod verification {
         5, 11: select_5, holds_5;
     }
 
+    // `vote_too_few` in proofs/BoundedClock/Vote.lean, G14's count. A count of
+    // symbolic length takes `vote` past five minutes.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn vote_below_three() {
+        let answers = any_answers::<2>();
+        for count in 0..=answers.len() {
+            let voted = vote(&answers[..count]);
+            assert!(
+                matches!(voted, Err(ClockError::TooFewAnswers { answered }) if answered == count)
+            );
+            core::mem::forget(voted);
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(7)]
     fn vote_3() {
