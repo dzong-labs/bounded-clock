@@ -998,22 +998,20 @@ fn assert_refused<T: std::fmt::Debug>(synced: Result<T, ClockError>) {
 // A system clock that no time service steps, and the clocks that age samples,
 // which pass `by` as a sync stores its sample: the only moment the syncing
 // thread takes. So the servers' replies are all in before it passes, as when
-// one more server is silent until its timeout. Not shared as an `Arc`, which
-// doesn't pass `moment` on.
-#[derive(Clone)]
+// one more server is silent until its timeout.
 struct Stretched {
-    time: Arc<ManualTime>,
-    by: Arc<Mutex<Option<Duration>>>,
+    time: ManualTime,
+    by: Mutex<Option<Duration>>,
     syncing: ThreadId,
 }
 
 impl Stretched {
-    fn at(wall: u64) -> Self {
-        Self {
-            time: Arc::new(ManualTime::new(wall)),
-            by: Arc::default(),
+    fn at(wall: u64) -> Arc<Self> {
+        Arc::new(Self {
+            time: ManualTime::new(wall),
+            by: Mutex::default(),
             syncing: thread::current().id(),
-        }
+        })
     }
 }
 

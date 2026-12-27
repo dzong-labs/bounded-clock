@@ -120,6 +120,10 @@ impl<T: TimeSource + ?Sized> TimeSource for Arc<T> {
     fn awake(&self) -> u64 {
         (**self).awake()
     }
+
+    fn moment(&self) -> Moment {
+        (**self).moment()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -715,6 +719,44 @@ mod tests {
         time.advance(Duration::from_nanos(3));
         assert_eq!((time.wall(), TimeSource::monotonic(&time)), (8, 3));
         assert_eq!(TimeSource::unslewed(&time), 3);
+    }
+
+    struct OwnMoment(Moment);
+
+    impl TimeSource for OwnMoment {
+        fn wall(&self) -> u64 {
+            0
+        }
+
+        fn monotonic(&self) -> u64 {
+            0
+        }
+
+        fn unslewed(&self) -> u64 {
+            0
+        }
+
+        fn awake(&self) -> u64 {
+            0
+        }
+
+        fn moment(&self) -> Moment {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_shared_source_takes_the_sources_own_moment() {
+        let own = Moment {
+            wall: 1,
+            monotonic: 2,
+            unslewed: 3,
+            uncertainty: 4,
+            suspended_at_most: 6,
+            suspended_at_least: 5,
+        };
+        let time = Arc::new(OwnMoment(own));
+        assert_eq!(TimeSource::moment(&time), own);
     }
 
     #[test]
