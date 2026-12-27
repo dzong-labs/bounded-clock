@@ -5,9 +5,9 @@ use bounded_clock::{ClockStatus, NtpClock, Servers, refresher};
 
 const SERVERS: [&str; 4] = [
     "time.cloudflare.com",
-    "nts.netnod.se",
-    "ptbtime1.ptb.de",
-    "nts.time.nl",
+    "virginia.time.system76.com",
+    "ntp1.wiktel.com",
+    "time.txryan.com",
 ];
 
 #[tokio::main(flavor = "current_thread")]

@@ -42,14 +42,14 @@ let servers = Servers::nts([
 let clock = NtpClock::prime(servers)?;
 ```
 
-Or clone the repository and run the example, which takes an `NtpClock` over four public NTS servers, and prints a reading and the clock's status every five seconds:
+Or clone the repository and run the example, which takes an `NtpClock` over four public NTS servers in North America, and prints a reading and the clock's status every five seconds:
 
 ```sh
 git clone https://github.com/dzong-labs/bounded-clock && cd bounded-clock
 cargo run --example watch
 ```
 
-NTS needs outbound UDP 123 and TCP 4460. `cargo run --example watch -- <host>...` names other NTS servers; a sync needs three that answer.
+NTS needs outbound UDP 123 and TCP 4460. `cargo run --example watch -- <host>...` names other NTS servers; a sync needs three that answer. The closer they are, the tighter the bound.
 
 NTS uses rustls with aws-lc-rs as its crypto provider, which needs a C compiler to build. An app whose rustls uses ring adds `default-features = false, features = ["ring"]` to the dependency, so only one provider is compiled in. Without `default-features = false`, both providers are compiled in: bounded-clock uses aws-lc-rs, and the app's own `ClientConfig::builder()` panics unless it installs a default provider. With neither feature, the crate doesn't build.
 
