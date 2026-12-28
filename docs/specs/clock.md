@@ -165,7 +165,7 @@ The other two are for tests:
 
 Production runs on Linux 3.2 or later, the oldest kernel Rust's standard library supports. Each of these has `CLOCK_BOOTTIME`, added in 2.6.39, and `CLOCK_MONOTONIC_RAW`, added in 2.6.28. Other platforms are for development. The clock needs no time service on the host.
 
-- The host reaches at least three servers from independent operators: outbound UDP 123 for queries and TCP 4460 for NTS key exchange.
+- The host reaches at least three servers from independent operators: outbound UDP 123 for queries and TCP 4460 for NTS key exchange. A task on ECS on Fargate needs a NAT gateway or a public IP to reach them over IPv4.
 - Internet servers give bounds of tens of milliseconds, and the bound grows by up to 32 ms between syncs until the window has measured its drift, so a wait on a fresh reading takes tens of milliseconds.
 - Amazon Time Sync at `169.254.169.123` smears leap seconds, so it isn't mixed with the servers above.
 
